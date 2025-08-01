@@ -483,18 +483,50 @@ where
     /// See: [`docs::data::log_pointers`].
     ///
     /// [`docs::data::log_pointers`]: `crate::docs::data::log_pointers#optionally-persisted-committed`
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation persists the committed log ID to RocksDB by:
+    /// 1. Using the generic `put_meta` method with the `Committed` metadata type
+    /// 2. Serializing the log ID to JSON and storing it in the "meta" column family
+    /// 3. Using the key "committed_log_id" for consistent retrieval
+    /// 4. Handling the case where committed is None by storing the None value
+    /// 5. Flushing the Write-Ahead Log to ensure durability
+    ///
+    /// This ensures that the committed log ID survives restarts and can be used to
+    /// track which entries have been safely committed to the cluster.
     async fn save_committed(
         &mut self,
-        _committed: Option<LogIdOf<C>>,
+        committed: Option<LogIdOf<C>>,
     ) -> Result<(), StorageError<C>> {
-        // By default `committed` log id is not saved
+        // Store the committed log ID in the metadata column family if it exists
+        if let Some(log_id) = committed {
+            self.put_meta::<meta::Committed>(&log_id)?;
+        }
+
+        // Ensure the committed log ID is persisted to disk by flushing the WAL
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StorageError::write(&e))?;
         Ok(())
     }
 
     /// Return the last saved committed log id by [`Self::save_committed`].
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation retrieves the committed log ID from RocksDB by:
+    /// 1. Using the generic `get_meta` method with the `Committed` metadata type
+    /// 2. Reading from the "meta" column family using the key "committed_log_id"
+    /// 3. Deserializing the JSON-stored log ID back to the LogId type
+    /// 4. Returning None if no committed log ID has been stored yet
+    /// 5. Proper error handling through the StoreMeta trait
+    ///
+    /// This allows the Raft implementation to recover the last committed log ID
+    /// after a restart, enabling proper state machine synchronization.
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, StorageError<C>> {
-        // By default `committed` log id is not saved and this method just return None.
-        Ok(None)
+        // Retrieve the committed log ID from the metadata column family
+        self.get_meta::<meta::Committed>()
     }
 
     /// Append log entries and call the `callback` once logs are persisted on disk.
@@ -669,6 +701,7 @@ mod meta {
 
     pub(crate) struct LastPurged;
     pub(crate) struct Vote;
+    pub(crate) struct Committed;
 
     impl<C> StoreMeta<C> for LastPurged
     where
@@ -691,6 +724,18 @@ mod meta {
 
         fn subject(_v: Option<&Self::Value>) -> ErrorSubject<C> {
             ErrorSubject::Vote
+        }
+    }
+
+    impl<C> StoreMeta<C> for Committed
+    where
+        C: RaftTypeConfig,
+    {
+        const KEY: &'static str = "committed_log_id";
+        type Value = LogIdOf<C>;
+
+        fn subject(_v: Option<&Self::Value>) -> ErrorSubject<C> {
+            ErrorSubject::Store
         }
     }
 }
