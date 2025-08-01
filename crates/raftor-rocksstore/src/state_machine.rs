@@ -268,10 +268,28 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     /// last-applied-log-id.
     /// Because upon startup, the last membership will be loaded by scanning logs from the
     /// `last-applied-log-id`.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation returns the current state machine's applied state by:
+    /// 1. **Reading last applied log**: Returns the `last_applied_log` field from the in-memory state machine
+    /// 2. **Reading membership config**: Clones and returns the `last_membership` field containing cluster configuration
+    /// 3. **No persistence required**: Both values are maintained in memory and updated during `apply()` operations
+    /// 4. **Immediate response**: No I/O operations are needed since the state is kept in memory
+    ///
+    /// The returned values represent:
+    /// - **Last applied log ID**: The highest log entry that has been successfully applied to this state machine
+    /// - **Stored membership**: The most recent cluster membership configuration, including node IDs and their roles
+    ///
+    /// These values are crucial for openraft to understand the current state of the node and make
+    /// decisions about log replication, leadership, and cluster membership changes. The implementation
+    /// is simple and efficient since all state is maintained in memory.
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<TypeConfig>>, StoredMembership<TypeConfig>), StorageError<TypeConfig>>
     {
+        // Return the current applied state from the in-memory state machine
+        // No I/O required since state is maintained in memory
         Ok((self.sm.last_applied_log, self.sm.last_membership.clone()))
     }
 
@@ -358,7 +376,20 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     /// The method is intentionally async to give the implementation a chance to use
     /// asynchronous sync primitives to serialize access to the common internal object, if
     /// needed.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation returns a clone of the entire RocksStateMachine, which provides:
+    /// 1. **Snapshot isolation**: The cloned state machine captures the current state at the time of cloning
+    /// 2. **Independent operation**: Subsequent changes to the original state machine won't affect the snapshot builder
+    /// 3. **Efficient cloning**: Only the Arc<DB> reference is cloned (reference counting), not the entire database
+    /// 4. **In-memory state capture**: The StateMachine data is cloned, preserving the exact state for snapshot creation
+    ///
+    /// The returned snapshot builder can then be used to create a consistent snapshot via the
+    /// `build_snapshot()` method without interfering with ongoing state machine operations.
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        // Clone the entire state machine to provide snapshot isolation
+        // This is efficient because the DB is wrapped in Arc (reference counted)
         self.clone()
     }
 
@@ -369,9 +400,26 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     /// See the [storage chapter of the guide][sto] for details on log compaction / snapshotting.
     ///
     /// [sto]: crate::docs::getting_started#3-implement-raftlogstorage-and-raftstatemachine
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation creates a simple in-memory buffer for receiving snapshot data by:
+    /// 1. **Creating an empty Vec<u8>**: Allocates a new empty vector to hold incoming snapshot data
+    /// 2. **Wrapping in Cursor**: Uses `std::io::Cursor` to provide a writable interface over the vector
+    /// 3. **Returning immediately**: No complex initialization or resource allocation is required
+    ///
+    /// The returned `Cursor<Vec<u8>>` implements the `Write` trait, allowing openraft to stream
+    /// snapshot data directly into the buffer. This approach is simple and efficient for the
+    /// in-memory state machine implementation, where the entire snapshot can be held in memory
+    /// during the transfer process.
+    ///
+    /// Once the snapshot transfer is complete, openraft will call `install_snapshot()` with
+    /// the populated cursor, which will then deserialize and install the received state.
     async fn begin_receiving_snapshot(
         &mut self,
     ) -> Result<SnapshotDataOf<TypeConfig>, StorageError<TypeConfig>> {
+        // Create a new empty buffer wrapped in a Cursor for receiving snapshot data
+        // The Cursor provides a Write interface that openraft can use to stream data
         Ok(Cursor::new(Vec::new()))
     }
 
@@ -453,24 +501,47 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     /// A proper snapshot implementation will store last-applied-log-id and the
     /// last-applied-membership config as part of the snapshot, which should be decoded for
     /// creating this method's response data.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation retrieves the current snapshot from RocksDB by:
+    /// 1. **Querying RocksDB**: Reads from the "sm_meta" column family using the key "snapshot"
+    /// 2. **Handling absence**: Returns `None` if no snapshot exists (first startup or after purging)
+    /// 3. **Deserializing metadata**: Converts the stored JSON bytes back to a `RocksSnapshot` structure
+    /// 4. **Extracting components**: Separates the snapshot metadata from the serialized state machine data
+    /// 5. **Creating cursor**: Wraps the data in a `Cursor` to provide a readable interface for openraft
+    /// 6. **Returning snapshot**: Constructs and returns a `Snapshot` with metadata and data cursor
+    ///
+    /// The snapshot contains both the Raft metadata (last applied log ID, membership configuration)
+    /// and the complete serialized state machine data. This allows openraft to understand the
+    /// snapshot's position in the log and provides access to the state machine data for recovery
+    /// or replication to followers.
+    ///
+    /// **Error Handling**: Uses proper StorageError types to distinguish between read failures
+    /// and deserialization errors, helping with debugging and error reporting.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<TypeConfig>> {
+        // Attempt to read the snapshot from the "sm_meta" column family
         let x = self
             .db
             .get_cf(self.db.cf_handle("sm_meta").unwrap(), "snapshot")
             .map_err(|e| StorageError::write_snapshot(None, AnyError::new(&e)))?;
 
+        // Return None if no snapshot exists (e.g., first startup)
         let bytes = match x {
             Some(x) => x,
             None => return Ok(None),
         };
 
+        // Deserialize the stored snapshot structure from JSON
         let snapshot: RocksSnapshot = serde_json::from_slice(&bytes)
             .map_err(|e| StorageError::write_snapshot(None, AnyError::new(&e)))?;
 
+        // Clone the data to create an independent cursor
         let data = snapshot.data.clone();
 
+        // Return a Snapshot with metadata and a readable cursor over the data
         Ok(Some(Snapshot {
             meta: snapshot.meta,
             snapshot: Cursor::new(data),
