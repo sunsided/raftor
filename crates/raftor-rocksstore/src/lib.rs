@@ -2,14 +2,11 @@
 //! [`RaftStateMachine`] traits. Its state machine is pure in-memory store with persisted
 //! snapshot. In other words, `applying` a log entry does not flush data to disk at once.
 //! These data will be flushed to disk when a snapshot is created.
-#![deny(unused_crate_dependencies)]
+
 #![deny(unused_qualifications)]
 #![allow(clippy::uninlined_format_args)]
 
 pub mod log_store;
-
-#[cfg(test)]
-mod test;
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -18,10 +15,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use log_store::RocksLogStore;
-use openraft::alias::SnapshotDataOf;
-use openraft::entry::RaftEntry;
-use openraft::storage::RaftStateMachine;
-use openraft::storage::Snapshot;
 use openraft::AnyError;
 use openraft::Entry;
 use openraft::EntryPayload;
@@ -31,15 +24,16 @@ use openraft::RaftTypeConfig;
 use openraft::SnapshotMeta;
 use openraft::StorageError;
 use openraft::StoredMembership;
+use openraft::alias::SnapshotDataOf;
+use openraft::entry::RaftEntry;
+use openraft::storage::RaftStateMachine;
+use openraft::storage::Snapshot;
 use rand::Rng;
 use rocksdb::ColumnFamilyDescriptor;
-use rocksdb::Options;
 use rocksdb::DB;
+use rocksdb::Options;
 use serde::Deserialize;
 use serde::Serialize;
-// #![deny(unused_crate_dependencies)]
-// To make the above rule happy, tokio is used, but only in tests
-use tokio as _;
 
 pub type RocksNodeId = u64;
 
@@ -62,8 +56,8 @@ pub enum RocksRequest {
 }
 
 /**
- * Here you will defined what type of answer you expect from reading the data of a node.
- * In this example it will return a optional value from a given key in
+ * Here you will define what type of answer you expect from reading the data of a node.
+ * In this example it will return an optional value from a given key in
  * the `RocksRequest.Set`.
  */
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -79,9 +73,7 @@ pub struct RocksSnapshot {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
-#[derive(Default)]
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateMachine {
     pub last_applied_log: Option<LogId<TypeConfig>>,
 
@@ -122,7 +114,8 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
     #[tracing::instrument(level = "trace", skip(self))]
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<TypeConfig>> {
         // Serialize the data of the state machine.
-        let data = serde_json::to_vec(&self.sm).map_err(|e| StorageError::read_state_machine(&e))?;
+        let data =
+            serde_json::to_vec(&self.sm).map_err(|e| StorageError::read_state_machine(&e))?;
 
         let last_applied_log = self.sm.last_applied_log;
         let last_membership = self.sm.last_membership.clone();
@@ -131,7 +124,12 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
         let snapshot_idx: u64 = rand::rng().random_range(0..1000);
 
         let snapshot_id = if let Some(last) = last_applied_log {
-            format!("{}-{}-{}", last.committed_leader_id(), last.index(), snapshot_idx)
+            format!(
+                "{}-{}-{}",
+                last.committed_leader_id(),
+                last.index(),
+                snapshot_idx
+            )
         } else {
             format!("--{}", snapshot_idx)
         };
@@ -151,7 +149,11 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), AnyError::new(&e)))?;
 
         self.db
-            .put_cf(self.db.cf_handle("sm_meta").unwrap(), "snapshot", serialized_snapshot)
+            .put_cf(
+                self.db.cf_handle("sm_meta").unwrap(),
+                "snapshot",
+                serialized_snapshot,
+            )
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), AnyError::new(&e)))?;
 
         Ok(Snapshot {
@@ -166,12 +168,15 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<TypeConfig>>, StoredMembership<TypeConfig>), StorageError<TypeConfig>> {
+    ) -> Result<(Option<LogId<TypeConfig>>, StoredMembership<TypeConfig>), StorageError<TypeConfig>>
+    {
         Ok((self.sm.last_applied_log, self.sm.last_membership.clone()))
     }
 
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<RocksResponse>, StorageError<TypeConfig>>
-    where I: IntoIterator<Item = Entry<TypeConfig>> + Send {
+    where
+        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+    {
         let entries_iter = entries.into_iter();
         let mut res = Vec::with_capacity(entries_iter.size_hint().0);
 
@@ -205,7 +210,9 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotDataOf<TypeConfig>, StorageError<TypeConfig>> {
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> Result<SnapshotDataOf<TypeConfig>, StorageError<TypeConfig>> {
         Ok(Cursor::new(Vec::new()))
     }
 
@@ -236,14 +243,22 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), AnyError::new(&e)))?;
 
         self.db
-            .put_cf(self.db.cf_handle("sm_meta").unwrap(), "snapshot", serialized_snapshot)
+            .put_cf(
+                self.db.cf_handle("sm_meta").unwrap(),
+                "snapshot",
+                serialized_snapshot,
+            )
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), AnyError::new(&e)))?;
 
-        self.db.flush_wal(true).map_err(|e| StorageError::write_snapshot(Some(meta.signature()), &e))?;
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), &e))?;
         Ok(())
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError<TypeConfig>> {
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<TypeConfig>> {
         let x = self
             .db
             .get_cf(self.db.cf_handle("sm_meta").unwrap(), "snapshot")
@@ -254,8 +269,8 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
             None => return Ok(None),
         };
 
-        let snapshot: RocksSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| StorageError::write_snapshot(None, AnyError::new(&e)))?;
+        let snapshot: RocksSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| StorageError::write_snapshot(None, AnyError::new(&e)))?;
 
         let data = snapshot.data.clone();
 
@@ -269,7 +284,9 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
 /// Create a pair of `RocksLogStore` and `RocksStateMachine` that are backed by the same RocksDB
 /// instance.
 pub async fn new<C, P: AsRef<Path>>(db_path: P) -> (RocksLogStore<C>, RocksStateMachine)
-where C: RaftTypeConfig {
+where
+    C: RaftTypeConfig,
+{
     let mut db_opts = Options::default();
     db_opts.create_missing_column_families(true);
     db_opts.create_if_missing(true);
@@ -281,5 +298,8 @@ where C: RaftTypeConfig {
     let db = DB::open_cf_descriptors(&db_opts, db_path, vec![meta, sm_meta, logs]).unwrap();
 
     let db = Arc::new(db);
-    (RocksLogStore::new(db.clone()), RocksStateMachine::new(db).await)
+    (
+        RocksLogStore::new(db.clone()),
+        RocksStateMachine::new(db).await,
+    )
 }

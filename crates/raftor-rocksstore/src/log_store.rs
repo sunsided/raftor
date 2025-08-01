@@ -8,35 +8,39 @@ use byteorder::BigEndian;
 use byteorder::ReadBytesExt;
 use byteorder::WriteBytesExt;
 use meta::StoreMeta;
+use openraft::LogState;
+use openraft::OptionalSend;
+use openraft::RaftLogReader;
+use openraft::RaftTypeConfig;
+use openraft::StorageError;
 use openraft::alias::EntryOf;
 use openraft::alias::LogIdOf;
 use openraft::alias::VoteOf;
 use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::storage::RaftLogStorage;
-use openraft::LogState;
-use openraft::OptionalSend;
-use openraft::RaftLogReader;
-use openraft::RaftTypeConfig;
-use openraft::StorageError;
 use rocksdb::ColumnFamily;
-use rocksdb::Direction;
 use rocksdb::DB;
+use rocksdb::Direction;
 
 #[derive(Debug, Clone)]
 pub struct RocksLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     db: Arc<DB>,
     _p: PhantomData<C>,
 }
 
 impl<C> RocksLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     pub fn new(db: Arc<DB>) -> Self {
-        db.cf_handle("meta").expect("column family `meta` not found");
-        db.cf_handle("logs").expect("column family `logs` not found");
+        db.cf_handle("meta")
+            .expect("column family `meta` not found");
+        db.cf_handle("logs")
+            .expect("column family `logs` not found");
 
         Self {
             db,
@@ -56,7 +60,10 @@ where C: RaftTypeConfig
     ///
     /// It returns `None` if the store does not have such a metadata stored.
     fn get_meta<M: StoreMeta<C>>(&self) -> Result<Option<M::Value>, StorageError<C>> {
-        let bytes = self.db.get_cf(self.cf_meta(), M::KEY).map_err(M::read_err)?;
+        let bytes = self
+            .db
+            .get_cf(self.cf_meta(), M::KEY)
+            .map_err(M::read_err)?;
 
         let Some(bytes) = bytes else {
             return Ok(None);
@@ -71,14 +78,17 @@ where C: RaftTypeConfig
     fn put_meta<M: StoreMeta<C>>(&self, value: &M::Value) -> Result<(), StorageError<C>> {
         let json_value = serde_json::to_vec(value).map_err(|e| M::write_err(value, e))?;
 
-        self.db.put_cf(self.cf_meta(), M::KEY, json_value).map_err(|e| M::write_err(value, e))?;
+        self.db
+            .put_cf(self.cf_meta(), M::KEY, json_value)
+            .map_err(|e| M::write_err(value, e))?;
 
         Ok(())
     }
 }
 
 impl<C> RaftLogReader<C> for RocksLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
@@ -92,7 +102,10 @@ where C: RaftTypeConfig
 
         let mut res = Vec::new();
 
-        let it = self.db.iterator_cf(self.cf_logs(), rocksdb::IteratorMode::From(&start, Direction::Forward));
+        let it = self.db.iterator_cf(
+            self.cf_logs(),
+            rocksdb::IteratorMode::From(&start, Direction::Forward),
+        );
         for item_res in it {
             let (id, val) = item_res.map_err(read_logs_err)?;
 
@@ -116,18 +129,23 @@ where C: RaftTypeConfig
 }
 
 impl<C> RaftLogStorage<C> for RocksLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<C>, StorageError<C>> {
-        let last = self.db.iterator_cf(self.cf_logs(), rocksdb::IteratorMode::End).next();
+        let last = self
+            .db
+            .iterator_cf(self.cf_logs(), rocksdb::IteratorMode::End)
+            .next();
 
         let last_log_id = match last {
             None => None,
             Some(res) => {
                 let (_log_index, entry_bytes) = res.map_err(read_logs_err)?;
-                let ent = serde_json::from_slice::<EntryOf<C>>(&entry_bytes).map_err(read_logs_err)?;
+                let ent =
+                    serde_json::from_slice::<EntryOf<C>>(&entry_bytes).map_err(read_logs_err)?;
                 Some(ent.log_id())
             }
         };
@@ -151,12 +169,16 @@ where C: RaftTypeConfig
 
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), StorageError<C>> {
         self.put_meta::<meta::Vote>(vote)?;
-        self.db.flush_wal(true).map_err(|e| StorageError::write_vote(&e))?;
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StorageError::write_vote(&e))?;
         Ok(())
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), StorageError<C>>
-    where I: IntoIterator<Item = EntryOf<C>> + Send {
+    where
+        I: IntoIterator<Item = EntryOf<C>> + Send,
+    {
         for entry in entries {
             let id = id_to_bin(entry.index());
             assert_eq!(bin_to_id(&id), entry.index());
@@ -169,7 +191,9 @@ where C: RaftTypeConfig
                 .map_err(|e| StorageError::write_logs(&e))?;
         }
 
-        self.db.flush_wal(true).map_err(|e| StorageError::write_logs(&e))?;
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StorageError::write_logs(&e))?;
 
         // If there is error, the callback will be dropped.
         callback.io_completed(Ok(()));
@@ -181,9 +205,13 @@ where C: RaftTypeConfig
 
         let from = id_to_bin(log_id.index());
         let to = id_to_bin(0xff_ff_ff_ff_ff_ff_ff_ff);
-        self.db.delete_range_cf(self.cf_logs(), &from, &to).map_err(|e| StorageError::write_logs(&e))?;
+        self.db
+            .delete_range_cf(self.cf_logs(), &from, &to)
+            .map_err(|e| StorageError::write_logs(&e))?;
 
-        self.db.flush_wal(true).map_err(|e| StorageError::write_logs(&e))?;
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StorageError::write_logs(&e))?;
         Ok(())
     }
 
@@ -197,7 +225,9 @@ where C: RaftTypeConfig
 
         let from = id_to_bin(0);
         let to = id_to_bin(log_id.index() + 1);
-        self.db.delete_range_cf(self.cf_logs(), &from, &to).map_err(|e| StorageError::write_logs(&e))?;
+        self.db
+            .delete_range_cf(self.cf_logs(), &from, &to)
+            .map_err(|e| StorageError::write_logs(&e))?;
 
         // Purging does not need to be persistent.
         Ok(())
@@ -209,17 +239,18 @@ where C: RaftTypeConfig
 /// In raft, except logs and state machine, the store also has to store several piece of metadata.
 /// This sub mod defines the key-value pairs of these metadata.
 mod meta {
-    use openraft::alias::LogIdOf;
-    use openraft::alias::VoteOf;
     use openraft::AnyError;
     use openraft::ErrorSubject;
     use openraft::ErrorVerb;
     use openraft::RaftTypeConfig;
     use openraft::StorageError;
+    use openraft::alias::LogIdOf;
+    use openraft::alias::VoteOf;
 
     /// Defines metadata key and value
     pub(crate) trait StoreMeta<C>
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         /// The key used to store in rocksdb
         const KEY: &'static str;
@@ -243,7 +274,8 @@ mod meta {
     pub(crate) struct Vote {}
 
     impl<C> StoreMeta<C> for LastPurged
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         const KEY: &'static str = "last_purged_log_id";
         type Value = LogIdOf<C>;
@@ -253,7 +285,8 @@ mod meta {
         }
     }
     impl<C> StoreMeta<C> for Vote
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         const KEY: &'static str = "vote";
         type Value = VoteOf<C>;
@@ -277,6 +310,8 @@ fn bin_to_id(buf: &[u8]) -> u64 {
 }
 
 fn read_logs_err<C>(e: impl Error + 'static) -> StorageError<C>
-where C: RaftTypeConfig {
+where
+    C: RaftTypeConfig,
+{
     StorageError::read_logs(&e)
 }
