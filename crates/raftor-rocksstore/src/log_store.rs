@@ -4,7 +4,7 @@
 //! as the underlying storage engine. It stores log entries and metadata in separate column families
 //! and ensures durability through explicit WAL (Write-Ahead Log) flushing.
 //!
-//! ## Implementation Details
+//! ## Architecture Overview
 //!
 //! The RocksDB implementation uses three column families:
 //! - `meta`: Stores metadata like votes and last purged log ID as JSON-serialized values
@@ -21,6 +21,36 @@
 //!
 //! Unlike the in-memory implementation, this storage persists across process restarts
 //! and is suitable for production use.
+//!
+//! ## Developer Guide
+//!
+//! ### Performance Considerations
+//!
+//! - **Key encoding**: Log indices are encoded as big-endian u64 for efficient range operations
+//! - **Batch operations**: Use RocksDB's range deletion for efficient truncate/purge operations
+//! - **WAL flushing**: Explicit WAL flushes ensure durability but may impact performance
+//! - **JSON serialization**: Simple but not the most efficient; consider binary formats for high throughput
+//!
+//! ### Customization Points
+//!
+//! To adapt this implementation:
+//!
+//! 1. **Serialization format**: Replace JSON with more efficient formats like bincode or protobuf
+//! 2. **Column family configuration**: Tune RocksDB options for your workload in the `new` function in `lib.rs`
+//! 3. **Error handling**: Customize error mapping in the `StoreMeta` trait implementations
+//! 4. **Metadata storage**: Add new metadata types by implementing the `StoreMeta` trait
+//!
+//! ### Extension Points
+//!
+//! - **Compression**: Enable RocksDB compression for log entries to save disk space
+//! - **Backup/restore**: Add methods to backup and restore the log store
+//! - **Metrics**: Add instrumentation for monitoring log operations
+//! - **Async I/O**: Consider using async RocksDB operations for better concurrency
+//!
+//! ### Thread Safety
+//!
+//! The implementation is thread-safe through RocksDB's internal synchronization and the use of
+//! `Arc<DB>`. Multiple `RocksLogStore` instances can safely share the same database instance.
 
 use std::error::Error;
 use std::fmt::Debug;
@@ -537,6 +567,18 @@ where
     /// ### To ensure correctness:
     ///
     /// - It must not leave a **hole** in logs.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation removes all log entries from the specified log_id onwards by:
+    /// 1. Converting the log_id index to a binary key format for the range start
+    /// 2. Using the maximum possible u64 value as the range end to ensure all subsequent entries are deleted
+    /// 3. Leveraging RocksDB's `delete_range_cf` for efficient bulk deletion of the key range
+    /// 4. Flushing the Write-Ahead Log to ensure the deletions are persisted to disk
+    ///
+    /// The range deletion is atomic and efficient, avoiding the need to iterate through
+    /// individual entries. This maintains log consistency by ensuring no gaps are left
+    /// in the remaining log sequence.
     async fn truncate(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
         tracing::debug!("truncate: [{:?}, +oo)", log_id);
 
@@ -557,6 +599,19 @@ where
     /// ### To ensure correctness:
     ///
     /// - It must not leave a **hole** in logs.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation removes log entries from the beginning up to and including the specified log_id by:
+    /// 1. First storing the purged log_id as metadata so openraft knows which logs have been removed
+    /// 2. Converting the range [0, log_id.index() + 1) to binary key format for RocksDB deletion
+    /// 3. Using `delete_range_cf` to efficiently remove all entries in the specified range
+    /// 4. Not flushing the WAL since purging is an optimization and doesn't need immediate persistence
+    ///
+    /// Unlike truncate, purge removes entries from the beginning of the log and updates metadata
+    /// to track the last purged log ID. This allows openraft to know that earlier entries have
+    /// been removed and should be ignored during recovery. The operation is safe because openraft
+    /// only purges logs that are no longer needed for consensus.
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
         tracing::debug!("delete_log: [0, {:?}]", log_id);
 

@@ -7,12 +7,39 @@
 //! - Creating and restoring from snapshots
 //! - Tracking the last applied log entry and membership configuration
 //!
+//! ## Architecture Overview
+//!
 //! The implementation consists of two main structures:
 //! - `StateMachine`: The core data structure that holds application state
 //! - `RocksStateMachine`: A wrapper that provides persistence using RocksDB
 //!
 //! The state machine stores its data in memory but persists snapshots to RocksDB,
 //! allowing it to recover state after restarts.
+//!
+//! ## Developer Guide
+//!
+//! ### Customizing the State Machine
+//!
+//! To adapt this implementation for your application:
+//!
+//! 1. **Modify the data structure**: Update the `StateMachine.data` field to match your application's data model
+//! 2. **Extend request types**: Add new variants to `RocksRequest` in `lib.rs` for your operations
+//! 3. **Update the apply logic**: Modify the `apply` method to handle your new request types
+//! 4. **Adjust response types**: Update `RocksResponse` to return appropriate data for your operations
+//!
+//! ### Key Design Decisions
+//!
+//! - **In-memory storage**: Data is kept in memory for fast access, with snapshots providing durability
+//! - **JSON serialization**: Simple and debuggable, but consider binary formats for performance
+//! - **Single snapshot**: Only one snapshot is maintained at a time, stored in the "sm_meta" column family
+//! - **Automatic recovery**: The `new` method automatically restores from the latest snapshot
+//!
+//! ### Extension Points
+//!
+//! - **Custom serialization**: Replace JSON with more efficient formats like bincode or protobuf
+//! - **Incremental snapshots**: Implement delta snapshots for large state machines
+//! - **Background persistence**: Add periodic state flushing for additional durability
+//! - **Compression**: Add snapshot compression to reduce storage requirements
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -47,9 +74,11 @@ pub struct StateMachine {
     pub data: BTreeMap<String, String>,
 }
 
-// TODO: restore state from snapshot
 /// State machine in this implementation is a pure in-memory store.
 /// It depends on the latest snapshot to restore the state when restarted.
+///
+/// The state machine automatically restores its previous state from the last snapshot
+/// during initialization in the `new` method.
 #[derive(Debug, Clone)]
 pub struct RocksStateMachine {
     db: Arc<DB>,
@@ -94,6 +123,20 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
     /// - Performing log compaction, e.g. merge log entries that operates on the same key, like a
     ///   LSM-tree does,
     /// - or by fetching a snapshot from the state machine.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation creates a snapshot by:
+    /// 1. Serializing the entire in-memory state machine (including data and metadata) to JSON
+    /// 2. Capturing the current last applied log ID and membership configuration
+    /// 3. Generating a unique snapshot ID using the leader ID, log index, and a random component
+    /// 4. Creating a RocksSnapshot structure with metadata and serialized data
+    /// 5. Persisting the snapshot to RocksDB's "sm_meta" column family under the "snapshot" key
+    /// 6. Returning a Snapshot object with metadata and a cursor to the serialized data
+    ///
+    /// The snapshot is stored persistently in RocksDB, allowing the state machine to recover
+    /// from this point after a restart. The random component in the snapshot ID helps avoid
+    /// conflicts when multiple snapshots might be created simultaneously.
     #[tracing::instrument(level = "trace", skip(self))]
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<TypeConfig>> {
         // Serialize the data of the state machine.
@@ -197,6 +240,21 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     /// - An implementation with persistent snapshot: `apply()` does not have to persist state on
     ///   disk. But every snapshot has to be persistent. And when starting up the application, the
     ///   state machine should be rebuilt from the last snapshot.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation processes log entries in memory by:
+    /// 1. Pre-allocating a response vector based on the iterator's size hint for efficiency
+    /// 2. Iterating through each entry and updating the last applied log ID
+    /// 3. Processing different entry payload types:
+    ///    - **Blank entries**: No-op entries that return empty responses
+    ///    - **Normal entries**: Business logic entries (Set operations) that update the in-memory BTreeMap
+    ///    - **Membership entries**: Cluster configuration changes that update membership metadata
+    /// 4. Returning a response for each processed entry
+    ///
+    /// The state machine maintains all data in memory (BTreeMap) and relies on snapshots for persistence.
+    /// This approach provides fast access but requires periodic snapshots to avoid data loss on restart.
+    /// Each entry type generates an appropriate response to inform the caller of the operation result.
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<RocksResponse>, StorageError<TypeConfig>>
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + Send,
@@ -267,6 +325,20 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     ///
     /// A snapshot created from an earlier call to `begin_receiving_snapshot` which provided the
     /// snapshot.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation installs a snapshot by:
+    /// 1. Creating a RocksSnapshot structure from the provided metadata and snapshot data
+    /// 2. Deserializing the snapshot data (JSON) back into a StateMachine structure
+    /// 3. Completely replacing the current in-memory state machine with the deserialized state
+    /// 4. Serializing the new snapshot structure and persisting it to RocksDB's "sm_meta" column family
+    /// 5. Flushing the Write-Ahead Log to ensure the snapshot is durably stored
+    ///
+    /// This operation effectively resets the state machine to the point captured in the snapshot,
+    /// discarding any current state. The snapshot becomes the new baseline for the state machine,
+    /// and subsequent log entries will be applied on top of this restored state. The persistence
+    /// ensures that this snapshot will be available for recovery after restarts.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<TypeConfig>,
