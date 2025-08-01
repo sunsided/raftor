@@ -3,9 +3,6 @@
 //! snapshot. In other words, `applying` a log entry does not flush data to disk at once.
 //! These data will be flushed to disk when a snapshot is created.
 
-#![deny(unused_qualifications)]
-#![allow(clippy::uninlined_format_args)]
-
 pub mod log_store;
 
 use std::collections::BTreeMap;
@@ -131,7 +128,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
                 snapshot_idx
             )
         } else {
-            format!("--{}", snapshot_idx)
+            format!("--{snapshot_idx}")
         };
 
         let meta = SnapshotMeta {
