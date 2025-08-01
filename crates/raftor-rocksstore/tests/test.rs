@@ -3,9 +3,9 @@ use openraft::testing::log::StoreBuilder;
 use openraft::testing::log::Suite;
 use tempfile::TempDir;
 
-use raftor_rocksstore::RocksStateMachine;
 use raftor_rocksstore::TypeConfig;
 use raftor_rocksstore::log_store::RocksLogStore;
+use raftor_rocksstore::state_machine::RocksStateMachine;
 
 struct RocksBuilder;
 
