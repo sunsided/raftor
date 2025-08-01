@@ -2,13 +2,22 @@
 //!
 //! This module implements a durable log storage for the Raft consensus protocol using RocksDB
 //! as the underlying storage engine. It stores log entries and metadata in separate column families
-//! and ensures durability through explicit WAL flushing.
+//! and ensures durability through explicit WAL (Write-Ahead Log) flushing.
 //!
-//! The implementation supports all required operations for a Raft log store including
-//! - Appending new log entries
-//! - Truncating logs (removing entries after a specific index)
-//! - Purging logs (removing entries up to a specific index)
-//! - Managing votes and other metadata
+//! ## Implementation Details
+//!
+//! The RocksDB implementation uses three column families:
+//! - `meta`: Stores metadata like votes and last purged log ID as JSON-serialized values
+//! - `logs`: Stores log entries as JSON-serialized values with binary-encoded log indices as keys
+//! - `sm_meta`: Used by the state machine for snapshot storage (managed in state_machine.rs)
+//!
+//! ## Key Features
+//!
+//! The implementation supports all required operations for a Raft log store including:
+//! - Appending new log entries with immediate in-memory availability and async disk persistence
+//! - Truncating logs (removing entries after a specific index) using RocksDB range deletion
+//! - Purging logs (removing entries up to a specific index) with metadata tracking
+//! - Managing votes and other metadata with atomic updates
 //!
 //! Unlike the in-memory implementation, this storage persists across process restarts
 //! and is suitable for production use.
@@ -39,11 +48,23 @@ use rocksdb::DB;
 use rocksdb::Direction;
 
 #[derive(Debug, Clone)]
+/// A RocksDB-backed implementation of the Raft log storage.
+///
+/// This struct provides persistent storage for Raft log entries and metadata using RocksDB.
+/// It implements both the `RaftLogStorage` and `RaftLogReader` traits from openraft.
+///
+/// The implementation uses separate column families in RocksDB to store different types of data:
+/// - "meta": Stores metadata like votes and last purged log ID
+/// - "logs": Stores the actual log entries with binary-encoded log indices as keys
+///
+/// The struct is designed to be cloneable and thread-safe, using an Arc-wrapped RocksDB instance.
 pub struct RocksLogStore<C>
 where
     C: RaftTypeConfig,
 {
+    /// Shared reference to the RocksDB instance
     db: Arc<DB>,
+    /// PhantomData to track the RaftTypeConfig generic parameter
     _p: PhantomData<C>,
 }
 
@@ -51,7 +72,24 @@ impl<C> RocksLogStore<C>
 where
     C: RaftTypeConfig,
 {
+    /// Creates a new RocksLogStore instance with the provided RocksDB database.
+    ///
+    /// This constructor verifies that the required column families ("meta" and "logs") exist
+    /// in the provided database. These column families should have been created when the
+    /// database was initialized.
+    ///
+    /// # Parameters
+    /// - `db`: An Arc-wrapped RocksDB instance with the required column families
+    ///
+    /// # Panics
+    /// - If the "meta" or "logs" column families are not found in the database
+    ///
+    /// # Implementation Details
+    /// The constructor checks for the required column families and initializes the store
+    /// with the provided database. The PhantomData is used to track the RaftTypeConfig
+    /// generic parameter.
     pub fn new(db: Arc<DB>) -> Self {
+        // Verify that required column families exist
         db.cf_handle("meta")
             .expect("column family `meta` not found");
         db.cf_handle("logs")
@@ -63,36 +101,90 @@ where
         }
     }
 
+    /// Gets a reference to the "meta" column family.
+    ///
+    /// This column family is used to store metadata like votes and last purged log ID.
+    ///
+    /// # Returns
+    /// - A reference to the "meta" column family
+    ///
+    /// # Panics
+    /// - If the "meta" column family is not found (should never happen after constructor check)
     fn cf_meta(&self) -> &ColumnFamily {
         self.db.cf_handle("meta").unwrap()
     }
 
+    /// Gets a reference to the "logs" column family.
+    ///
+    /// This column family is used to store the actual log entries with binary-encoded
+    /// log indices as keys.
+    ///
+    /// # Returns
+    /// - A reference to the "logs" column family
+    ///
+    /// # Panics
+    /// - If the "logs" column family is not found (should never happen after constructor check)
     fn cf_logs(&self) -> &ColumnFamily {
         self.db.cf_handle("logs").unwrap()
     }
 
-    /// Get a store metadata.
+    /// Retrieves a metadata value from the store.
     ///
-    /// It returns `None` if the store does not have such a metadata stored.
+    /// This method fetches a metadata value from the "meta" column family using the key
+    /// defined by the StoreMeta trait. The value is deserialized from JSON format.
+    ///
+    /// # Type Parameters
+    /// - `M`: A type implementing StoreMeta that defines the key and value type
+    ///
+    /// # Returns
+    /// - `Ok(Some(value))`: If the metadata exists and was successfully retrieved
+    /// - `Ok(None)`: If the metadata does not exist
+    /// - `Err`: If there was an error reading or deserializing the metadata
+    ///
+    /// # Implementation Details
+    /// The method first retrieves the raw bytes from RocksDB, then deserializes them
+    /// using serde_json if they exist. Error handling is delegated to the StoreMeta trait.
     fn get_meta<M: StoreMeta<C>>(&self) -> Result<Option<M::Value>, StorageError<C>> {
+        // Get raw bytes from RocksDB using the key defined by StoreMeta
         let bytes = self
             .db
             .get_cf(self.cf_meta(), M::KEY)
             .map_err(M::read_err)?;
 
+        // Return None if the key doesn't exist
         let Some(bytes) = bytes else {
             return Ok(None);
         };
 
+        // Deserialize the value from JSON
         let t = serde_json::from_slice(&bytes).map_err(M::read_err)?;
 
         Ok(Some(t))
     }
 
-    /// Save a store metadata.
+    /// Saves a metadata value to the store.
+    ///
+    /// This method serializes the provided value to JSON and stores it in the "meta"
+    /// column family using the key defined by the StoreMeta trait.
+    ///
+    /// # Type Parameters
+    /// - `M`: A type implementing StoreMeta that defines the key and value type
+    ///
+    /// # Parameters
+    /// - `value`: The value to store
+    ///
+    /// # Returns
+    /// - `Ok(())`: If the value was successfully stored
+    /// - `Err`: If there was an error serializing or storing the value
+    ///
+    /// # Implementation Details
+    /// The method serializes the value to JSON, then stores it in RocksDB.
+    /// Error handling is delegated to the StoreMeta trait.
     fn put_meta<M: StoreMeta<C>>(&self, value: &M::Value) -> Result<(), StorageError<C>> {
+        // Serialize the value to JSON
         let json_value = serde_json::to_vec(value).map_err(|e| M::write_err(value, e))?;
 
+        // Store the serialized value in RocksDB
         self.db
             .put_cf(self.cf_meta(), M::KEY, json_value)
             .map_err(|e| M::write_err(value, e))?;
@@ -114,6 +206,14 @@ where
 ///
 /// [`RaftLogStorage`]: crate::storage::RaftLogStorage
 /// [`RaftLogStorage::save_vote`]: crate::storage::RaftLogStorage::save_vote
+///
+/// # RocksDB Implementation
+///
+/// The RocksLogStore implements this trait by:
+/// - Using the "logs" column family to store and retrieve log entries
+/// - Using binary-encoded log indices as keys for efficient range queries
+/// - Providing consistent read access to the log entries and vote information
+/// - Supporting cloning for concurrent access by multiple replication tasks
 impl<C> RaftLogReader<C> for RocksLogStore<C>
 where
     C: RaftTypeConfig,
@@ -136,10 +236,22 @@ where
     ///
     /// - The read operation must be transactional. That is, it should not reflect any state changes
     ///   that occur after the read operation has commenced.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation uses RocksDB's iterator functionality to efficiently retrieve log entries:
+    /// 1. It converts the start of the range to a binary key format using `id_to_bin`
+    /// 2. It creates a forward iterator starting from that key
+    /// 3. It iterates through entries, deserializing each one and checking if it's within the requested range
+    /// 4. It stops iteration once it finds an entry outside the range
+    ///
+    /// The implementation leverages RocksDB's ordered key-value storage to efficiently retrieve
+    /// entries in a specific range without having to scan the entire database.
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<C::Entry>, StorageError<C>> {
+        // Convert the range start bound to a binary key for RocksDB
         let start = match range.start_bound() {
             std::ops::Bound::Included(x) => id_to_bin(*x),
             std::ops::Bound::Excluded(x) => id_to_bin(*x + 1),
@@ -148,22 +260,32 @@ where
 
         let mut res = Vec::new();
 
+        // Create a forward iterator starting from the calculated key
         let it = self.db.iterator_cf(
             self.cf_logs(),
             rocksdb::IteratorMode::From(&start, Direction::Forward),
         );
+
+        // Iterate through entries in the range
         for item_res in it {
+            // Get the key-value pair, handling any RocksDB errors
             let (id, val) = item_res.map_err(read_logs_err)?;
 
+            // Convert the binary key back to a log index
             let id = bin_to_id(&id);
+
+            // Stop if we've gone past the requested range
             if !range.contains(&id) {
                 break;
             }
 
+            // Deserialize the log entry from JSON
             let entry: EntryOf<C> = serde_json::from_slice(&val).map_err(read_logs_err)?;
 
+            // Verify that the entry's index matches the key (consistency check)
             assert_eq!(id, entry.index());
 
+            // Add the entry to the result vector
             res.push(entry);
         }
         Ok(res)
