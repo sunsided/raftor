@@ -1,3 +1,18 @@
+//! Provides `RocksLogStore`, a persistent implementation of `RaftLogStorage` using RocksDB.
+//!
+//! This module implements a durable log storage for the Raft consensus protocol using RocksDB
+//! as the underlying storage engine. It stores log entries and metadata in separate column families
+//! and ensures durability through explicit WAL flushing.
+//!
+//! The implementation supports all required operations for a Raft log store including
+//! - Appending new log entries
+//! - Truncating logs (removing entries after a specific index)
+//! - Purging logs (removing entries up to a specific index)
+//! - Managing votes and other metadata
+//!
+//! Unlike the in-memory implementation, this storage persists across process restarts
+//! and is suitable for production use.
+
 use std::error::Error;
 use std::fmt::Debug;
 use std::marker::PhantomData;

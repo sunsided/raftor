@@ -1,5 +1,17 @@
-//! Provide `LogStore`, which is a in-memory implementation of `RaftLogStore` for demonstration
-//! purpose only.
+//! Provides `LogStore`, an in-memory implementation of `RaftLogStorage` for testing and examples.
+//!
+//! This module implements a simple, non-persistent log storage for the Raft consensus protocol using
+//! Rust's standard collections. It stores log entries and metadata in memory using a BTreeMap and
+//! provides thread safety through a Mutex.
+//!
+//! The implementation supports all required operations for a Raft log store including
+//! - Appending new log entries
+//! - Truncating logs (removing entries after a specific index)
+//! - Purging logs (removing entries up to a specific index)
+//! - Managing votes and other metadata
+//!
+//! Unlike the RocksDB implementation, this storage does not persist across process restarts
+//! and is primarily intended for testing, examples, and learning purposes.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
