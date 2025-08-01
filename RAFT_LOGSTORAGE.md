@@ -10,7 +10,11 @@ and make informed decisions when implementing their own Raft log storage.
 <!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
 
 - [Key Concepts](#key-concepts)
-  - [Raft Log Storage](#raft-log-storage)
+  - [Raft Log Storage vs. State Machine](#raft-log-storage-vs-state-machine)
+    - [Relationship and Separation of Concerns](#relationship-and-separation-of-concerns)
+    - [Implementation in OpenRaft](#implementation-in-openraft)
+    - [Implementation in Raftor](#implementation-in-raftor)
+  - [Metadata vs. Logs](#metadata-vs-logs)
   - [Core Components](#core-components)
   - [Storage Operations](#storage-operations)
 - [Implementation Comparison](#implementation-comparison)
@@ -18,6 +22,11 @@ and make informed decisions when implementing their own Raft log storage.
   - [Memstore (In-Memory)](#memstore-in-memory)
   - [Rocksstore (RocksDB)](#rocksstore-rocksdb)
 - [State Machine Implementation](#state-machine-implementation)
+  - [Why State Machines Matter](#why-state-machines-matter)
+  - [Implementation Differences](#implementation-differences)
+    - [Memstore (In-Memory)](#memstore-in-memory-1)
+    - [Rocksstore (RocksDB)](#rocksstore-rocksdb-1)
+  - [Implications for Developers](#implications-for-developers)
 - [Implementation Highlights for New Users](#implementation-highlights-for-new-users)
 - [Conclusion](#conclusion)
 
@@ -25,17 +34,70 @@ and make informed decisions when implementing their own Raft log storage.
 
 ## Key Concepts
 
-### Raft Log Storage
+### Raft Log Storage vs. State Machine
 
-The Raft consensus algorithm requires persistent storage for its log entries and metadata to ensure consistency and
-durability across server restarts. The OpenRaft library defines interfaces that any storage implementation must satisfy:
+In a Raft implementation, there are two distinct but complementary components:
+
+1. **Log Storage**: Responsible for storing and managing the Raft log entries, votes, and metadata. It's the persistent
+   record of all commands that should be executed.
+2. **State Machine**: Responsible for applying log entries to update the application state. It represents the current
+   state of the application.
+
+#### Relationship and Separation of Concerns
+
+These components work together in a well-defined relationship:
+
+- **Log Storage** provides the history of commands (what should be done)
+- **State Machine** applies those commands to maintain the current state (what has been done)
+
+This separation of concerns is fundamental to the Raft protocol and offers several benefits:
+
+1. **Consistency**: The log serves as the single source of truth for all state changes
+2. **Recoverability**: A node can rebuild its state by replaying the log after a crash
+3. **Modularity**: Different state machine implementations can be used with the same log storage
+4. **Simplicity**: Each component has a clear, focused responsibility
+
+#### Implementation in OpenRaft
+
+The OpenRaft library formalizes this separation by defining distinct interfaces for each component:
 
 1. **RaftLogReader**: Interface for reading log entries and votes
 2. **RaftLogStorage**: Interface for all log storage operations including appending, truncating, and purging logs
+3. **RaftStateMachine**: Interface for applying log entries to the application state
+4. **RaftSnapshotBuilder**: Interface for creating snapshots of the application state
+
+#### Implementation in Raftor
+
+In the Raftor project:
+
+- **Both implementations** (memstore and rocksstore) provide log storage functionality
+- **Only the rocksstore implementation** provides a state machine implementation
+
+This difference is significant:
+
+- The **memstore** is suitable for testing and examples where state application isn't needed
+- The **rocksstore** provides a complete Raft implementation for production use
+
+A complete Raft-based application requires both components. When using the memstore, you would need to implement your
+own state machine to apply the replicated logs to your application state.
+
+### Metadata vs. Logs
+
+In a Raft implementation, there are two types of data that need to be stored:
+
+1. **Metadata**: Information about the Raft protocol state, including:
+    - Votes: Records which candidate a node has voted for
+    - Last purged log ID: Tracks which logs have been removed during compaction
+    - Committed index: Tracks which log entries have been committed
+
+   Metadata is critical for the Raft protocol's operation and must be persisted for correctness.
+
+2. **Logs**: The actual log entries that contain commands to be executed. Logs form the history of all operations that
+   should be applied to the state machine.
 
 ### Core Components
 
-Both implementations include these core components:
+Both log storage implementations include these core components:
 
 1. **Log Entries**: The actual data being replicated in the Raft cluster
 2. **Log State**: Tracks the last purged log ID and the last log ID
@@ -44,7 +106,7 @@ Both implementations include these core components:
 
 ### Storage Operations
 
-Both implementations support these essential operations:
+Both log storage implementations support these essential operations:
 
 1. **Append**: Add new log entries to the storage
 2. **Truncate**: Remove log entries after a specific index (used for handling inconsistencies)
@@ -66,6 +128,8 @@ Both implementations support these essential operations:
 | **Metadata Storage** | Stored in struct fields     | Stored in separate column family     |
 | **Log Storage**      | Stored in BTreeMap          | Stored in dedicated column family    |
 | **WAL Support**      | None                        | Explicit WAL flushing                |
+| **State Machine**    | Not implemented             | Fully implemented                    |
+| **Snapshot Support** | None                        | Full snapshot creation/restoration   |
 | **Use Case**         | Testing, examples           | Production systems                   |
 
 ## Implementation Details
@@ -121,12 +185,59 @@ Key characteristics:
 
 ## State Machine Implementation
 
-The rocksstore implementation also includes a state machine implementation (`RocksStateMachine`) that:
+### Why State Machines Matter
 
-- Implements `RaftStateMachine` for applying log entries
-- Implements `RaftSnapshotBuilder` for creating snapshots
-- Handles snapshot installation and retrieval
-- Manages the application state in RocksDB
+In a Raft-based system, the state machine is responsible for:
+
+1. **Applying log entries**: Transforming commands from the log into actual state changes
+2. **Maintaining application state**: Keeping track of the current state of the application
+3. **Providing snapshots**: Creating point-in-time captures of the state for faster recovery and new node initialization
+4. **Supporting queries**: Allowing clients to read the current state of the system
+
+Without a state machine, a Raft implementation can replicate logs but cannot apply them to maintain application state.
+This is a critical distinction between a complete Raft implementation and just a log replication mechanism.
+
+### Implementation Differences
+
+#### Memstore (In-Memory)
+
+The memstore implementation **does not include a state machine**. This is by design, as it's intended for:
+
+- **Testing and examples**: Where the focus is on the log replication aspects of Raft
+- **Simplified learning**: Allowing developers to understand the core Raft protocol without the complexity of state
+  machine implementation
+- **Minimal dependencies**: Providing a lightweight implementation with no external storage requirements
+
+In a production system using memstore, you would need to implement your own state machine that consumes the replicated
+logs and applies them to your application state.
+
+#### Rocksstore (RocksDB)
+
+The rocksstore implementation includes a complete state machine implementation (`RocksStateMachine`) that:
+
+- Implements `RaftStateMachine` for applying log entries to the application state
+- Implements `RaftSnapshotBuilder` for creating snapshots of the current state
+- Handles snapshot installation and retrieval for efficient state transfer
+- Manages the application state in RocksDB alongside the log storage
+- Provides a complete, production-ready Raft implementation
+
+The `RocksStateMachine` implementation demonstrates how to:
+
+1. Process different types of log entries (e.g., membership changes vs. application commands)
+2. Maintain consistency between the log and the state machine
+3. Create and restore from snapshots for efficient state transfer
+4. Handle errors and edge cases in state machine operations
+
+### Implications for Developers
+
+When choosing between these implementations or creating your own:
+
+1. **For production systems**: You'll need both log storage and a state machine implementation
+2. **For testing or learning**: The memstore implementation may be sufficient on its own
+3. **For custom applications**: You might use the rocksstore's state machine as a reference for implementing your own
+
+The separation of log storage and state machine in the OpenRaft design allows for flexibility in implementation while
+ensuring that all necessary components are present for a complete Raft system.
 
 ## Implementation Highlights for New Users
 
