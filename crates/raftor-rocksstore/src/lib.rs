@@ -26,6 +26,7 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = RocksRequest,
         R = RocksResponse,
+        NodeId = RocksNodeId
 );
 
 /**
@@ -59,6 +60,11 @@ pub struct RocksSnapshot {
 
 /// Create a pair of `RocksLogStore` and `RocksStateMachine` that are backed by the same RocksDB
 /// instance.
+///
+/// The RocksDB instance uses three column families to store different aspects of the Raft state:
+/// - "meta": Used by RocksLogStore to store Raft metadata like vote and term information
+/// - "logs": Used by RocksLogStore to store the actual Raft log entries
+/// - "sm_meta": Used by RocksStateMachine to store state machine snapshots for recovery
 pub async fn new<C, P: AsRef<Path>>(db_path: P) -> (RocksLogStore<C>, RocksStateMachine)
 where
     C: RaftTypeConfig,
