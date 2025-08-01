@@ -86,6 +86,67 @@ pub struct RocksStateMachine {
 }
 
 impl RocksStateMachine {
+    /// Creates a new RocksStateMachine instance and restores its state from the latest snapshot.
+    ///
+    /// This constructor initializes a new state machine with the provided RocksDB instance and
+    /// automatically attempts to restore the previous state from any existing snapshot stored
+    /// in the database. If no snapshot exists, the state machine starts with a default empty state.
+    ///
+    /// # Parameters
+    /// - `db`: An Arc-wrapped RocksDB instance that must have the "sm_meta" column family
+    ///
+    /// # Returns
+    /// A fully initialized RocksStateMachine instance with state restored from the latest snapshot
+    ///
+    /// # Implementation Details
+    ///
+    /// The initialization process follows these steps:
+    /// 1. Creates a new state machine instance with default (empty) state
+    /// 2. Attempts to retrieve the current snapshot from RocksDB's "sm_meta" column family
+    /// 3. If a snapshot exists, deserializes it from JSON and replaces the default state
+    /// 4. If no snapshot exists, keeps the default empty state
+    /// 5. Returns the initialized state machine ready for use
+    ///
+    /// # Production Safety Analysis
+    ///
+    /// ⚠️ **WARNING: This implementation is NOT production-safe** ⚠️
+    ///
+    /// The current implementation has several critical issues that make it unsuitable for production use:
+    ///
+    /// ## Critical Issues:
+    ///
+    /// 1. **Panic on snapshot retrieval failure** (Line 94):
+    ///    - Uses `.unwrap()` on `get_current_snapshot().await`
+    ///    - Will panic if RocksDB I/O fails or if there are permission issues
+    ///    - **Impact**: Complete application crash during startup
+    ///
+    /// 2. **Panic on deserialization failure** (Line 98):
+    ///    - Uses `.unwrap()` on `serde_json::from_slice()`
+    ///    - Will panic if snapshot data is corrupted or format has changed
+    ///    - **Impact**: Complete application crash during startup, potential data loss
+    ///
+    /// ## Production Recommendations:
+    ///
+    /// To make this function production-safe, the following changes are required:
+    ///
+    /// 1. **Replace `.unwrap()` with proper error handling**:
+    /// 2. **Add comprehensive logging** for debugging startup issues
+    /// 3. **Implement snapshot validation** to detect corruption early
+    /// 4. **Add recovery strategies** for corrupted snapshots (e.g., fallback to default state)
+    /// 5. **Consider making the function fallible** by returning `Result<RocksStateMachine, Error>`
+    ///
+    /// ## Current Use Cases:
+    ///
+    /// This implementation is acceptable for:
+    /// - Development and testing environments
+    /// - Proof-of-concept applications
+    /// - Scenarios where application crashes are acceptable
+    ///
+    /// ## Migration Path:
+    ///
+    /// For production deployment, consider implementing a `try_new()` variant that returns
+    /// a `Result` and handles errors gracefully, while keeping this method for backward compatibility
+    /// in non-production scenarios.
     pub async fn new(db: Arc<DB>) -> RocksStateMachine {
         let mut state_machine = Self {
             db,

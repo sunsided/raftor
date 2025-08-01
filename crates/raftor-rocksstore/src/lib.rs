@@ -61,27 +61,61 @@ pub struct RocksSnapshot {
 /// Create a pair of `RocksLogStore` and `RocksStateMachine` that are backed by the same RocksDB
 /// instance.
 ///
+/// This factory function creates a complete Raft storage solution by initializing both the log
+/// storage and state machine components that share a single RocksDB database instance. This
+/// design ensures data consistency and efficient resource utilization.
+///
+/// ## Database Structure
+///
 /// The RocksDB instance uses three column families to store different aspects of the Raft state:
-/// - "meta": Used by RocksLogStore to store Raft metadata like vote and term information
-/// - "logs": Used by RocksLogStore to store the actual Raft log entries
-/// - "sm_meta": Used by RocksStateMachine to store state machine snapshots for recovery
+/// - **"meta"**: Used by RocksLogStore to store Raft metadata like vote and term information
+/// - **"logs"**: Used by RocksLogStore to store the actual Raft log entries with sequential indexing
+/// - **"sm_meta"**: Used by RocksStateMachine to store state machine snapshots for recovery
+///
+/// ## Implementation Details
+///
+/// The function performs the following initialization steps:
+/// 1. **Database Configuration**: Sets up RocksDB options to automatically create missing column families and the database if it doesn't exist
+/// 2. **Column Family Setup**: Creates descriptors for the three required column families with default options
+/// 3. **Database Opening**: Opens the RocksDB instance with all column families configured
+/// 4. **Component Creation**: Instantiates both RocksLogStore and RocksStateMachine with shared database access
+/// 5. **State Recovery**: The RocksStateMachine automatically recovers its previous state from any existing snapshot
+///
+/// ## Error Handling
+///
+/// **⚠️ Production Warning**: This function uses `.unwrap()` for database operations, which will
+/// cause the application to panic if the database cannot be opened. For production use, consider
+/// implementing proper error handling and returning a `Result` type.
+///
+/// ## Usage Example
+///
+/// ```rust
+/// let (log_store, state_machine) = new::<TypeConfig, _>("/path/to/db").await;
+/// ```
 pub async fn new<C, P: AsRef<Path>>(db_path: P) -> (RocksLogStore<C>, RocksStateMachine)
 where
     C: RaftTypeConfig,
 {
+    // Configure RocksDB options for automatic database and column family creation
     let mut db_opts = Options::default();
-    db_opts.create_missing_column_families(true);
-    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true); // Auto-create missing column families
+    db_opts.create_if_missing(true); // Create database if it doesn't exist
 
-    let meta = ColumnFamilyDescriptor::new("meta", Options::default());
-    let sm_meta = ColumnFamilyDescriptor::new("sm_meta", Options::default());
-    let logs = ColumnFamilyDescriptor::new("logs", Options::default());
+    // Define column family descriptors for the three storage components
+    let meta = ColumnFamilyDescriptor::new("meta", Options::default()); // Raft metadata storage
+    let sm_meta = ColumnFamilyDescriptor::new("sm_meta", Options::default()); // State machine snapshots
+    let logs = ColumnFamilyDescriptor::new("logs", Options::default()); // Raft log entries
 
+    // Open the RocksDB database with all required column families
+    // TODO: Replace .unwrap() with proper error handling for production use
     let db = DB::open_cf_descriptors(&db_opts, db_path, vec![meta, sm_meta, logs]).unwrap();
 
+    // Wrap the database in an Arc for shared ownership between components
     let db = Arc::new(db);
+
+    // Create and return both storage components sharing the same database instance
     (
-        RocksLogStore::new(db.clone()),
-        RocksStateMachine::new(db).await,
+        RocksLogStore::new(db.clone()),   // Log storage component
+        RocksStateMachine::new(db).await, // State machine component (with async recovery)
     )
 }
