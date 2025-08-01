@@ -1,0 +1,9 @@
+[package]
+name = "raftor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+openraft = { workspace = true }
+raftor-memstore = { path = "../../crates/raftor-memstore" }
+raftor-rocksstore = { path = "../../crates/raftor-rocksstore" }

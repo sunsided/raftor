@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["bins/*", "crates/*"]
+default-members = ["bins/raftor", "crates/*"]
+
+[workspace.dependencies]
+openraft = { version = "0.10", git = "https://github.com/databendlabs/openraft.git", branch = "release-0.10" }

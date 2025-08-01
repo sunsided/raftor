@@ -1,0 +1,12 @@
+[package]
+name = "raftor-memstore"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["serde"]
+serde = ["openraft/serde"]
+
+[dependencies]
+openraft = { workspace = true, features = ["type-alias"] }
+tokio = { version = "1.0", default-features = false, features = ["sync"] }
