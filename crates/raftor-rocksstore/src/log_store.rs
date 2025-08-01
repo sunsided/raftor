@@ -485,13 +485,32 @@ where
     ///
     /// - There must not be a **hole** in logs. Because Raft only examine the last log id to ensure
     ///   correctness.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation appends log entries to RocksDB by:
+    /// 1. Iterating through each entry and storing it individually in the "logs" column family
+    /// 2. Converting each log index to a binary key format using `id_to_bin` for efficient storage and retrieval
+    /// 3. Serializing each entry to JSON before storing it
+    /// 4. Explicitly flushing the Write-Ahead Log (WAL) to ensure durability before notifying the callback
+    /// 5. Calling the callback with a success result once all entries are persisted
+    ///
+    /// The implementation ensures that entries are immediately readable after being written to RocksDB's
+    /// memory tables, and durable after the WAL flush completes. This satisfies the Raft requirement
+    /// that entries must be readable when the method returns and persisted when the callback is called.
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), StorageError<C>>
     where
         I: IntoIterator<Item = EntryOf<C>> + Send,
     {
+        // Iterate through each entry and store it in RocksDB
         for entry in entries {
+            // Convert the log index to a binary key format
             let id = id_to_bin(entry.index());
+            // Verify the conversion is correct (sanity check)
             assert_eq!(bin_to_id(&id), entry.index());
+
+            // Store the entry in the "logs" column family with the binary key
+            // The entry is serialized to JSON before storage
             self.db
                 .put_cf(
                     self.cf_logs(),
@@ -501,11 +520,14 @@ where
                 .map_err(|e| StorageError::write_logs(&e))?;
         }
 
+        // Ensure durability by flushing the Write-Ahead Log
+        // This guarantees that entries are persisted to disk before the callback is called
         self.db
             .flush_wal(true)
             .map_err(|e| StorageError::write_logs(&e))?;
 
-        // If there is error, the callback will be dropped.
+        // Notify the callback that IO has completed successfully
+        // If there is an error earlier, the callback will be dropped
         callback.io_completed(Ok(()));
         Ok(())
     }
