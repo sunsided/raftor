@@ -270,8 +270,8 @@ mod meta {
         }
     }
 
-    pub(crate) struct LastPurged {}
-    pub(crate) struct Vote {}
+    pub(crate) struct LastPurged;
+    pub(crate) struct Vote;
 
     impl<C> StoreMeta<C> for LastPurged
     where
@@ -284,6 +284,7 @@ mod meta {
             ErrorSubject::Store
         }
     }
+
     impl<C> StoreMeta<C> for Vote
     where
         C: RaftTypeConfig,
@@ -297,14 +298,35 @@ mod meta {
     }
 }
 
-/// converts an id to a byte vector for storing in the database.
-/// Note that we're using big endian encoding to ensure correct sorting of keys
+/// Converts an `u64` log entry index into bytes for storing in RocksDB.
+///
+/// The index is encoded as an 8-byte big endian number to ensure correct lexicographical sorting
+/// of keys in RocksDB. This encoding allows keys to be ordered naturally when iterating the database.
+/// When reading the bytes back, use [`bin_to_id`] to decode the u64 value.
+///
+/// # Returns
+/// A Vec<u8> containing the 8-byte big endian encoded index
+///
+/// # Panics
+/// Will panic if writing the u64 to the buffer fails, which should never happen as the buffer is
+/// pre-allocated with sufficient capacity.
 fn id_to_bin(id: u64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8);
     buf.write_u64::<BigEndian>(id).unwrap();
     buf
 }
 
+/// Converts bytes stored in RocksDB into a log entry index (`u64`).
+///
+/// This function reads the first 8 bytes of a buffer in big endian order and converts it to an `u64`.
+/// It is used to read log entry indexes from RocksDB keys when iterating over entries in the log store.
+/// The bytes are expected to be encoded with big endian to maintain the correct sort order in RocksDB.
+///
+/// This is the counterpart to [`id_to_bin`] which converts indexes to bytes for storage.
+///
+/// # Panics
+///
+/// Panics if the input buffer is less than 8 bytes or if the bytes cannot be read as a u64.
 fn bin_to_id(buf: &[u8]) -> u64 {
     (&buf[0..8]).read_u64::<BigEndian>().unwrap()
 }
