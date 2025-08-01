@@ -297,6 +297,17 @@ where
     /// See: [log-stream](`crate::docs::protocol::replication::log_stream`)
     ///
     /// [`RaftLogStorage::save_vote`]: crate::storage::RaftLogStorage::save_vote
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation retrieves the vote from the "meta" column family using the key defined
+    /// by the `meta::Vote` type. It leverages the generic `get_meta` method which handles:
+    /// - Reading the raw bytes from RocksDB
+    /// - Deserializing the JSON-encoded vote data
+    /// - Proper error handling through the StoreMeta trait
+    ///
+    /// The vote is stored as a single key-value pair in the metadata column family, making
+    /// retrieval efficient and atomic.
     async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, StorageError<C>> {
         self.get_meta::<meta::Vote>()
     }
@@ -314,6 +325,15 @@ where
 /// - All write-IO must be serialized, i.e., the internal implementation must **NOT** apply a latter
 ///   write request before a former write request is completed. This rule applies to both `vote` and
 ///   `log` IO. E.g., Saving a vote and appending a log entry must be serialized too.
+///
+/// # RocksDB Implementation
+///
+/// The RocksLogStore implements this trait by:
+/// - Using RocksDB's column families to separate metadata and log entries
+/// - Ensuring durability through explicit WAL (Write-Ahead Log) flushing
+/// - Leveraging RocksDB's range operations for efficient log truncation and purging
+/// - Maintaining atomic updates for critical metadata like votes
+/// - Serializing operations through RocksDB's internal concurrency control
 impl<C> RaftLogStorage<C> for RocksLogStore<C>
 where
     C: RaftTypeConfig,
@@ -329,12 +349,25 @@ where
     /// The impl should **not** consider the applied log id in state machine.
     /// The returned `last_log_id` could be the log id of the last present log entry, or the
     /// `last_purged_log_id` if there is no entry at all.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation determines the log state by:
+    /// 1. Finding the last log entry by creating a reverse iterator from the end of the "logs" column family
+    /// 2. Deserializing the entry (if found) to extract its log ID
+    /// 3. Retrieving the last purged log ID from the metadata store
+    /// 4. Handling the case where no logs exist by using the last purged log ID as the last log ID
+    ///
+    /// The method leverages RocksDB's ability to efficiently seek to the end of a sorted key range,
+    /// making it a constant-time operation regardless of the number of log entries.
     async fn get_log_state(&mut self) -> Result<LogState<C>, StorageError<C>> {
+        // Get the last log entry by creating a reverse iterator from the end
         let last = self
             .db
             .iterator_cf(self.cf_logs(), rocksdb::IteratorMode::End)
             .next();
 
+        // Extract the log ID from the last entry if it exists
         let last_log_id = match last {
             None => None,
             Some(res) => {
@@ -345,8 +378,10 @@ where
             }
         };
 
+        // Get the last purged log ID from metadata
         let last_purged_log_id = self.get_meta::<meta::LastPurged>()?;
 
+        // If there are no logs, use the last purged log ID as the last log ID
         let last_log_id = match last_log_id {
             None => last_purged_log_id.clone(),
             Some(x) => Some(x),
@@ -362,6 +397,18 @@ where
     ///
     /// The method is intentionally async to give the implementation a chance to use asynchronous
     /// primitives to serialize access to the common internal object, if needed.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation simply returns a clone of the RocksLogStore itself, since it implements
+    /// both RaftLogStorage and RaftLogReader traits. The cloning is efficient because:
+    ///
+    /// 1. The RocksDB instance is wrapped in an Arc, so only the reference count is incremented
+    /// 2. The PhantomData marker has zero size
+    ///
+    /// This approach allows multiple readers to access the log store concurrently without
+    /// blocking each other, while still maintaining consistency through RocksDB's internal
+    /// concurrency control.
     async fn get_log_reader(&mut self) -> Self::LogReader {
         self.clone()
     }
