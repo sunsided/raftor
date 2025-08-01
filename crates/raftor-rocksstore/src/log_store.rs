@@ -418,8 +418,22 @@ where
     /// ### To ensure correctness:
     ///
     /// The vote must be persisted on disk before returning.
+    ///
+    /// # Implementation Details
+    ///
+    /// This implementation retrieves the vote from the "meta" column family using the key defined
+    /// by the `meta::Vote` type. It leverages the generic `put_meta` method which handles:
+    /// - Serializing the vote data to JSON
+    /// - Writing it to RocksDB with the appropriate key
+    /// - Proper error handling through the StoreMeta trait
+    ///
+    /// After writing the vote, it explicitly flushes the Write-Ahead Log (WAL) to ensure
+    /// durability before returning, as required by the Raft protocol for vote persistence.
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), StorageError<C>> {
+        // Store the vote in the metadata column family
         self.put_meta::<meta::Vote>(vote)?;
+
+        // Ensure the vote is persisted to disk by flushing the WAL
         self.db
             .flush_wal(true)
             .map_err(|e| StorageError::write_vote(&e))?;
