@@ -1,0 +1,39 @@
+---
+status: accepted
+---
+
+# Control plane: in-memory state machine, Raft log in fjall, automatic voters
+
+The control-plane state machine (membership, the shard table, settings) is a plain struct in
+memory; a snapshot serializes all of it (a few KB) and is installed in one piece. Only the Raft
+log and its metadata are persisted, in fjall. RocksDB is retired: the existing
+`raftor-rocksstore` serves as a reference until the fjall log store passes openraft's storage
+test suite, and is then deleted.
+
+Exactly one designated node bootstraps a cluster (StatefulSet ordinal 0, or `bootstrap = true`);
+every other node finds seeds through a `Discovery` interface (static list or DNS, which covers
+Kubernetes headless services), asks the leader to join as a learner, and retries rather than
+forming a cluster of its own. A node generates its `NodeId` on first start and stores it in
+its data directory; a fresh disk means a new node. The leader keeps a configured voter count
+(3 or 5) by promoting learners and detects dead nodes from replication timeouts in v1 (foca
+later). Shards are balanced by count, one Handoff at a time and rate-limited.
+
+A graceful Handoff of shard S from node A to node B has two phases. The leader commits
+`BeginHandoff(S, B)`; A stops accepting new requests for S and answers them with a "moving"
+reply naming B, so senders retry after a short backoff; A drains running turns within the
+cancellation grace period, commits and deactivates them, and confirms; the leader commits
+`CompleteHandoff`, which carries the new epoch, and B activates grains lazily from storage.
+When A is dead, the leader instead reassigns its shards directly with new epochs, and epoch
+fencing protects against A if it was only cut off by a network partition. Buffering requests
+during a Handoff may come later. A node receiving SIGTERM tells the leader it is leaving, has
+all its shards handed off gracefully, leaves membership (after a replacement voter has been
+promoted if it was a voter) and exits; shards still held when the termination grace period
+runs out are reassigned through the crash path.
+
+## Considered Options
+
+- **Keep RocksDB.** Rejected: the control-plane state is tiny and rarely written, and RocksDB
+  brings a C++ toolchain, slow builds and awkward cross-compilation. fjall is pure Rust and is
+  already used for dev grain storage.
+- **A fixed voter list managed by operators.** Rejected for v1; a static list from Kubernetes
+  can still feed discovery.
