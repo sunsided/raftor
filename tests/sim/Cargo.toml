@@ -1,0 +1,18 @@
+[package]
+name = "raftor-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Deterministic turmoil simulations of a Raftor control-plane cluster"
+publish = false
+
+[dependencies]
+openraft = { workspace = true, features = ["serde", "type-alias"] }
+openraft-memstore = "0.10.2"
+openraft-rt = "0.10.2"
+openraft-rt-tokio = "0.10.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.39", features = ["io-util", "time", "macros", "rt"] }
+tracing = "0.1"
+turmoil = "0.7.2"

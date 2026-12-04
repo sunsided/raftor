@@ -51,9 +51,21 @@ iceoryx2 is deferred (ADR 0014).
      time) are tested;
    - one turmoil test runs the example grain;
    - a criterion benchmark records local call latency and throughput as a baseline.
-2. **Simulation harness and telemetry** (ADR 0012): the full `tests/sim` harness with seeded
-   runs in CI, shuttle or loom on the mailbox and arena, and `raftor-telemetry` with
-   tracing, OpenTelemetry and metrics.
+2. **Simulation harness and telemetry** (ADR 0012).
+   - Done:
+     - `tests/sim` (`raftor-sim`) runs a three-node openraft cluster over turmoil. It covers
+       an isolated leader, crash and restart from storage, and links that drop 20 % of
+       messages, each under four seeds.
+     - After every step it checks election safety. At the end it checks that the cluster
+       converged and that no acknowledged write was lost.
+     - A proptest model test checks `raftor-raft-store`, including reopening the store.
+   - Open:
+     - Build with `--cfg tokio_unstable`, so that a seed also fixes how tokio orders tasks.
+     - Run the simulation against the fjall store; it uses openraft's in-memory store today.
+     - shuttle or loom on the mailbox and arena.
+     - `raftor-telemetry`.
+   - With step 6: a docker compose cluster with Toxiproxy for black-box fault tests of the
+     real binary.
 3. **Control plane** (ADR 0010): the in-memory membership and shard-table state machine in
    `raftor-domain`, with its last snapshot persisted next to the log in fjall (ADR 0010
    amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Fold

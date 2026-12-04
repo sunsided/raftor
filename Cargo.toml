@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["bins/*", "crates/raftor-memstore", "crates/platform/*"]
-default-members = ["bins/raftor", "crates/raftor-memstore", "crates/platform/*"]
+members = ["bins/*", "crates/raftor-memstore", "crates/platform/*", "tests/sim"]
+default-members = ["bins/raftor", "crates/raftor-memstore", "crates/platform/*", "tests/sim"]
 
 [workspace.package]
 license = "EUPL-1.2 OR MIT OR Apache-2.0"
