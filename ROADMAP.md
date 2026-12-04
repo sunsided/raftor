@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-10-22. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
+Status as of 2026-10-22; next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
 and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 ## Current state
@@ -17,29 +17,50 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 ## Next steps
 
-Design: [`docs/research/orleans-to-rust.md`](docs/research/orleans-to-rust.md) and ADRs
-0002–0012 in [`docs/adr/`](docs/adr/).
+Design: [`docs/research/orleans-to-rust.md`](docs/research/orleans-to-rust.md), ADRs
+0002–0014 in [`docs/adr/`](docs/adr/), and
+[`docs/research/orleans-history-and-licensing.md`](docs/research/orleans-history-and-licensing.md)
+for licensing and Orleans' version history. No actor framework is used (ADR 0013), and
+iceoryx2 is deferred (ADR 0014).
 
-0. **Workspace layout** (ADR 0011). Create the tiered crate skeleton under
-   `crates/{platform,domain,features,app}`, the import-rule test in CI (Cargo dependencies
-   and `use` paths), fmt/clippy/test in CI, and pin openraft to a release tag.
-1. **Single-node grain runtime, no Raft.** Crates: `raftor-domain`, `raftor-macros`,
-   `raftor-activation`, `raftor-storage` (in-memory), `raftor-codec`, `raftor`.
+0. **Workspace** (ADR 0011, amended 2026-12-04):
+   - set `members` to `["bins/*", "crates/*", "crates/*/*"]`;
+   - add CI with fmt, clippy and test;
+   - pin openraft to a release tag.
+
+   Crates are created when their code lands. The import-rule test waits until two tiers hold
+   real code.
+1. **Single-node grain runtime on a thin `Runtime` interface, no Raft.**
+   - Crates: `raftor-rt` (time, spawn and randomness, with a tokio adapter and a minimal
+     turmoil adapter), `raftor-domain` (ids, `CallError`, turn and gate rules, the
+     `GrainStorage` trait), `raftor-codec`, `raftor-activation` (arena, scheduler, in-memory
+     storage provider), `raftor-macros`, `raftor`.
+   - The `Runtime` interface comes first because idle deactivation and deadlines need time,
+     and ADR 0012 rejects retrofitting it.
+
    Done when:
    - an `Account` example grain works with exclusive and shared turns, plus one grain using
      `#[grain(parallel)]`;
    - staged state commits through the in-memory provider, and tests show the output gate
      holding replies until the commit;
-   - the panic → poison → reload path and idle deactivation are tested;
+   - shared turns cannot reach `ctx.state_mut()`, and this is checked by a compile-fail test;
+   - writer preference is tested: a queued exclusive turn is not starved;
+   - timers run as exclusive turns;
+   - the panic → poison → reload path, quarantine, and idle deactivation (under simulated
+     time) are tested;
+   - one turmoil test runs the example grain;
    - a criterion benchmark records local call latency and throughput as a baseline.
-2. **`Runtime` interface and simulation harness** (ADR 0012): `raftor-rt` with tokio and
-   turmoil adapters, `tests/sim`, `raftor-telemetry` with tracing, OpenTelemetry and metrics.
+2. **Simulation harness and telemetry** (ADR 0012): the full `tests/sim` harness with seeded
+   runs in CI, shuttle or loom on the mailbox and arena, and `raftor-telemetry` with
+   tracing, OpenTelemetry and metrics.
 3. **Control plane** (ADR 0010): `raftor-raft-store` on fjall passing openraft's storage test
    suite; the in-memory membership and shard-table state machine in `raftor-domain`;
    `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Retire
    `raftor-rocksstore` and fold `raftor-memstore` into `tests/sim`.
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
-   caching over an in-memory transport; leases.
+   caching over an in-memory transport. Leases, with their period and drift bound fixed
+   against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
+   waiting for lease expiry (ADR 0010 amendment).
 5. **Fencing and Handoff** (ADRs 0003, 0004): epoch-conditional writes, graceful and crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.
@@ -50,7 +71,9 @@ Design: [`docs/research/orleans-to-rust.md`](docs/research/orleans-to-rust.md) a
 8. **Later:** per-shard directory and placement policies, Migration, load-aware balancing and
    automatic splits, foca failure detection, version-aware routing, external clients via
    gateways, FoundationDB provider, replicated-shard storage tier, thread-per-core, WASM
-   grains, dashboard and SQL introspection.
+   grains, dashboard and SQL introspection, an iceoryx2 same-host transport if benchmarks
+   call for it (ADR 0014), and a patent freedom-to-operate check before shipping any code
+   ported from Orleans.
 
 ## Known gaps in existing code
 

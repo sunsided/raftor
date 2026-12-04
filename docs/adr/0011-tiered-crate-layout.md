@@ -31,3 +31,19 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
 - **Crates by technical concern without tiers.** Rejected: the file list would not show which
   tier a change touches.
 - **Allowed feature-to-feature dependencies.** Rejected: the graph tangles quickly.
+
+## Amendments
+
+- 2026-12-04: Crates are created when their first code lands, not up front. The tier
+  directories and rules stay the target. Roadmap step 1 starts with `raftor-rt` (platform),
+  `raftor-codec` (platform), `raftor-domain`, `raftor-activation` (features), `raftor`
+  and `raftor-macros` (app). The import-rule test arrives once two tiers hold real code.
+  Compile-time enforcement still holds for every crate that exists.
+- 2026-12-04: The workspace `members` must list `crates/*/*`, because `crates/*` does not reach
+  nested tier directories.
+- 2026-12-04: The grain storage contract (`GrainStorage`, `Etag`) is a trait in
+  `raftor-domain`, because it uses Grain Id and epoch. The in-memory provider lives in
+  `raftor-activation` until a second provider exists. Providers are then feature-tier crates
+  (`raftor-storage-fjall`, `raftor-storage-postgres`), not platform crates.
+- 2026-12-04: `raftor-memstore` and `raftor-rocksstore` stay outside the tiers until they are
+  retired (ADR 0010).

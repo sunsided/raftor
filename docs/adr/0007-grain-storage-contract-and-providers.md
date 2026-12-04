@@ -22,3 +22,9 @@ refuses to start a cluster of more than one node when a grain type uses it.
   one struct.
 - **FoundationDB first.** Deferred: strongest consistency, but a separate cluster to operate,
   hard limits (5 s and 10 MB per transaction, 100 KB per value) and a C client library.
+
+## Amendments
+
+- 2026-12-04: Reminders are keyed by `hash(GrainId)`, as stated here. The shard is derived
+  from the hash, so a shard's reminders are one range scan, and splits move no data.
+  `orleans-to-rust.md` §4.6 ("keyed by shard") was corrected.

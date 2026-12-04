@@ -39,3 +39,11 @@ application error from an infrastructure error.
 
 - Nodes advertise their registered grain type ids in the connection handshake, which checks
   that every node hosts every grain type (a v1 rule).
+
+## Amendments
+
+- 2026-12-04: Upgrades in v1. Since every node must host every grain type and serve the
+  same interface versions, rolling upgrades work only for changes that keep every interface
+  version. Field-tagged encoding allows adding and removing fields without a version bump.
+  An interface version bump needs a full cluster restart until version-aware routing exists
+  (ROADMAP "Later"). `orleans-to-rust.md` §4.7 describes that later state, not v1.

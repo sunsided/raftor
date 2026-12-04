@@ -25,3 +25,12 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
 - Storage applies one rule: reject a write when `stored.epoch > writer.epoch`.
 - The shard hash must be stable and identical on every node (a fixed-seed hash such as
   xxh3), unlike randomized hashers used for local maps.
+
+## Amendments
+
+- 2026-12-04: A split does not disturb running activations. They stay on the same owner
+  and adopt the halves' new epoch for their next write. That write passes the storage rule,
+  because the stored epoch is the parent's, which is lower. Requests still carrying the parent
+  epoch are rejected with the newer table version, as for any stale epoch.
+- 2026-12-04: The shard hash is xxh3-64 with seed 0, chosen now, because changing it later
+  remaps every grain.

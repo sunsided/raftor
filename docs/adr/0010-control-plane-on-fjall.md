@@ -34,6 +34,21 @@ runs out are reassigned through the crash path.
 
 - **Keep RocksDB.** Rejected: the control-plane state is tiny and rarely written, and RocksDB
   brings a C++ toolchain, slow builds and awkward cross-compilation. fjall is pure Rust and is
-  already used for dev grain storage.
+  also planned as the single-node dev grain-storage provider (ADR 0007).
 - **A fixed voter list managed by operators.** Rejected for v1; a static list from Kubernetes
   can still feed discovery.
+
+## Amendments
+
+- 2026-12-04: Crash reassignment waits for the lease. The leader reassigns a dead or
+  unreachable node's shards only after the lease period plus the drift bound have passed since
+  that node's last acknowledged contact (ADR 0004, amended). Epoch fencing alone protects only
+  stored, gated grains; the wait protects volatile and ungated grains.
+- 2026-12-04: Safe bootstrap. Before the designated node bootstraps, it asks Discovery for
+  peers. If any peer reports a cluster id, it joins that cluster as a new node instead. This
+  stops ordinal 0 with a lost disk from founding a second cluster while its peers are up. If
+  no peer answers, the node still bootstraps, so a partition at that moment can still split
+  the cluster. Operators who need to rule that out disable automatic bootstrap and set it
+  explicitly once.
+- 2026-12-04: Corrected "fjall … is already used for dev grain storage"; fjall was not yet
+  a dependency.

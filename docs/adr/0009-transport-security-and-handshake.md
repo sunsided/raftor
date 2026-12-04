@@ -30,3 +30,11 @@ reject mismatches.
 ## Consequences
 
 - The cluster id stops two clusters from merging through misconfigured seeds or DNS.
+
+## Amendments
+
+- 2026-12-04: rustls uses the `ring` crypto provider. aws-lc-rs needs CMake and a heavier C
+  toolchain, which works against the build simplicity that ADR 0010 gave as a reason for
+  dropping RocksDB. aws-lc-rs may be offered later as a feature for FIPS deployments.
+- 2026-12-04: The transport interface also allows a future same-host shared-memory transport
+  (ADR 0014).

@@ -28,3 +28,16 @@ activation that is in a shared turn.
 
 - Code that needs a callback during an exclusive turn has to be restructured: send a
   one-way message, or finish the turn and continue in the next message.
+
+## Amendments
+
+- 2026-12-04: Writer preference. Once an exclusive turn is queued, an activation admits no
+  new shared turns until it has run. Without this, a steady stream of shared turns could
+  starve an exclusive turn waiting for `Arc::get_mut` in parallel grains, and could do the
+  same on the single task in default grains.
+- 2026-12-04: State access follows the turn kind. A shared turn's context offers only
+  `ctx.state()`; `ctx.state_mut()` (ADR 0006) exists only on the exclusive turn's context. The
+  two are distinct types, so the compiler enforces this.
+- 2026-12-04: Grain timers run as exclusive turns and never overlap other turns of the
+  activation (Orleans 8 made non-interleaving timers the default for the same reason). A
+  timer can be declared shared explicitly.

@@ -2,13 +2,14 @@
 status: accepted
 ---
 
-# Orleans-style virtual actors with an Actix-style message API
+# Orleans-style virtual actors with typed grain interfaces
 
 Raftor is a Rust take on Microsoft Orleans: grains are addressed by identity, always
 exist logically, are activated on first call and deactivated when idle, and callers never
-manage their lifecycle or location. We borrow Actix's typed message API (one `Handler<M>`
-per message type with its own response type, one-message-at-a-time mailboxes, a separate
-context) but not its lifecycle or addressing model.
+manage their lifecycle or location. Calls are typed: each message has its own response type, an
+activation processes turns according to the turn model (ADR 0005), and grain code sees a
+separate context. Neither Actix's lifecycle and addressing model nor the crate itself is used
+(ADR 0013).
 
 ## Considered Options
 
@@ -31,3 +32,9 @@ context) but not its lifecycle or addressing model.
 - Further reading: Bernstein et al., "Orleans: Distributed Virtual Actors for
   Programmability and Scalability" (2014); Proto.Actor Cluster; Akka Cluster Sharding;
   the Rust crates `coerce`, `kameo` and `ractor`/`ractor_cluster` for API ideas.
+
+## Amendments
+
+- 2026-12-04: Retitled from "…with an Actix-style message API". The decision was always
+  interface traits expanded by a macro (Consequences); the Actix framing suggested a
+  dependency that ADR 0013 rules out.

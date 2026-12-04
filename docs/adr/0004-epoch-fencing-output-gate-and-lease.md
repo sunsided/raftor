@@ -33,3 +33,14 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
 - A call that needs an answer and is made mid-turn must be sent immediately; the gate only
   holds replies and one-way messages (the same limit as Cloudflare Durable Objects).
 - Every state-changing call waits for one storage commit before its reply is released.
+
+## Amendments
+
+- 2026-12-04: Lease timing. Let `L` be the lease period and `D` an upper bound on clock-rate
+  drift and process pause. A node stops serving when `L` has passed since its last
+  acknowledged contact with the leader. The leader reassigns a dead or unreachable node's
+  shards only after `L + D` have passed since that node's last acknowledged contact (ADR 0010).
+  `L` must exceed the Raft election timeout, so that a leader change does not expire leases.
+  Default values are decided with leases (ROADMAP step 4), before Handoff.
+- 2026-12-04: `docs/research/orleans-to-rust.md` §4.2 said the gate also holds outgoing calls.
+  This ADR is authoritative: calls made mid-turn are sent immediately.

@@ -6,6 +6,8 @@ where they differ, the ADRs in [`docs/adr/`](../adr/) (0003–0012) are authorit
 [Orleans internals](sources/orleans-internals.md),
 [prior art (Dapr, Durable Objects, Restate, Akka, …)](sources/prior-art.md),
 [Rust building blocks](sources/rust-ecosystem.md).
+Licensing, Orleans 1.x–9.x history and lessons from other systems:
+[`orleans-history-and-licensing.md`](orleans-history-and-licensing.md).
 Claims marked *[unverified]* in those reports remain unverified here.
 
 The question: what makes Orleans special, and what does an Orleans-class runtime look like if
@@ -112,8 +114,9 @@ yet learned of the change may still compute, but it cannot commit and cannot emi
    epochs. This generalizes Orleans' ETags (Temporal RangeID, Restate epochs).
 3. Every request carries the target `(shard, epoch)` as the sender sees it. Receivers reject
    mismatches and include their newer table version, so senders refresh. Forward at most once.
-4. **Output gate** (from Cloudflare Durable Objects): replies and outgoing calls of a turn
-   that wrote state are held until the conditional write commits. If the commit fails, they
+4. **Output gate** (from Cloudflare Durable Objects): replies and one-way messages of a turn
+   that wrote state are held until the conditional write commits; calls that need an answer
+   are sent immediately (ADR 0004). If the commit fails, they
    become errors and the activation is dropped.
 5. **Node lease:** a node that has not heard from the leader within the lease period stops
    serving. Stored, gated grains don't need it for safety; volatile and ungated grains rely on
@@ -190,8 +193,9 @@ no storage skip 2 and 4.
 
 ### 4.6 Durable timers and reminders
 
-- Reminders live with the shard: they are stored in grain storage, keyed by shard, and
-  loaded by the owner on assignment. They fail over with ownership, with no separate
+- Reminders live with the shard: they are stored in grain storage, keyed by
+  `hash(GrainId)` so a shard's reminders are one range scan (ADR 0007), and loaded by the
+  owner on assignment. They fail over with ownership, with no separate
   scheduler to keep consistent (Restate's timer index; Dapr needed a whole Scheduler
   service).
 - Timers are per activation, never overlap, and do not keep a grain alive unless they ask
@@ -226,9 +230,9 @@ no storage skip 2 and 4.
 - **Fast path:** a positional codec (bitcode or postcard), negotiated per connection when
   schema hashes match.
 - **Do not use bincode; its repository is archived.**
-- **Rolling upgrades:** members advertise supported interface versions in the Raft state
-  machine, so routing and placement know which nodes can serve which versions. An
-  incompatible activation is deactivated and re-placed, as in Orleans.
+- **Rolling upgrades (after v1; ADR 0008 amendment):** members advertise supported interface
+  versions in the Raft state machine, so routing and placement know which nodes can serve
+  which versions. An incompatible activation is deactivated and re-placed, as in Orleans.
 
 ### 4.8 Grain state storage tiers
 
@@ -259,7 +263,8 @@ configuration.
   that thread-per-core later means "one `LocalRuntime` or compio executor per core owning a
   shard subset", without API changes. Keep grain futures `Send` in v1.
 - **Transport:** one long-lived TCP connection per node pair (later per core), with
-  pipelining, `LengthDelimitedCodec`, and rustls with aws-lc-rs. Snapshots and state
+  pipelining, `LengthDelimitedCodec`, and rustls with the `ring` provider (ADR 0009
+  amendment). Snapshots and state
   transfer go on separate connections to avoid head-of-line blocking. QUIC (quinn) remains an
   option. gRPC (tonic) is acceptable for admin only.
 - **Deterministic simulation from day one:**
@@ -302,6 +307,8 @@ All accepted on 2026-10-22; see [`docs/adr/`](../adr/).
 | 0010 | In-memory control-plane state machine, Raft log in fjall, automatic voters, Discovery |
 | 0011 | Tiered crates (platform/domain/features/app); feature contracts as domain traits |
 | 0012 | Deterministic simulation and observability from the start |
+| 0013 | Own activation layer on tokio; no actor framework dependency (2026-12-04) |
+| 0014 | Shared-memory IPC (iceoryx2) deferred behind the transport interface (2026-12-04) |
 
 Phase 1 also keeps the Shard Owner as host of every activation in its shard; the per-shard
 directory comes in phase 2 (§4.3).

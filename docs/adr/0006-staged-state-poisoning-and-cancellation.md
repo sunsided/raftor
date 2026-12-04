@@ -27,3 +27,9 @@ are not recalled; that is the caller's concern (idempotency).
   its grain indefinitely.
 - **Hard-cancelling any turn at once.** Rejected: dropping an exclusive turn at an `.await`
   leaves in-memory state that no correct execution could produce.
+
+## Amendments
+
+- 2026-12-04: Only exclusive turns can stage state (ADR 0005, amended). The quarantine
+  threshold (consecutive activation failures, back-off) is defined with the single-node
+  runtime (ROADMAP step 1).

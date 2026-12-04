@@ -13,6 +13,14 @@ callers never manage their lifecycle or location.
 - [`docs/research/orleans-to-rust.md`](docs/research/orleans-to-rust.md): Orleans research and target design
 - [`ROADMAP.md`](ROADMAP.md): status and next steps
 
+## Prior art and licensing
+
+Raftor learns freely from the ideas, papers and documentation of Orleans and other systems.
+Code translated from Orleans (MIT, Copyright (c) .NET Foundation and Contributors) keeps
+that notice: an `SPDX-FileCopyrightText` line in the file and the MIT text under
+`LICENSES/`. See
+[`docs/research/orleans-history-and-licensing.md`](docs/research/orleans-history-and-licensing.md).
+
 ## openraft
 
 This project uses [openraft](https://github.com/databendlabs/openraft) preview version 0.10 as its consensus
