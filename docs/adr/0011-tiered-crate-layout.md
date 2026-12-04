@@ -39,8 +39,9 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   `raftor-codec` (platform), `raftor-domain`, `raftor-activation` (features), `raftor`
   and `raftor-macros` (app). The import-rule test arrives once two tiers hold real code.
   Compile-time enforcement still holds for every crate that exists.
-- 2026-12-04: The workspace `members` must list `crates/*/*`, because `crates/*` does not reach
-  nested tier directories.
+- 2026-12-04: The workspace `members` lists each tier directory that holds crates
+  (`crates/platform/*`, …), because `crates/*` does not reach nested tier directories, and
+  `crates/*/*` would also match the `src` folders of untiered crates.
 - 2026-12-04: The grain storage contract (`GrainStorage`, `Etag`) is a trait in
   `raftor-domain`, because it uses Grain Id and epoch. The in-memory provider lives in
   `raftor-activation` until a second provider exists. Providers are then feature-tier crates

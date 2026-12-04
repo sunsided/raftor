@@ -23,7 +23,7 @@ that notice: an `SPDX-FileCopyrightText` line in the file and the MIT text under
 
 ## openraft
 
-This project uses [openraft](https://github.com/databendlabs/openraft) preview version 0.10 as its consensus
+This project uses [openraft](https://github.com/databendlabs/openraft) 0.10.2 as its consensus
 implementation.
 
 ## License

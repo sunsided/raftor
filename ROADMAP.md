@@ -9,7 +9,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 |---|---|
 | `bins/raftor` | Hello-world stub |
 | `raftor-memstore` | Raft log storage only; no state machine, no tests |
-| `raftor-rocksstore` | Log storage and a placeholder key/value state machine, adapted from the openraft example; passes openraft's storage test suite |
+| `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; passes openraft's storage test suite and a reopen test |
 | Grain runtime | Not started |
 | Control plane (membership, shard table, epochs) | Not started |
 | Network transport | Not started |
@@ -24,9 +24,10 @@ for licensing and Orleans' version history. No actor framework is used (ADR 0013
 iceoryx2 is deferred (ADR 0014).
 
 0. **Workspace** (ADR 0011, amended 2026-12-04):
-   - set `members` to `["bins/*", "crates/*", "crates/*/*"]`;
+   - ~~list tier directories in `members`~~ (done: `crates/platform/*`; add each tier as
+     it gets its first crate);
    - add CI with fmt, clippy and test;
-   - pin openraft to a release tag.
+   - ~~pin openraft to a release tag~~ (done: 0.10.2 from crates.io).
 
    Crates are created when their code lands. The import-rule test waits until two tiers hold
    real code.
@@ -53,10 +54,10 @@ iceoryx2 is deferred (ADR 0014).
 2. **Simulation harness and telemetry** (ADR 0012): the full `tests/sim` harness with seeded
    runs in CI, shuttle or loom on the mailbox and arena, and `raftor-telemetry` with
    tracing, OpenTelemetry and metrics.
-3. **Control plane** (ADR 0010): `raftor-raft-store` on fjall passing openraft's storage test
-   suite; the in-memory membership and shard-table state machine in `raftor-domain`;
-   `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Retire
-   `raftor-rocksstore` and fold `raftor-memstore` into `tests/sim`.
+3. **Control plane** (ADR 0010): the in-memory membership and shard-table state machine in
+   `raftor-domain`, with its last snapshot persisted next to the log in fjall (ADR 0010
+   amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Fold
+   `raftor-memstore` into `tests/sim`. (The fjall log store is done and RocksDB is gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching over an in-memory transport. Leases, with their period and drift bound fixed
    against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
@@ -77,17 +78,8 @@ iceoryx2 is deferred (ADR 0014).
 
 ## Known gaps in existing code
 
-- `raftor-rocksstore` panics instead of returning errors: opening the database
-  (`src/lib.rs`), loading the snapshot at startup, column family lookups, and an
-  `assert_eq!` in `append`.
-- `append` writes entries one by one without a `WriteBatch`, so a multi-entry append is
-  not atomic.
-- The state machine is fully in memory and snapshotted as a single JSON blob; JSON is
-  used for all serialization.
+- `raftor-raft-store` encodes entries and metadata as JSON (from the upstream example);
+  ADR 0008 asks for postcard with a format-version byte in the Raft log.
 - `raftor-memstore` has no state machine and does not run openraft's test suite.
-- `RAFT_LOGSTORAGE.md` describes production hardening (Phase 2 code samples) that is not
-  implemented.
-- openraft 0.10 is still alpha (0.10.0-alpha.37 as of 2026-10); the git dependency tracks
-  a branch.
-- No CI; pre-commit runs only `rustfmt` (no clippy, no tests). The openraft dependency
-  tracks a git branch without a pinned revision.
+- `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
+- No CI; pre-commit runs only `rustfmt` (no clippy, no tests).

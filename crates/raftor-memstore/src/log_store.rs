@@ -55,12 +55,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::io;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use openraft::LogState;
 use openraft::RaftTypeConfig;
-use openraft::StorageError;
 use openraft::alias::LogIdOf;
 use openraft::alias::VoteOf;
 use openraft::entry::RaftEntry;
@@ -157,7 +157,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<C::Entry>, StorageError<C>>
+    ) -> Result<Vec<C::Entry>, io::Error>
     where
         C::Entry: Clone,
     {
@@ -186,7 +186,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     ///
     /// The BTreeMap's ordered nature makes finding the last entry efficient without needing
     /// to iterate through all entries.
-    async fn get_log_state(&mut self) -> Result<LogState<C>, StorageError<C>> {
+    async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
         // Get the last log entry efficiently using BTreeMap's ordering
         let last = self.log.iter().next_back().map(|(_, ent)| ent.log_id());
 
@@ -224,7 +224,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     async fn save_committed(
         &mut self,
         committed: Option<LogIdOf<C>>,
-    ) -> Result<(), StorageError<C>> {
+    ) -> Result<(), io::Error> {
         // Store the committed log ID in memory
         self.committed = committed;
         Ok(())
@@ -239,7 +239,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     /// 2. Returns the cloned value wrapped in a Result
     ///
     /// The clone operation is efficient for LogId types and avoids lifetime complications.
-    async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, StorageError<C>> {
+    async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {
         // Return a clone of the committed log ID from memory
         Ok(self.committed.clone())
     }
@@ -258,7 +258,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     ///
     /// Note: While the trait documentation mentions disk persistence, this in-memory implementation
     /// is designed for testing and examples where persistence across restarts is not required.
-    async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), StorageError<C>> {
+    async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
         // Store the vote in memory by cloning it
         self.vote = Some(vote.clone());
         Ok(())
@@ -278,7 +278,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     /// 2. Returns the cloned value wrapped in a Result
     ///
     /// The clone operation is efficient for Vote types and provides the caller with an owned value.
-    async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, StorageError<C>> {
+    async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, io::Error> {
         // Return a clone of the vote from memory
         Ok(self.vote.clone())
     }
@@ -313,7 +313,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     /// The implementation satisfies the Raft requirement that entries are immediately readable
     /// after insertion into the BTreeMap. Since this is an in-memory implementation, "persistence"
     /// is achieved immediately upon insertion, so the callback is called right away.
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), StorageError<C>>
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), io::Error>
     where
         I: IntoIterator<Item = C::Entry>,
     {
@@ -329,7 +329,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
         Ok(())
     }
 
-    /// Truncate logs since `log_id`, inclusive
+    /// Truncate logs after `last_log_id`, exclusive; `None` removes every entry
     ///
     /// ### To ensure correctness:
     ///
@@ -337,8 +337,8 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     ///
     /// # Implementation Details
     ///
-    /// This implementation removes all log entries from the specified log_id onwards by:
-    /// 1. Using BTreeMap's `range()` method to find all entries with indices >= log_id.index()
+    /// This implementation removes all log entries after `last_log_id` by:
+    /// 1. Using BTreeMap's `range()` method to find all entries after `last_log_id`
     /// 2. Collecting the keys into a vector to avoid borrowing conflicts during removal
     /// 3. Iterating through the collected keys and removing each entry from the BTreeMap
     /// 4. Returning success since all operations are in-memory
@@ -346,11 +346,13 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     /// The two-phase approach (collect keys, then remove) is necessary to avoid borrowing
     /// the BTreeMap mutably while iterating over it. This maintains log consistency by
     /// ensuring no gaps are left in the remaining log sequence.
-    async fn truncate(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
+    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
+        let start = last_log_id.map_or(0, |log_id| log_id.index() + 1);
+
         // Collect keys to remove to avoid borrowing conflicts
         let keys = self
             .log
-            .range(log_id.index()..)
+            .range(start..)
             .map(|(k, _v)| *k)
             .collect::<Vec<_>>();
 
@@ -381,7 +383,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     /// to track the last purged log ID. This allows openraft to know that earlier entries have
     /// been removed and should be ignored during recovery. The operation maintains log consistency
     /// by ensuring no gaps exist in the remaining entries.
-    async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
+    async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
         {
             let ld = &mut self.last_purged_log_id;
             assert!(ld.as_ref() <= Some(&log_id));
@@ -437,13 +439,13 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
 /// - Error handling is delegated to the inner implementation for consistency
 mod impl_log_store {
     use std::fmt::Debug;
+    use std::io;
     use std::ops::RangeBounds;
 
     use openraft::LogState;
     use openraft::RaftLogReader;
     use openraft::RaftTypeConfig;
-    use openraft::StorageError;
-    use openraft::alias::LogIdOf;
+        use openraft::alias::LogIdOf;
     use openraft::alias::VoteOf;
     use openraft::storage::IOFlushed;
     use openraft::storage::RaftLogStorage;
@@ -489,7 +491,7 @@ mod impl_log_store {
         /// - If the log doesn't contain all the requested entries, return the existing entries. The
         ///   absence of an entry is tolerated only at the beginning or end of the range. Missing
         ///   entries within the range (i.e., holes) are not permitted and should result in a
-        ///   `StorageError`.
+        ///   `io::Error`.
         ///
         /// - The read operation must be transactional. That is, it should not reflect any state changes
         ///   that occur after the read operation has commenced.
@@ -508,7 +510,7 @@ mod impl_log_store {
         async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug>(
             &mut self,
             range: RB,
-        ) -> Result<Vec<C::Entry>, StorageError<C>> {
+        ) -> Result<Vec<C::Entry>, io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which handles the actual BTreeMap operations
@@ -533,7 +535,7 @@ mod impl_log_store {
         /// The mutex ensures that the read operation is atomic and consistent with any
         /// concurrent vote updates. The vote is stored as an `Option<VoteOf<C>>` in memory,
         /// making retrieval very fast with no I/O overhead.
-        async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, StorageError<C>> {
+        async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which returns a clone of the stored vote
@@ -589,7 +591,7 @@ mod impl_log_store {
         /// The BTreeMap's ordered nature makes finding the last entry efficient without needing
         /// to iterate through all entries. The mutex ensures atomic access to both the log entries
         /// and the last purged log ID metadata.
-        async fn get_log_state(&mut self) -> Result<LogState<C>, StorageError<C>> {
+        async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which efficiently finds the last entry
@@ -623,7 +625,7 @@ mod impl_log_store {
         async fn save_committed(
             &mut self,
             committed: Option<LogIdOf<C>>,
-        ) -> Result<(), StorageError<C>> {
+        ) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which updates the in-memory committed field
@@ -642,7 +644,7 @@ mod impl_log_store {
         ///
         /// The clone operation is efficient for LogId types and provides the caller with an owned value.
         /// Since this is an in-memory implementation, the retrieval is very fast with no I/O overhead.
-        async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, StorageError<C>> {
+        async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which returns a clone of the committed log ID
@@ -666,7 +668,7 @@ mod impl_log_store {
         /// Note: While the trait documentation mentions disk persistence, this in-memory implementation
         /// is designed for testing and examples where persistence across restarts is not required.
         /// The mutex ensures that vote updates are atomic and consistent with other operations.
-        async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), StorageError<C>> {
+        async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which clones and stores the vote
@@ -708,7 +710,7 @@ mod impl_log_store {
             &mut self,
             entries: I,
             callback: IOFlushed<C>,
-        ) -> Result<(), StorageError<C>>
+        ) -> Result<(), io::Error>
         where
             I: IntoIterator<Item = C::Entry>,
         {
@@ -718,7 +720,7 @@ mod impl_log_store {
             inner.append(entries, callback).await
         }
 
-        /// Truncate logs since `log_id`, inclusive
+        /// Truncate logs after `last_log_id`, exclusive; `None` removes every entry
         ///
         /// ### To ensure correctness:
         ///
@@ -726,21 +728,21 @@ mod impl_log_store {
         ///
         /// # Implementation Details
         ///
-        /// This implementation removes all log entries from the specified log_id onwards by:
+        /// This implementation removes all log entries after `last_log_id` by:
         /// 1. Acquiring an exclusive lock on the inner storage using `self.inner.lock().await`
-        /// 2. Delegating to `LogStoreInner::truncate` which handles the BTreeMap range operations
-        /// 3. The inner implementation uses BTreeMap's `range()` method to find entries >= log_id.index()
+        /// 2. Delegating to `LogStoreInner::truncate_after` which handles the BTreeMap range operations
+        /// 3. The inner implementation uses BTreeMap's `range()` method to find entries after `last_log_id`
         /// 4. Collecting keys to remove in a separate step to avoid borrowing conflicts
         /// 5. Removing each entry from the BTreeMap individually
         ///
         /// The two-phase approach (collect keys, then remove) is necessary to avoid borrowing
         /// the BTreeMap mutably while iterating over it. This maintains log consistency by
         /// ensuring no gaps are left in the remaining log sequence.
-        async fn truncate(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
+        async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which handles BTreeMap range operations
-            inner.truncate(log_id).await
+            inner.truncate_after(last_log_id).await
         }
 
         /// Purge logs upto `log_id`, inclusive
@@ -762,7 +764,7 @@ mod impl_log_store {
         /// to track the last purged log ID. This allows openraft to know that earlier entries have
         /// been removed and should be ignored during recovery. The operation maintains log consistency
         /// by ensuring no gaps exist in the remaining entries.
-        async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), StorageError<C>> {
+        async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which handles metadata updates and entry removal

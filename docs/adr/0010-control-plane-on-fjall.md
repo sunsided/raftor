@@ -52,3 +52,12 @@ runs out are reassigned through the crash path.
   explicitly once.
 - 2026-12-04: Corrected "fjall … is already used for dev grain storage"; fjall was not yet
   a dependency.
+- 2026-12-04: RocksDB is retired. `raftor-rocksstore` no longer built under GCC 15
+  (librocksdb-sys 0.16), and `raftor-raft-store`, ported from openraft's `log-fjall` example,
+  passes openraft's storage test suite. Alternatives checked the same day: redb (on-disk
+  format still changing in 5.0), sled (1.0 stalled in alpha), heed/LMDB (C dependency),
+  raft-log (good fit, little adoption).
+- 2026-12-04: Snapshot persistence. Because the state machine lives in memory and the log is
+  purged after snapshots, the last snapshot is persisted in the same fjall database (its own
+  keyspace, written with `PersistMode::SyncAll`) before the log is purged past it. Otherwise
+  a restart after a purge would lose the control-plane state.

@@ -7,4 +7,3 @@ license.workspace = true
 [dependencies]
 openraft = { workspace = true }
 raftor-memstore = { path = "../../crates/raftor-memstore" }
-raftor-rocksstore = { path = "../../crates/raftor-rocksstore" }

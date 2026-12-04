@@ -1,5 +1,9 @@
 # Raft Log Storage Implementation Guide
 
+> **Superseded.** RocksDB is retired (ADR 0010, amended 2026-12-04); the Raft log now lives in
+> fjall in `crates/platform/raftor-raft-store`. This guide describes the removed
+> `raftor-rocksstore` and is kept for background only.
+
 This document provides an overview of the log storage implementations in the Raftor project, comparing the in-memory
 (memstore) and RocksDB-based (rocksstore) implementations. It's intended to help developers understand the key concepts
 and make informed decisions when implementing their own Raft log storage.
