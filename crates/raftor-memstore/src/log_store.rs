@@ -221,10 +221,7 @@ impl<C: RaftTypeConfig> LogStoreInner<C> {
     ///
     /// The in-memory nature means this information is lost on restart, which is acceptable
     /// for testing and example scenarios where this implementation is typically used.
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogIdOf<C>>,
-    ) -> Result<(), io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         // Store the committed log ID in memory
         self.committed = committed;
         Ok(())
@@ -445,7 +442,7 @@ mod impl_log_store {
     use openraft::LogState;
     use openraft::RaftLogReader;
     use openraft::RaftTypeConfig;
-        use openraft::alias::LogIdOf;
+    use openraft::alias::LogIdOf;
     use openraft::alias::VoteOf;
     use openraft::storage::IOFlushed;
     use openraft::storage::RaftLogStorage;
@@ -622,10 +619,7 @@ mod impl_log_store {
         ///
         /// The in-memory nature means this information is lost on restart, which is acceptable
         /// for testing and example scenarios where this implementation is typically used.
-        async fn save_committed(
-            &mut self,
-            committed: Option<LogIdOf<C>>,
-        ) -> Result<(), io::Error> {
+        async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which updates the in-memory committed field
@@ -706,11 +700,7 @@ mod impl_log_store {
         /// The implementation satisfies the Raft requirement that entries are immediately readable
         /// after insertion into the BTreeMap. Since this is an in-memory implementation, "persistence"
         /// is achieved immediately upon insertion, so the callback is called right away.
-        async fn append<I>(
-            &mut self,
-            entries: I,
-            callback: IOFlushed<C>,
-        ) -> Result<(), io::Error>
+        async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), io::Error>
         where
             I: IntoIterator<Item = C::Entry>,
         {
@@ -738,7 +728,10 @@ mod impl_log_store {
         /// The two-phase approach (collect keys, then remove) is necessary to avoid borrowing
         /// the BTreeMap mutably while iterating over it. This maintains log consistency by
         /// ensuring no gaps are left in the remaining log sequence.
-        async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
+        async fn truncate_after(
+            &mut self,
+            last_log_id: Option<LogIdOf<C>>,
+        ) -> Result<(), io::Error> {
             // Acquire exclusive access to the inner storage
             let mut inner = self.inner.lock().await;
             // Delegate to the inner implementation which handles BTreeMap range operations

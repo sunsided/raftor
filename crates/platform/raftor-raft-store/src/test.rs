@@ -29,14 +29,18 @@ use crate::FjallLogStore;
 /// and is removed after it.
 struct FjallStoreBuilder {}
 
-impl StoreBuilder<TypeConfig, FjallLogStore<TypeConfig>, Arc<MemStateMachine>, TempDir> for FjallStoreBuilder {
+impl StoreBuilder<TypeConfig, FjallLogStore<TypeConfig>, Arc<MemStateMachine>, TempDir>
+    for FjallStoreBuilder
+{
     async fn build(
         &self,
-    ) -> Result<(TempDir, FjallLogStore<TypeConfig>, Arc<MemStateMachine>), StorageError<TypeConfig>> {
-        let temp_dir = TempDir::new().map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
+    ) -> Result<(TempDir, FjallLogStore<TypeConfig>, Arc<MemStateMachine>), StorageError<TypeConfig>>
+    {
+        let temp_dir =
+            TempDir::new().map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
 
-        let log_store =
-            FjallLogStore::open(temp_dir.path()).map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
+        let log_store = FjallLogStore::open(temp_dir.path())
+            .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
 
         let sm = Arc::new(MemStateMachine::new(BlockConfig::default()));
 
@@ -57,7 +61,9 @@ fn test_reopen_reads_back_vote_and_logs() {
         let temp_dir = TempDir::new().unwrap();
         let vote = Vote::new(1, 2);
 
-        tracing::info!("--- write a vote, 5 entries and a committed id, purge 2, truncate 1, then close");
+        tracing::info!(
+            "--- write a vote, 5 entries and a committed id, purge 2, truncate 1, then close"
+        );
         {
             let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
             store.save_vote(&vote).await.unwrap();
@@ -67,25 +73,40 @@ fn test_reopen_reads_back_vote_and_logs() {
             store.append(entries, IOFlushed::signal(tx)).await.unwrap();
             rx.await.unwrap().unwrap();
 
-            store.save_committed(Some(log_id::<TypeConfig>(1, 2, 3))).await.unwrap();
+            store
+                .save_committed(Some(log_id::<TypeConfig>(1, 2, 3)))
+                .await
+                .unwrap();
             store.purge(log_id::<TypeConfig>(1, 2, 2)).await.unwrap();
-            store.truncate_after(Some(log_id::<TypeConfig>(1, 2, 4))).await.unwrap();
+            store
+                .truncate_after(Some(log_id::<TypeConfig>(1, 2, 4)))
+                .await
+                .unwrap();
         }
 
         tracing::info!("--- reopen: everything written before closing is read back");
         {
             let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
             assert_eq!(Some(vote), store.read_vote().await.unwrap());
-            assert_eq!(Some(log_id::<TypeConfig>(1, 2, 3)), store.read_committed().await.unwrap());
+            assert_eq!(
+                Some(log_id::<TypeConfig>(1, 2, 3)),
+                store.read_committed().await.unwrap()
+            );
 
             let state = store.get_log_state().await.unwrap();
-            assert_eq!(Some(log_id::<TypeConfig>(1, 2, 2)), state.last_purged_log_id);
+            assert_eq!(
+                Some(log_id::<TypeConfig>(1, 2, 2)),
+                state.last_purged_log_id
+            );
             assert_eq!(Some(log_id::<TypeConfig>(1, 2, 4)), state.last_log_id);
 
             let entries = store.try_get_log_entries(..).await.unwrap();
             assert_eq!(
                 vec![3, 4],
-                entries.iter().map(|entry| entry.index()).collect::<Vec<_>>()
+                entries
+                    .iter()
+                    .map(|entry| entry.index())
+                    .collect::<Vec<_>>()
             );
         }
     });

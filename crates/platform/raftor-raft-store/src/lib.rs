@@ -49,7 +49,8 @@ use serde::de::DeserializeOwned;
 /// [`RaftLogStorage::get_log_reader`] reads every entry written through the store.
 #[derive(Clone)]
 pub struct FjallLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     db: Database,
 
@@ -63,12 +64,17 @@ where C: RaftTypeConfig
 }
 
 impl<C> FjallLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     /// Open a standalone fjall database at `db_path` and store the log in it.
     pub fn open<P>(db_path: P) -> Result<Self, io::Error>
-    where P: AsRef<Path> {
-        let db = Database::builder(db_path).open().map_err(io::Error::other)?;
+    where
+        P: AsRef<Path>,
+    {
+        let db = Database::builder(db_path)
+            .open()
+            .map_err(io::Error::other)?;
         Self::new(db)
     }
 
@@ -77,8 +83,12 @@ where C: RaftTypeConfig
     /// Other components, such as a state machine, may share `db` as long as they use other
     /// keyspaces.
     pub fn new(db: Database) -> Result<Self, io::Error> {
-        let meta = db.keyspace("meta", KeyspaceCreateOptions::default).map_err(io::Error::other)?;
-        let logs = db.keyspace("logs", KeyspaceCreateOptions::default).map_err(io::Error::other)?;
+        let meta = db
+            .keyspace("meta", KeyspaceCreateOptions::default)
+            .map_err(io::Error::other)?;
+        let logs = db
+            .keyspace("logs", KeyspaceCreateOptions::default)
+            .map_err(io::Error::other)?;
 
         Ok(Self {
             db,
@@ -90,24 +100,31 @@ where C: RaftTypeConfig
 
     /// Read a store metadata, or `None` if it has never been written.
     fn get_meta<M>(&self) -> Result<Option<M::Value>, io::Error>
-    where M: StoreMeta<C> {
+    where
+        M: StoreMeta<C>,
+    {
         let bytes = self.meta.get(M::KEY).map_err(io::Error::other)?;
         bytes.map(|bytes| deserialize(&bytes)).transpose()
     }
 
     /// Add a write of a store metadata to `batch`.
     fn put_meta<M>(&self, batch: &mut OwnedWriteBatch, value: &M::Value) -> Result<(), io::Error>
-    where M: StoreMeta<C> {
+    where
+        M: StoreMeta<C>,
+    {
         batch.insert(&self.meta, M::KEY, serialize(value)?);
         Ok(())
     }
 }
 
 impl<C> RaftLogReader<C> for FjallLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     async fn try_get_log_entries<RB>(&mut self, range: RB) -> Result<Vec<C::Entry>, io::Error>
-    where RB: RangeBounds<u64> + Clone + Debug + OptionalSend {
+    where
+        RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
+    {
         let start = range.start_bound().map(|index| index_key(*index));
         let end = range.end_bound().map(|index| index_key(*index));
 
@@ -148,7 +165,8 @@ where C: RaftTypeConfig
 }
 
 impl<C> RaftLogStorage<C> for FjallLogStore<C>
-where C: RaftTypeConfig
+where
+    C: RaftTypeConfig,
 {
     type LogReader = Self;
 
@@ -179,7 +197,9 @@ where C: RaftTypeConfig
         let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
         self.put_meta::<meta::Vote>(&mut batch, vote)?;
 
-        C::spawn_blocking(move || batch.commit()).await?.map_err(io::Error::other)
+        C::spawn_blocking(move || batch.commit())
+            .await?
+            .map_err(io::Error::other)
     }
 
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
@@ -244,7 +264,9 @@ where C: RaftTypeConfig
 
         // Every entry up to the previous purge point is removed already. Start after it, so that
         // the scan does not walk the tombstones left by earlier purges.
-        let start = self.get_meta::<meta::LastPurged>()?.map_or(0, |purged| purged.index() + 1);
+        let start = self
+            .get_meta::<meta::LastPurged>()?
+            .map_or(0, |purged| purged.index() + 1);
         let end = log_id.index();
 
         // Record the purge point and remove the entries in one atomic batch.
@@ -274,7 +296,8 @@ mod meta {
 
     /// Defines metadata key and value
     pub(crate) trait StoreMeta<C>
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         /// The key used to store in the `meta` keyspace
         const KEY: &'static str;
@@ -288,19 +311,22 @@ mod meta {
     pub(crate) struct Committed {}
 
     impl<C> StoreMeta<C> for LastPurged
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         const KEY: &'static str = "last_purged_log_id";
         type Value = LogIdOf<C>;
     }
     impl<C> StoreMeta<C> for Vote
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         const KEY: &'static str = "vote";
         type Value = VoteOf<C>;
     }
     impl<C> StoreMeta<C> for Committed
-    where C: RaftTypeConfig
+    where
+        C: RaftTypeConfig,
     {
         const KEY: &'static str = "committed";
         type Value = Option<LogIdOf<C>>;
@@ -314,17 +340,23 @@ fn index_key(index: u64) -> [u8; 8] {
 
 /// Decode the log index from a key written by [`index_key`].
 fn key_index(key: &[u8]) -> Result<u64, io::Error> {
-    let bytes = key.try_into().map_err(|_| invalid_data(format!("invalid log key: {:?}", key)))?;
+    let bytes = key
+        .try_into()
+        .map_err(|_| invalid_data(format!("invalid log key: {:?}", key)))?;
     Ok(u64::from_be_bytes(bytes))
 }
 
 fn serialize<T>(value: &T) -> Result<Vec<u8>, io::Error>
-where T: Serialize {
+where
+    T: Serialize,
+{
     serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn deserialize<T>(bytes: &[u8]) -> Result<T, io::Error>
-where T: DeserializeOwned {
+where
+    T: DeserializeOwned,
+{
     serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

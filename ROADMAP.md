@@ -26,7 +26,7 @@ iceoryx2 is deferred (ADR 0014).
 0. **Workspace** (ADR 0011, amended 2026-12-04):
    - ~~list tier directories in `members`~~ (done: `crates/platform/*`; add each tier as
      it gets its first crate);
-   - add CI with fmt, clippy and test;
+   - ~~add CI with fmt, clippy and test~~ (done: `.github/workflows/ci.yml`);
    - ~~pin openraft to a release tag~~ (done: 0.10.2 from crates.io).
 
    Crates are created when their code lands. The import-rule test waits until two tiers hold
@@ -82,4 +82,4 @@ iceoryx2 is deferred (ADR 0014).
   ADR 0008 asks for postcard with a format-version byte in the Raft log.
 - `raftor-memstore` has no state machine and does not run openraft's test suite.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
-- No CI; pre-commit runs only `rustfmt` (no clippy, no tests).
+- pre-commit runs only `rustfmt`; clippy and tests run in CI only.
