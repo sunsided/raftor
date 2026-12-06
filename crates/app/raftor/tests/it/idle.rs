@@ -60,10 +60,11 @@ impl Ticker {
     /// Count a tick; holds `&mut self`, so it runs as an exclusive turn.
     #[timer]
     async fn on_timer(&mut self, ctx: &mut ExclusiveContext<'_, Self>, name: &'static str) {
-        assert_eq!(name, "tick");
+        assert_eq!(name, "tick", "the only timer is `tick`");
         assert!(!self.busy, "timer turns overlap");
         self.busy = true;
-        ctx.state_mut().ticks += 1;
+        let state = ctx.state_mut();
+        state.ticks = state.ticks.saturating_add(1);
         tokio::task::yield_now().await;
         self.busy = false;
     }

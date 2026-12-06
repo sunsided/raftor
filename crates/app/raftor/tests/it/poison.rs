@@ -26,13 +26,15 @@ impl Fragile {
     /// Count once in memory and once in state; return both.
     #[method(id = 1)]
     fn bump(&mut self, ctx: &mut ExclusiveContext<'_, Self>) -> (u64, u64) {
-        self.loads_seen += 1;
-        ctx.state_mut().count += 1;
+        self.loads_seen = self.loads_seen.saturating_add(1);
+        let state = ctx.state_mut();
+        state.count = state.count.saturating_add(1);
         (self.loads_seen, ctx.state().count)
     }
 
     /// Stage a change, then panic before the turn can commit it.
     #[method(id = 2)]
+    #[expect(clippy::panic, reason = "the panic is the fault under test")]
     fn explode(&mut self, ctx: &mut ExclusiveContext<'_, Self>) {
         ctx.state_mut().count = 1_000;
         panic!("grain bug");
@@ -40,6 +42,7 @@ impl Fragile {
 
     /// Panic in a shared turn.
     #[method(id = 3)]
+    #[expect(clippy::panic, reason = "the panic is the fault under test")]
     fn explode_shared(&self, _ctx: &SharedContext<'_, Self>) {
         panic!("grain bug in a shared turn");
     }
