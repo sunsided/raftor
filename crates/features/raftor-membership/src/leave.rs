@@ -24,8 +24,8 @@ pub const LEAVE_TICK: Duration = Duration::from_millis(250);
 ///
 /// # Errors
 ///
-/// Fails when the local Raft node fails, when the leader rejects the drain, or when this node
-/// is declared dead before its shards are gone.
+/// Fails when the local Raft node fails or the leader rejects the drain. A node declared dead
+/// meanwhile returns `false` at once: dead is final, and the crash path takes its shards.
 pub async fn leave(
     node: NodeId,
     peers: &dyn PeerClient,
@@ -42,11 +42,8 @@ pub async fn leave(
                 return Ok(true);
             }
             Some(Status::Leaving) => {}
-            Some(Status::Dead) => {
-                return Err(io::Error::other(
-                    "this node was declared dead while leaving",
-                ));
-            }
+            // Dead is final: the crash path takes what the node still holds.
+            Some(Status::Dead) => return Ok(false),
             // The leader removed the node, which it does only once the node holds nothing.
             None => return Ok(true),
         }
