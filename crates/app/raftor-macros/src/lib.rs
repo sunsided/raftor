@@ -14,7 +14,8 @@ use proc_macro::TokenStream;
 ///
 /// Ids are stable numbers, at least 1 and unique within the struct, the enum or one variant.
 /// They decide the encoding; names and order do not. Enum variants are unit or have named
-/// fields; a reader fails on a variant id it does not know.
+/// fields, and every field type of a struct variant implements `Default`, which a missing
+/// field decodes as. A reader fails on a variant id it does not know.
 #[proc_macro_derive(Message, attributes(id))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
     message::expand(&syn::parse_macro_input!(input)).into()

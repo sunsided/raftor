@@ -66,6 +66,10 @@ application error from an infrastructure error.
   `#[id(n)]` on every variant and on every field of a struct variant. A value is
   length-delimited and holds exactly one field, keyed by the variant's id, whose value is the
   variant's fields encoded like a message (empty for a unit variant), as a protobuf `oneof`.
-  Variants can be added; a reader fails with `DecodeError::UnknownVariant` on one it does not
-  know, because no default variant exists to fall back to. Grain method errors, usually
-  enums, need this once calls are serialized (ROADMAP step 4).
+  Fields can be added to a variant as to a message. A new variant can be added, but a
+  reader that does not know it fails with `DecodeError::UnknownVariant` for the whole
+  message, because no default variant exists to fall back to: deploy readers before
+  writers. Rejected: a flat tag field next to the variant's fields (it mixes the tag with
+  field ids and cannot tell a missing tag from variant 0), and tuple or newtype variants
+  (their fields have no ids to evolve by). Grain method errors, usually enums, need this
+  once calls are serialized (ROADMAP step 4).

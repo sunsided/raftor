@@ -20,7 +20,8 @@ pub fn encode_variant(id: u32, body: &[u8], buf: &mut Vec<u8>) {
 }
 
 /// Read one value written by [`encode_variant`] from the front of `input`: the variant's id
-/// and its encoded fields.
+/// and its encoded fields. Anything after the first field inside the value is ignored, as
+/// unknown fields are in a message.
 ///
 /// # Errors
 ///
