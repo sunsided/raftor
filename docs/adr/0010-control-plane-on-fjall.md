@@ -98,3 +98,10 @@ runs out are reassigned through the crash path.
   the rest as learners. A leader the control state does not list as active leaves the
   voters alone. The decision is the pure function `plan`. A dead node stays dead and stays
   a learner, so it is replicated to if it comes back (ROADMAP, Known gaps).
+- 2026-12-06: Snapshot persistence as built. `raftor_raft_store::SnapshotStore` holds the
+  last snapshot in the `snapshot` keyspace of the log's database.
+  `ControlStateMachine::with_store` saves every snapshot it builds or installs there, synced,
+  before reporting it, and starts from the saved one, so openraft replays only the log after
+  it. The bytes are the state machine's: a format byte, then postcard of the snapshot's meta
+  and data. The simulation snapshots every 20 entries and keeps no log behind the snapshot;
+  without the store, its restarts fail.

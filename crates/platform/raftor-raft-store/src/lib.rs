@@ -8,7 +8,8 @@
 //!
 //! [`FjallLogStore`] keeps Raft log entries in the `logs` keyspace of a [`fjall::Database`],
 //! keyed by the big-endian log index, and the vote, the committed log id and the last purged
-//! log id in the `meta` keyspace.
+//! log id in the `meta` keyspace. [`SnapshotStore`] keeps a state machine's last snapshot in
+//! the `snapshot` keyspace of the same database.
 //!
 //! Every stored value is one [`FORMAT_VERSION`] byte followed by its postcard encoding
 //! (ADR 0008). The byte makes a value in another encoding, such as JSON from an earlier
@@ -18,6 +19,7 @@
 #![deny(unused_crate_dependencies)]
 #![deny(unused_qualifications)]
 
+mod snapshot;
 #[cfg(test)]
 mod test;
 
@@ -27,6 +29,7 @@ use std::marker::PhantomData;
 use std::ops::RangeBounds;
 use std::path::Path;
 
+pub use crate::snapshot::SnapshotStore;
 use fjall::Database;
 use fjall::Keyspace;
 use fjall::KeyspaceCreateOptions;
@@ -116,6 +119,15 @@ where
             inline_io: false,
             _p: PhantomData,
         })
+    }
+
+    /// The store for the state machine's last snapshot, in this log's database.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fjall cannot open or create its keyspace.
+    pub fn snapshots(&self) -> Result<SnapshotStore, io::Error> {
+        SnapshotStore::new(self.db.clone(), self.inline_io)
     }
 
     /// Complete every write on the calling task and flush it to the operating system without

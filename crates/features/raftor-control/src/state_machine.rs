@@ -31,6 +31,7 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlState;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::Rejection;
+use raftor_raft_store::SnapshotStore;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -93,7 +94,10 @@ impl<C: ControlConfig> Default for Applied<C> {
     }
 }
 
-/// The latest snapshot built or installed.
+/// The latest snapshot built or installed; also what a [`SnapshotStore`] holds, after the
+/// [`SNAPSHOT_FORMAT`] byte.
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
 struct StoredSnapshot<C: ControlConfig> {
     /// What the snapshot covers.
     meta: SnapshotMetaOf<C>,
@@ -115,6 +119,8 @@ struct Shared<C: ControlConfig> {
     inner: Mutex<Inner<C>>,
     /// The state after every applied command, for [`ControlView`].
     published: watch::Sender<Arc<ControlState>>,
+    /// Where snapshots are saved; `None` keeps them in memory only.
+    store: Option<SnapshotStore>,
 }
 
 /// openraft's state machine over [`ControlState`]: a cheap, cloneable handle; clones share
@@ -138,11 +144,49 @@ impl<C: ControlConfig> Default for ControlStateMachine<C> {
                 snapshot: None,
             }),
             published: watch::Sender::new(Arc::new(ControlState::default())),
+            store: None,
         }))
     }
 }
 
 impl<C: ControlConfig> ControlStateMachine<C> {
+    /// A state machine that saves every snapshot to `store` before reporting it, starting
+    /// from the snapshot saved there, if any.
+    ///
+    /// Use this whenever the log is purged after snapshots, as openraft does by default:
+    /// without it, a restart after a purge loses the state the purged entries built.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the saved snapshot cannot be read or decoded.
+    pub fn with_store(store: SnapshotStore) -> io::Result<Self> {
+        let saved = store
+            .load()?
+            .map(|bytes| decode::<StoredSnapshot<C>>(&bytes))
+            .transpose()?;
+        let (applied, snapshot) = match saved {
+            Some(snapshot) => (decode::<Applied<C>>(&snapshot.data)?, Some(snapshot)),
+            None => (Applied::default(), None),
+        };
+        let state = Arc::new(applied.state.clone());
+
+        Ok(Self(Arc::new(Shared {
+            inner: Mutex::new(Inner { applied, snapshot }),
+            published: watch::Sender::new(state),
+            store: Some(store),
+        })))
+    }
+
+    /// Keep `snapshot` as the latest, saving it to the store first, if there is one.
+    fn keep(&self, inner: &mut Inner<C>, snapshot: StoredSnapshot<C>) -> io::Result<()> {
+        if let Some(store) = &self.0.store {
+            store.save(&encode(&snapshot)?)?;
+        }
+        inner.snapshot = Some(snapshot);
+
+        Ok(())
+    }
+
     /// The last Raft log entry applied, of any kind; `None` before the first.
     ///
     /// Blank and membership entries advance it, but not the published [`ControlState`],
@@ -215,16 +259,16 @@ impl<C: ControlConfig> RaftSnapshotBuilder<C> for ControlStateMachine<C> {
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, Cursor<Vec<u8>>>, io::Error> {
         let mut inner = self.lock();
-        let mut data = vec![SNAPSHOT_FORMAT];
-        data = postcard::to_extend(&inner.applied, data).map_err(io::Error::other)?;
+        let data = encode(&inner.applied)?;
         let meta = SnapshotMetaOf::<C> {
             last_log_id: inner.applied.last_log.clone(),
             last_membership: inner.applied.membership.clone(),
         };
-        inner.snapshot = Some(StoredSnapshot {
+        let snapshot = StoredSnapshot {
             meta: meta.clone(),
             data: data.clone(),
-        });
+        };
+        self.keep(&mut inner, snapshot)?;
 
         Ok(SnapshotOf::<C, Cursor<Vec<u8>>> {
             meta,
@@ -275,25 +319,15 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let applied: Applied<C> = match data.split_first() {
-            Some((&SNAPSHOT_FORMAT, encoded)) => {
-                postcard::from_bytes(encoded).map_err(io::Error::other)?
-            }
-            other => {
-                let format = other.map(|(format, _)| *format);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("snapshot format {format:?}, expected {SNAPSHOT_FORMAT}"),
-                ));
-            }
-        };
+        let applied: Applied<C> = decode(&data)?;
         let state = Arc::new(applied.state.clone());
         let mut inner = self.lock();
-        inner.applied = applied;
-        inner.snapshot = Some(StoredSnapshot {
+        let snapshot = StoredSnapshot {
             meta: meta.clone(),
             data,
-        });
+        };
+        self.keep(&mut inner, snapshot)?;
+        inner.applied = applied;
         self.0.published.send_replace(state);
 
         Ok(())
@@ -310,5 +344,26 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
                 meta: snapshot.meta.clone(),
                 snapshot: Cursor::new(snapshot.data.clone()),
             }))
+    }
+}
+
+/// [`SNAPSHOT_FORMAT`], then the postcard encoding of `value`.
+fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    postcard::to_extend(value, vec![SNAPSHOT_FORMAT]).map_err(io::Error::other)
+}
+
+/// The value [`encode`] wrote into `bytes`.
+fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
+    match bytes.split_first() {
+        Some((&SNAPSHOT_FORMAT, encoded)) => {
+            postcard::from_bytes(encoded).map_err(io::Error::other)
+        }
+        other => {
+            let format = other.map(|(format, _)| *format);
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snapshot format {format:?}, expected {SNAPSHOT_FORMAT}"),
+            ))
+        }
     }
 }
