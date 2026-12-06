@@ -5,6 +5,9 @@
 //! - feature crates depend on no other feature crate and no app crate.
 //!
 //! App crates may depend on anything. Crates outside `crates/<tier>/` are not checked.
+//!
+//! The same scan enforces ADR 0012: only `raftor-rt` reads the clock, sleeps, spawns tasks,
+//! opens sockets or draws random numbers directly; everything else goes through `Runtime`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -110,14 +113,28 @@ fn tiered_crates() -> BTreeMap<String, Crate> {
     crates
 }
 
-/// Every `raftor_<name>` identifier outside comments in the Rust files under `dir`, as
-/// package names.
-fn used_crates(dir: &Path) -> Vec<(PathBuf, String)> {
-    let mut used = Vec::new();
+/// The crate that owns time, spawning, the network and randomness (ADR 0012).
+const RUNTIME_CRATE: &str = "raftor-rt";
+
+/// Paths that bypass the `Runtime` interface when they appear outside [`RUNTIME_CRATE`].
+const RUNTIME_BYPASSES: [&str; 8] = [
+    "tokio::time",
+    "tokio::spawn",
+    "tokio::task::spawn",
+    "tokio::net",
+    "Instant::now",
+    "SystemTime::now",
+    "rand::",
+    "thread_rng",
+];
+
+/// Every line of code under `dir`, with its file, comments cut off.
+fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut lines = Vec::new();
     for entry in std::fs::read_dir(dir).expect("readable src dir") {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
-            used.extend(used_crates(&path));
+            lines.extend(code_lines(&path));
             continue;
         }
         if path.extension().is_none_or(|ext| ext != "rs") {
@@ -125,18 +142,27 @@ fn used_crates(dir: &Path) -> Vec<(PathBuf, String)> {
         }
 
         let text = std::fs::read_to_string(&path).expect("readable source");
-        // Comments may name any crate; only code counts.
+        // Comments may name anything; only code counts.
         let code = text
             .lines()
-            .map(|line| line.split("//").next().unwrap_or_default());
-        for line in code {
-            for (start, _) in line.match_indices("raftor_") {
-                let ident: String = line[start..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                used.push((path.clone(), ident.replace('_', "-")));
-            }
+            .map(|line| line.split("//").next().unwrap_or_default().to_owned());
+        lines.extend(code.map(|line| (path.clone(), line)));
+    }
+
+    lines
+}
+
+/// Every `raftor_<name>` identifier outside comments in the Rust files under `dir`, as
+/// package names.
+fn used_crates(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut used = Vec::new();
+    for (path, line) in code_lines(dir) {
+        for (start, _) in line.match_indices("raftor_") {
+            let ident: String = line[start..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            used.push((path.clone(), ident.replace('_', "-")));
         }
     }
 
@@ -178,6 +204,30 @@ fn tier_rules_hold() {
     assert!(
         violations.is_empty(),
         "tier rules broken:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// No tiered crate but [`RUNTIME_CRATE`] calls tokio time, spawn or network APIs, reads
+/// the clock or draws random numbers directly in its `src` (ADR 0012). Tests may.
+#[test]
+fn only_the_runtime_crate_touches_the_runtime() {
+    let mut violations = Vec::new();
+    for (name, krate) in tiered_crates() {
+        if name == RUNTIME_CRATE {
+            continue;
+        }
+
+        for (file, line) in code_lines(&krate.src) {
+            for bypass in RUNTIME_BYPASSES.iter().filter(|b| line.contains(**b)) {
+                violations.push(format!("{name} uses {bypass} in {}", file.display()));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "direct runtime use outside {RUNTIME_CRATE}:\n{}",
         violations.join("\n")
     );
 }
