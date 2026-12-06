@@ -86,17 +86,21 @@ fn track_silence(
         .collect()
 }
 
-/// Declare the planned nodes dead, then change the voters.
+/// Declare the planned nodes dead, then change the voters. A failure on one node does not
+/// stop the others or the voter change; the first error is returned.
 async fn carry_out(local: &dyn ControlNode, plan: Plan) -> io::Result<()> {
+    let mut outcome = Ok(());
     for node in plan.dead {
-        local.declare_dead(node).await?;
+        let declared = local.declare_dead(node).await;
+        outcome = outcome.and(declared);
     }
 
     if let Some(voters) = plan.voters {
-        local.set_voters(voters).await?;
+        let changed = local.set_voters(voters).await;
+        outcome = outcome.and(changed);
     }
 
-    Ok(())
+    outcome
 }
 
 /// What the leader of `view` changes, given the committed `state` and how long each other

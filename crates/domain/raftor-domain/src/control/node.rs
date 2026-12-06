@@ -51,7 +51,8 @@ pub trait ControlNode: ControlView {
     /// Fails when Raft fails or rejects the join for a reason other than a repeat.
     fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>>;
 
-    /// What this node sees of the Raft group while it leads; `None` when it does not.
+    /// What this node sees of the Raft group while it leads; `None` when it does not, while a
+    /// membership change is in progress, or before replication reports any acknowledgement.
     fn leader_view(&self) -> Option<LeaderView>;
 
     /// Make `voters` the voter set; every other node stays a learner.

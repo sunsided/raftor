@@ -203,10 +203,15 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
             return None;
         }
 
+        // No view while a membership change is in progress (the voters are two sets then) or
+        // before replication reports any acknowledgement.
         let membership = metrics.membership_config.membership();
+        if membership.get_joint_config().len() > 1 {
+            return None;
+        }
+
         let acks = metrics
-            .heartbeat
-            .unwrap_or_default()
+            .heartbeat?
             .into_iter()
             .filter(|(node, _)| *node != self.id.0)
             .map(|(node, ack)| (NodeId(node), ack.map(|at| at.elapsed())))
