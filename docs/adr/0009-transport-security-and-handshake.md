@@ -58,6 +58,14 @@ reject mismatches.
     `insecure_dev` with more than one node is refused.
   - `tls` loads one CA as the only trust root on both sides: every node presents its
     certificate and accepts only peers whose certificate that CA signed. Outgoing
-    connections check the peer's certificate against the name they dial.
+    connections check the peer's certificate against the name they dial. At load, the
+    node's own certificate must pass the check its peers run, so a certificate paired
+    with another cluster's CA fails at startup.
+  - Trust model in v1: mutual TLS proves that the peer is *some* member of the cluster,
+    not *which* one. The node id in the hello is not bound to the certificate, so a
+    member, or anything holding a member's key, can claim another node's id. In `mesh`
+    and `insecure_dev` the hello is not authenticated at all; `mesh` relies on the
+    mesh's own authorization policy. Binding the node id to the certificate is a
+    follow-up.
   - rustls 0.23.48 deprecates its ring provider for lacking post-quantum key exchange.
     Raftor keeps ring as decided above, behind one scoped `#[expect(deprecated)]`.

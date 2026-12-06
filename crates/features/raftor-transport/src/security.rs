@@ -25,8 +25,10 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::ServerName;
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio_rustls::TlsAcceptor;
@@ -201,19 +203,26 @@ pub struct Tls {
 
 impl Tls {
     /// Load `files`: the CA becomes the only trust root, for servers and clients alike, and
-    /// this node presents its certificate on both sides.
+    /// this node presents its certificate on both sides. The node's own certificate must
+    /// pass the check its peers run, so a certificate paired with another cluster's CA
+    /// fails here, at startup, and not on every connection later.
     ///
     /// # Errors
     ///
-    /// [`SecurityError::Tls`] when a file cannot be read or parsed, or rustls refuses it.
+    /// [`SecurityError::Tls`] when a file cannot be read or parsed, rustls refuses it, or the
+    /// CA did not sign the node's certificate.
     pub fn load(files: &TlsFiles) -> Result<Self, SecurityError> {
         let provider = Arc::new(ring_provider());
         let roots = Arc::new(roots(&files.ca)?);
         let chain = certificates(&files.cert)?;
         let key =
             PrivateKeyDer::from_pem_file(&files.key).map_err(|error| tls(&files.key, error))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+            .build()
+            .map_err(|error| SecurityError::Tls(error.to_string()))?;
+        signed_by_ca(verifier.as_ref(), &chain, files)?;
 
-        let server = server_config(&provider, &roots, chain.clone(), key.clone_key())?;
+        let server = server_config(&provider, verifier, chain.clone(), key.clone_key())?;
         let client = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|error| SecurityError::Tls(error.to_string()))?
@@ -238,18 +247,38 @@ fn ring_provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// Whether `verifier` accepts this node's own `chain`, as every peer's verifier must.
+///
+/// Reads the wall clock for the validity period, as rustls does in every handshake.
+fn signed_by_ca(
+    verifier: &dyn ClientCertVerifier,
+    chain: &[CertificateDer<'static>],
+    files: &TlsFiles,
+) -> Result<(), SecurityError> {
+    let (end_entity, intermediates) = chain.split_first().ok_or_else(|| {
+        SecurityError::Tls(format!("{} holds no certificate", files.cert.display()))
+    })?;
+    verifier
+        .verify_client_cert(end_entity, intermediates, UnixTime::now())
+        .map_err(|error| {
+            SecurityError::Tls(format!(
+                "{} does not pass the check of {}: {error}",
+                files.cert.display(),
+                files.ca.display()
+            ))
+        })?;
+
+    Ok(())
+}
+
 /// The server side: presents `chain` and `key`, and requires a client certificate that
-/// `roots` signed.
+/// `verifier` accepts.
 fn server_config(
     provider: &Arc<CryptoProvider>,
-    roots: &Arc<RootCertStore>,
+    verifier: Arc<dyn ClientCertVerifier>,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, SecurityError> {
-    let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-        .build()
-        .map_err(|error| SecurityError::Tls(error.to_string()))?;
-
     ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|error| SecurityError::Tls(error.to_string()))?

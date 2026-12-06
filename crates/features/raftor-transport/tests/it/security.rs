@@ -36,18 +36,38 @@ use tokio::net::TcpStream;
 /// The name every test node's certificate carries.
 const NODE: &str = "node.raftor.test";
 
-/// A fresh directory for one test's files.
-fn scratch() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("raftor-tls-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A fresh directory for one test's files, removed with everything in it on drop, so no
+/// private key stays behind.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A new, empty directory under the system's temporary directory.
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("raftor-tls-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A cluster's TLS files in their own directory, which goes away with them.
+struct Cluster {
+    /// The files.
+    files: TlsFiles,
+    /// Holds the directory until the files are no longer needed.
+    _dir: Scratch,
 }
 
 /// A CA, and a certificate for [`NODE`] it signed, written as PEM files.
-fn cluster_files() -> TlsFiles {
-    let dir = scratch();
+fn cluster_files() -> Cluster {
+    let dir = Scratch::new();
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -61,14 +81,14 @@ fn cluster_files() -> TlsFiles {
         .unwrap();
 
     let files = TlsFiles {
-        ca: dir.join("ca.pem"),
-        cert: dir.join("node.pem"),
-        key: dir.join("node.key"),
+        ca: dir.0.join("ca.pem"),
+        cert: dir.0.join("node.pem"),
+        key: dir.0.join("node.key"),
     };
     std::fs::write(&files.ca, ca.pem()).unwrap();
     std::fs::write(&files.cert, node.pem()).unwrap();
     std::fs::write(&files.key, node_key.serialize_pem()).unwrap();
-    files
+    Cluster { files, _dir: dir }
 }
 
 /// Settings for `mode` with `files`.
@@ -129,8 +149,8 @@ async fn call_across(server: Security, client: Security) -> Result<Response, Str
 /// Without a mode setting, a node uses TLS (AC-5), and calls cross mutual TLS.
 #[tokio::test]
 async fn tls_is_the_default() {
-    let files = cluster_files();
-    let security = resolve(&settings(None, Some(files)), 3).unwrap();
+    let cluster = cluster_files();
+    let security = resolve(&settings(None, Some(cluster.files.clone())), 3).unwrap();
     assert!(matches!(security, Security::Tls(_)));
 
     let answer = call_across(security.clone(), security).await;
@@ -170,8 +190,9 @@ fn insecure_dev_runs_alone() {
 /// A node whose certificate another CA signed is refused.
 #[tokio::test]
 async fn a_stranger_certificate_is_refused() {
-    let ours = resolve(&settings(None, Some(cluster_files())), 3).unwrap();
-    let theirs = resolve(&settings(None, Some(cluster_files())), 3).unwrap();
+    let (ours, theirs) = (cluster_files(), cluster_files());
+    let ours = resolve(&settings(None, Some(ours.files.clone())), 3).unwrap();
+    let theirs = resolve(&settings(None, Some(theirs.files.clone())), 3).unwrap();
 
     let answer = call_across(ours, theirs).await;
     assert!(answer.is_err(), "{answer:?}");
@@ -180,9 +201,39 @@ async fn a_stranger_certificate_is_refused() {
 /// A plaintext caller cannot talk to a TLS node.
 #[tokio::test]
 async fn plaintext_cannot_reach_a_tls_node() {
-    let tls = resolve(&settings(None, Some(cluster_files())), 3).unwrap();
+    let cluster = cluster_files();
+    let tls = resolve(&settings(None, Some(cluster.files.clone())), 3).unwrap();
 
     let answer =
         tokio::time::timeout(Duration::from_secs(5), call_across(tls, Security::Plain)).await;
     assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+}
+
+/// A node certificate paired with another cluster's CA fails at startup, not on every
+/// connection later.
+#[test]
+fn a_certificate_from_another_ca_fails_at_load() {
+    let (ours, theirs) = (cluster_files(), cluster_files());
+    let mixed = TlsFiles {
+        ca: theirs.files.ca.clone(),
+        ..ours.files.clone()
+    };
+
+    let refused = resolve(&settings(None, Some(mixed)), 3);
+    assert!(
+        matches!(refused, Err(SecurityError::Tls(_))),
+        "{:?}",
+        refused.err()
+    );
+}
+
+/// The test files go away with the cluster that holds them.
+#[test]
+fn test_files_are_removed() {
+    let cluster = cluster_files();
+    let dir = cluster.files.ca.parent().unwrap().to_owned();
+    assert!(dir.exists());
+
+    drop(cluster);
+    assert!(!dir.exists());
 }
