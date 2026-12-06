@@ -40,3 +40,13 @@ are not recalled; that is the caller's concern (idempotency).
   Calls during a quarantine fail at once with `CallError::Quarantined` (ADR 0008). One
   successful activation clears the count. Cancellation (the cooperative token and the
   grace period) is not built yet.
+- 2026-12-06: Cancellation as built. Every call gets a deadline `Config::call_timeout`
+  (default 30 s, as Orleans' response timeout) after it is made, and a `CancellationToken`
+  that fires at the deadline or when the caller drops the call's future. The caller then
+  gets `CallError::Timeout`. A call whose deadline passed while it was queued is skipped.
+  Shared turns are dropped when the token fires. Exclusive turns see the token through
+  `ctx.cancellation()` and are dropped and poisoned `Config::cancel_grace` (default 5 s)
+  later. The grace period is per host, not yet per grain type. The commit at the end of a
+  turn is never dropped. Timer turns and the activation hook have no deadline.
+  `CallError::Cancelled` stays unused: a caller that cancels by dropping its future
+  receives no reply; the variant is for callers on other nodes.

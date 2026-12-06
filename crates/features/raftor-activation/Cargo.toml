@@ -15,6 +15,7 @@ raftor-codec.workspace = true
 raftor-domain.workspace = true
 raftor-rt.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
+tokio-util = { version = "0.7.20", default-features = false }
 tracing.workspace = true
 
 # `--cfg shuttle` swaps the arena's lock for shuttle's, so `tests/shuttle.rs` can explore

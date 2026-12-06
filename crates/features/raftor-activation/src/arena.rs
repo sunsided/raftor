@@ -38,6 +38,7 @@ use crate::Grain;
 use crate::Host;
 use crate::activation;
 use crate::context::Staged;
+use crate::host::CallControl;
 use crate::sync::Mutex;
 use crate::sync::lock;
 
@@ -57,6 +58,8 @@ pub(crate) enum Envelope<G: Grain> {
         request: G::Request,
         /// The grains waiting on this call.
         chain: CallChain,
+        /// The call's deadline and cancellation.
+        control: CallControl,
     },
     /// A timer firing; always an exclusive turn.
     Timer(&'static str),
@@ -182,6 +185,11 @@ impl<G: Grain> Arena<G> {
         &self.runtime
     }
 
+    /// The host's settings.
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// Queue a call to `id`, activating the grain if needed.
     ///
     /// # Errors
@@ -193,6 +201,7 @@ impl<G: Grain> Arena<G> {
         id: GrainId,
         request: G::Request,
         chain: CallChain,
+        control: CallControl,
     ) -> Result<(), CallError> {
         let now = self.runtime.now();
         let mut inner = lock(&self.inner);
@@ -212,7 +221,15 @@ impl<G: Grain> Arena<G> {
         }
 
         entry.last_call = now;
-        self.enqueue(entry, id, Envelope::Call { request, chain });
+        self.enqueue(
+            entry,
+            id,
+            Envelope::Call {
+                request,
+                chain,
+                control,
+            },
+        );
 
         Ok(())
     }

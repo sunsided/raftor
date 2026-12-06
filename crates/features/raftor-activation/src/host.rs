@@ -14,7 +14,9 @@ use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::quarantine;
+use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
+use tokio_util::sync::CancellationToken;
 
 use crate::Grain;
 use crate::Replier;
@@ -28,14 +30,24 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// When grains that keep failing to activate are refused.
     pub quarantine: quarantine::Policy,
+    /// How long a caller waits for a reply before the call fails with
+    /// [`CallError::Timeout`]. The turn is cancelled at the
+    /// same moment (ADR 0006).
+    pub call_timeout: Duration,
+    /// How long a cancelled exclusive turn may keep running before it is dropped and its
+    /// activation poisoned.
+    pub cancel_grace: Duration,
 }
 
 impl Default for Config {
-    /// A 15-minute idle timeout (as in Orleans) and the default quarantine policy.
+    /// A 15-minute idle timeout and a 30-second call timeout (both as in Orleans), a 5-second
+    /// cancellation grace period (ADR 0006), and the default quarantine policy.
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_mins(15),
             quarantine: quarantine::Policy::default(),
+            call_timeout: Duration::from_secs(30),
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
@@ -231,15 +243,16 @@ impl<G: Grain> GrainRef<G> {
         &self.id
     }
 
-    /// Queue `request` for the grain. The reply arrives on the channel inside `request`; if
-    /// that channel is dropped without a reply, the turn panicked or the activation failed.
+    /// Queue `request` for the grain under `control`. The reply arrives on the channel inside
+    /// `request`; if that channel is dropped without a reply, the turn panicked, the activation
+    /// failed, or the turn was cancelled.
     ///
     /// # Errors
     ///
     /// [`CallError::Quarantined`] and [`CallError::Deadlock`], decided before queueing.
-    pub fn call(&self, request: G::Request) -> Result<(), CallError> {
+    fn call(&self, request: G::Request, control: CallControl) -> Result<(), CallError> {
         self.arena
-            .send(self.id.clone(), request, self.chain.clone())
+            .send(self.id.clone(), request, self.chain.clone(), control)
     }
 
     /// Call the method whose request `make` builds around the reply channel, and wait for
@@ -249,11 +262,17 @@ impl<G: Grain> GrainRef<G> {
     /// after another are queued in that order. This must therefore be called inside the
     /// runtime.
     ///
+    /// The call has a deadline [`Config::call_timeout`] after it is made. Dropping the
+    /// returned future cancels the call: the turn's
+    /// [`cancellation`](crate::ExclusiveContext::cancellation) token fires, as it does at the
+    /// deadline.
+    ///
     /// # Errors
     ///
     /// The future resolves to the method's own error as [`CallError::Application`], to
-    /// [`CallError::Poisoned`] when the turn panicked, its commit failed or the activation
-    /// failed, or to an error of [`GrainRef::call`].
+    /// [`CallError::Timeout`] when the deadline passes first, to [`CallError::Poisoned`] when
+    /// the turn panicked, its commit failed or the activation failed, or to
+    /// [`CallError::Quarantined`] or [`CallError::Deadlock`], decided before queueing.
     pub fn invoke<T, E>(
         &self,
         make: impl FnOnce(Replier<T, E>) -> G::Request,
@@ -262,14 +281,87 @@ impl<G: Grain> GrainRef<G> {
         T: Send + 'static,
         E: Send + 'static,
     {
+        let runtime = self.arena.runtime().clone();
+        let timeout = self.arena.config().call_timeout;
+        let control = CallControl::new(runtime.now().checked_add(timeout));
+        let (deadline, token) = (control.deadline, control.token.clone());
         let (replier, reply) = tokio::sync::oneshot::channel();
-        let queued = self.call(make(replier));
+        let queued = self.call(make(replier), control);
+        // Cancels the turn if the caller stops waiting before the reply arrives, including
+        // when the future is dropped without ever being polled.
+        let cancel_on_drop = token.drop_guard();
 
         async move {
             queued.map_err(CallError::widen)?;
-            // A dropped channel means the turn panicked or the activation failed.
-            reply.await.unwrap_or(Err(CallError::Poisoned))
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(runtime.now()));
+            let result = tokio::select! {
+                biased;
+                result = reply => result,
+                () = sleep_or_forever(&runtime, remaining) => return Err(CallError::Timeout),
+            };
+            cancel_on_drop.disarm();
+
+            // A dropped channel means the turn panicked, the activation failed, or the turn
+            // was dropped at its deadline.
+            result.unwrap_or_else(|_| {
+                let expired = deadline.is_some_and(|deadline| runtime.now() >= deadline);
+                Err(if expired {
+                    CallError::Timeout
+                } else {
+                    CallError::Poisoned
+                })
+            })
         }
+    }
+}
+
+/// The deadline and cancellation of one call, carried with it into the activation.
+#[derive(Clone)]
+pub(crate) struct CallControl {
+    /// When the caller stops waiting; `None` if the timeout reaches past the clock's range.
+    pub(crate) deadline: Option<Instant>,
+    /// Fires at the deadline or when the caller stops waiting.
+    pub(crate) token: CancellationToken,
+}
+
+impl CallControl {
+    /// A call that ends at `deadline`, not yet cancelled.
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            token: CancellationToken::new(),
+        }
+    }
+
+    /// No deadline and no caller to cancel: timers and activation hooks.
+    pub(crate) fn none() -> Self {
+        Self::new(None)
+    }
+
+    /// Wait until the call is cancelled or its deadline passes, then cancel its token.
+    pub(crate) async fn stopped(&self, runtime: &RuntimeRef) {
+        let remaining = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(runtime.now()));
+        tokio::select! {
+            biased;
+            () = self.token.cancelled() => {}
+            () = sleep_or_forever(runtime, remaining) => self.token.cancel(),
+        }
+    }
+
+    /// Whether the call is cancelled or past its deadline, judged at `now`.
+    pub(crate) fn is_over(&self, now: Instant) -> bool {
+        self.token.is_cancelled() || self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+}
+
+/// Sleep for `duration`, or forever if it is `None`.
+async fn sleep_or_forever(runtime: &RuntimeRef, duration: Option<Duration>) {
+    match duration {
+        Some(duration) => runtime.sleep(duration).await,
+        None => std::future::pending().await,
     }
 }
 

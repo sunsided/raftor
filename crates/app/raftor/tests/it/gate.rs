@@ -137,7 +137,7 @@ async fn reply_waits_for_commit() {
 
     assert_eq!(storage.started.load(Ordering::SeqCst), 1, "commit started");
     assert!(
-        tokio::time::timeout(Duration::from_secs(60), &mut set)
+        tokio::time::timeout(Duration::from_secs(20), &mut set)
             .await
             .is_err(),
         "reply released before the commit finished"
