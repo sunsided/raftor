@@ -6,6 +6,7 @@ use raftor::__private::wire::decode_reply;
 use raftor::CallError;
 use raftor::GrainId;
 use raftor::GrainKey;
+use raftor::InterfaceId;
 use raftor::MethodId;
 use raftor::Node;
 use raftor::RemoteCall;
@@ -26,6 +27,8 @@ fn account(key: u64) -> GrainId {
 fn remote_call(grain: GrainId, method: MethodId, args: Vec<u8>) -> RemoteCall {
     RemoteCall {
         grain,
+        interface: Account::INTERFACE_ID,
+        version: Account::VERSION,
         method,
         args,
         chain: CallChain::root(),
@@ -132,4 +135,42 @@ async fn bad_calls_fail() {
         .call_encoded(remote_call(other, MethodId(1), Vec::new()))
         .await;
     assert_eq!(decode(unregistered), Err(CallError::Unavailable));
+}
+
+/// A call for another interface version, or another interface, gets `VersionMismatch`
+/// and does not run (E6 AC-9).
+#[tokio::test(start_paused = true)]
+async fn another_interface_version_is_refused() {
+    let node = node().grain::<Account>().build();
+    let decode = |bytes: Vec<u8>| decode_reply::<u64, AccountError>(&bytes);
+    let deposit = |grain| {
+        let (tx, _rx) = oneshot::channel::<Result<u64, CallError<AccountError>>>();
+        let call = Account::encode_call(AccountRequest::Deposit {
+            amount: 7,
+            __reply: tx,
+        })
+        .expect("Account is not local");
+        remote_call(grain, call.method, call.args)
+    };
+
+    let newer = RemoteCall {
+        version: Account::VERSION + 1,
+        ..deposit(account(5))
+    };
+    assert_eq!(
+        decode(node.call_encoded(newer).await),
+        Err(CallError::VersionMismatch)
+    );
+
+    let other = RemoteCall {
+        interface: InterfaceId(Account::INTERFACE_ID.0 + 1),
+        ..deposit(account(5))
+    };
+    assert_eq!(
+        decode(node.call_encoded(other).await),
+        Err(CallError::VersionMismatch)
+    );
+
+    let served = node.call_encoded(deposit(account(5))).await;
+    assert_eq!(decode(served), Ok(7), "the refused calls did not run");
 }

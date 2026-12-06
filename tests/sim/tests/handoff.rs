@@ -76,6 +76,8 @@ fn ask_owner(
     let request = Request {
         call: RemoteCall {
             grain: grain(),
+            interface: Counter::INTERFACE_ID,
+            version: Counter::VERSION,
             method: MethodId(1),
             args: Vec::new(),
             chain: CallChain::root(),

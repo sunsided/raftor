@@ -87,3 +87,10 @@ application error from an infrastructure error.
     context. The encoded arguments take the rest of the frame.
   - The interface id and version join the header with the version checks (E6.6), as
     format 2.
+- 2026-12-06: Interface version checks as built (E6.6, `Message` format 2).
+  - `RemoteCall` carries the interface id and version of the caller's generated code. The
+    call header holds them after the table version: id `u32`, version `u16`.
+  - The receiving arena compares both with the grain type it serves. A call for another
+    interface or version answers `CallError::VersionMismatch` and does not run.
+  - Format 1 peers are refused by the format byte, so no node reads a call without the
+    version fields.

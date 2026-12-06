@@ -11,6 +11,7 @@ use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
@@ -100,6 +101,8 @@ fn settings(mode: Option<Mode>, files: Option<TlsFiles>) -> Settings {
 fn request() -> Request {
     let call = RemoteCall {
         grain: GrainId::new(GrainTypeId(1), GrainKey::from_u64(1)),
+        interface: InterfaceId(1),
+        version: 1,
         method: MethodId(1),
         args: vec![21],
         chain: CallChain::root(),

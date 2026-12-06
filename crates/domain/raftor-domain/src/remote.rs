@@ -21,6 +21,7 @@ use crate::CallChain;
 use crate::CallError;
 use crate::Epoch;
 use crate::GrainId;
+use crate::InterfaceId;
 use crate::MethodId;
 use crate::control::NodeId;
 
@@ -29,6 +30,11 @@ use crate::control::NodeId;
 pub struct RemoteCall {
     /// The grain called.
     pub grain: GrainId,
+    /// The interface the caller's code was built against.
+    pub interface: InterfaceId,
+    /// The version of that interface; the receiver serves only its own and answers
+    /// [`CallError::VersionMismatch`] to any other.
+    pub version: u16,
     /// The method called.
     pub method: MethodId,
     /// The arguments, encoded by the grain's generated code.

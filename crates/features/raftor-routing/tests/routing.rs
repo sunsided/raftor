@@ -16,6 +16,7 @@ mod routing {
     use raftor_domain::GrainId;
     use raftor_domain::GrainKey;
     use raftor_domain::GrainTypeId;
+    use raftor_domain::InterfaceId;
     use raftor_domain::MethodId;
     use raftor_domain::Uuid;
     use raftor_domain::control::Command;
@@ -170,6 +171,8 @@ mod routing {
     fn call(timeout: Option<Duration>) -> RemoteCall {
         RemoteCall {
             grain: grain(),
+            interface: InterfaceId(1),
+            version: 1,
             method: MethodId(1),
             args: Vec::new(),
             chain: CallChain::root(),
