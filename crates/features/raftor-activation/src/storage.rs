@@ -90,7 +90,7 @@ mod tests {
     use super::MemoryStorage;
 
     /// The in-memory provider passes the suite, stale-Epoch fencing included (AC-1 of E5).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn passes_the_conformance_suite() {
         assert_eq!(conformance::run(&MemoryStorage::new()).await, Ok(()));
     }

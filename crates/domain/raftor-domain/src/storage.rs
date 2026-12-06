@@ -108,6 +108,10 @@ pub trait GrainStorage: Send + Sync + 'static {
 
     /// Delete the record of `id` if its current version is `expected`.
     ///
+    /// Not fenced by Epoch separately: `expected` must be the exact stored version, and any
+    /// write by a newer owner changes it, so an older owner's clear conflicts. A new owner
+    /// clears with the version it read.
+    ///
     /// # Errors
     ///
     /// [`StorageError::Conflict`] when the current version differs;

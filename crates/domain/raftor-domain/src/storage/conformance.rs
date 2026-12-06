@@ -79,7 +79,8 @@ async fn versions_count_writes(storage: &dyn GrainStorage) -> Result<(), String>
 }
 
 /// A write that expects another version than the stored one conflicts and reports the
-/// stored version; so does a write that expects no record where one exists.
+/// stored version, even under a newer Epoch; so does a write that expects no record where
+/// one exists.
 async fn stale_version_conflicts(storage: &dyn GrainStorage) -> Result<(), String> {
     let id = grain(2);
     let stored = storage.write(&id, b"a".to_vec(), None, Epoch(1)).await;
@@ -96,6 +97,14 @@ async fn stale_version_conflicts(storage: &dyn GrainStorage) -> Result<(), Strin
         .write(&id, b"c".to_vec(), Some(etag(1, 1)), Epoch(1))
         .await;
     expect("write expecting an old version", &old, &conflict.clone())?;
+    let newer = storage
+        .write(&id, b"c".to_vec(), Some(etag(1, 1)), Epoch(9))
+        .await;
+    expect(
+        "write expecting an old version, newer Epoch",
+        &newer,
+        &conflict.clone(),
+    )?;
     let fresh = storage.write(&id, b"c".to_vec(), None, Epoch(1)).await;
     expect("write expecting no record", &fresh, &conflict)?;
 
@@ -108,7 +117,8 @@ async fn stale_version_conflicts(storage: &dyn GrainStorage) -> Result<(), Strin
 }
 
 /// A writer whose Epoch is older than the stored one is refused even with the right
-/// version (AC-1 of E5); the same Epoch and newer ones are accepted.
+/// version (AC-1 of E5); the same Epoch and newer ones are accepted. An owner holding a
+/// version from before a newer owner's write cannot clear the record either.
 async fn stale_epoch_is_fenced(storage: &dyn GrainStorage) -> Result<(), String> {
     let id = grain(3);
     let stored = storage
@@ -129,16 +139,26 @@ async fn stale_epoch_is_fenced(storage: &dyn GrainStorage) -> Result<(), String>
         .await;
     expect("write under the same Epoch", &same, &Ok(etag(5, 2)))?;
 
+    let newer = storage
+        .write(&id, b"newest owner".to_vec(), Some(etag(5, 2)), Epoch(6))
+        .await;
+    expect("write under a newer Epoch", &newer, &Ok(etag(6, 3)))?;
+    let stale_clear = storage.clear(&id, etag(5, 2)).await;
+    let conflict = Err(StorageError::Conflict {
+        stored: Some(etag(6, 3)),
+    });
+    expect("clear by the older owner", &stale_clear, &conflict)?;
+
     let read = storage.read(&id).await.map(|stored| stored.map(|s| s.data));
     expect(
-        "bytes after the fenced write",
+        "bytes after the fenced write and clear",
         &read,
-        &Ok(Some(b"again".to_vec())),
+        &Ok(Some(b"newest owner".to_vec())),
     )
 }
 
 /// Clearing needs the current version; afterwards the record is gone and a write that
-/// expects no record succeeds.
+/// expects no record succeeds as version 1.
 async fn clear_removes_the_record(storage: &dyn GrainStorage) -> Result<(), String> {
     let id = grain(4);
     let stored = storage.write(&id, b"x".to_vec(), None, Epoch(1)).await;
@@ -153,11 +173,7 @@ async fn clear_removes_the_record(storage: &dyn GrainStorage) -> Result<(), Stri
     expect("read after clear", &storage.read(&id).await, &Ok(None))?;
 
     let again = storage.write(&id, b"y".to_vec(), None, Epoch(1)).await;
-    expect(
-        "write after clear",
-        &again.map(|etag| etag.epoch),
-        &Ok(Epoch(1)),
-    )
+    expect("write after clear", &again, &Ok(etag(1, 1)))
 }
 
 /// Writes to one grain leave every other grain's record alone.

@@ -103,8 +103,7 @@ iceoryx2 is deferred (ADR 0014).
    expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
    shards yet).
 5. **Fencing and Handoff** (ADRs 0003, 0004): ~~epoch-conditional writes~~ (done in the
-   storage contract and its conformance suite; activations still write under
-   `Epoch::ZERO` until they learn their shard's Epoch), graceful and crash
+   storage contract and its conformance suite), graceful and crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
@@ -134,5 +133,7 @@ iceoryx2 is deferred (ADR 0014).
 - A node declared dead stays dead: when it comes back, its control state lists it, so it
   neither rejoins nor regains a vote. Reviving it needs a command of its own. Until then,
   an operator wipes its data directory so it joins as a new node.
+- Activations write under `Epoch::ZERO`: nothing binds an activation to its shard's Epoch
+  yet, so the storage fence protects nothing end to end until Handoff (step 5) passes it.
 - One lock per grain type guards every activation's queue; the benchmark is the baseline to
   beat if it becomes a bottleneck.
