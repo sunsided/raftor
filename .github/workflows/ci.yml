@@ -144,6 +144,27 @@ jobs:
           command: check
           arguments: --all-features
 
+  fuzz:
+    name: fuzz targets build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-fuzz
+      - run: cargo +nightly fuzz build
+        working-directory: fuzz
+      - run: cargo fmt --all --check && cargo +nightly clippy --all-targets --locked -- -D warnings
+        working-directory: fuzz
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest

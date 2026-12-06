@@ -1229,6 +1229,9 @@ dependencies = [
 [[package]]
 name = "raftor-domain"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "raftor-macros"
