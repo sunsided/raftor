@@ -53,6 +53,7 @@ pub struct FjallLogStore<C>
 where
     C: RaftTypeConfig,
 {
+    /// The database that holds both keyspaces; clones share it.
     db: Database,
 
     /// The vote, the committed log id and the last purged log id.
@@ -65,6 +66,7 @@ where
     /// [`FjallLogStore::inline_io`].
     inline_io: bool,
 
+    /// Binds the store to one type config without holding a value of it.
     _p: PhantomData<C>,
 }
 
@@ -73,6 +75,10 @@ where
     C: RaftTypeConfig,
 {
     /// Open a standalone fjall database at `db_path` and store the log in it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fjall cannot open or create the database or its keyspaces.
     pub fn open<P>(db_path: P) -> Result<Self, io::Error>
     where
         P: AsRef<Path>,
@@ -87,6 +93,10 @@ where
     ///
     /// Other components, such as a state machine, may share `db` as long as they use other
     /// keyspaces.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fjall cannot open or create the keyspaces.
     pub fn new(db: Database) -> Result<Self, io::Error> {
         let meta = db
             .keyspace("meta", KeyspaceCreateOptions::default)
@@ -136,6 +146,10 @@ where
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's storage traits are async, while fjall's reads are synchronous"
+)]
 impl<C> RaftLogReader<C> for FjallLogStore<C>
 where
     C: RaftTypeConfig,
@@ -163,7 +177,7 @@ where
             }
 
             if let Some(prev) = entries.last()
-                && prev.index() + 1 != index
+                && prev.index().checked_add(1) != Some(index)
             {
                 return Err(invalid_data(format!(
                     "hole in logs: index {} follows {}",
@@ -183,6 +197,10 @@ where
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's storage traits are async, while most fjall writes are synchronous"
+)]
 impl<C> RaftLogStorage<C> for FjallLogStore<C>
 where
     C: RaftTypeConfig,
@@ -275,7 +293,11 @@ where
     async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         tracing::debug!("truncate_after: ({:?}, +oo)", last_log_id);
 
-        let start = last_log_id.map_or(0, |log_id| log_id.index() + 1);
+        // No entry can follow the largest possible index, so there is nothing to remove.
+        let Some(start) = last_log_id.map_or(Some(0), |log_id| log_id.index().checked_add(1))
+        else {
+            return Ok(());
+        };
 
         // fjall has no range delete, so every removed entry needs its own tombstone. Write them in
         // one atomic batch: removing entries one by one from `start` would leave a hole in the
@@ -297,15 +319,18 @@ where
 
         // Every entry up to the previous purge point is removed already. Start after it, so that
         // the scan does not walk the tombstones left by earlier purges.
+        // `None` when the previous purge reached the largest possible index.
         let start = self
             .get_meta::<meta::LastPurged>()?
-            .map_or(0, |purged| purged.index() + 1);
+            .map_or(Some(0), |purged| purged.index().checked_add(1));
         let end = log_id.index();
 
         // Record the purge point and remove the entries in one atomic batch.
         let mut batch = self.db.batch();
         self.put_meta::<meta::LastPurged>(&mut batch, &log_id)?;
-        if start <= end {
+        if let Some(start) = start
+            && start <= end
+        {
             for item in self.logs.range(index_key(start)..=index_key(end)) {
                 batch.remove(&self.logs, item.key().map_err(io::Error::other)?);
             }
@@ -339,8 +364,11 @@ mod meta {
         type Value: serde::Serialize + serde::de::DeserializeOwned;
     }
 
+    /// The id of the last purged log entry.
     pub(crate) struct LastPurged {}
+    /// The latest vote this node cast or saw.
     pub(crate) struct Vote {}
+    /// The id of the last committed log entry, if known.
     pub(crate) struct Committed {}
 
     impl<C> StoreMeta<C> for LastPurged
@@ -379,6 +407,7 @@ fn key_index(key: &[u8]) -> Result<u64, io::Error> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+/// Encode `value` for storage.
 fn serialize<T>(value: &T) -> Result<Vec<u8>, io::Error>
 where
     T: Serialize,
@@ -386,6 +415,7 @@ where
     serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Decode a value written by [`serialize`].
 fn deserialize<T>(bytes: &[u8]) -> Result<T, io::Error>
 where
     T: DeserializeOwned,
@@ -393,6 +423,7 @@ where
     serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// An [`io::Error`] for stored data that does not decode or breaks an invariant.
 fn invalid_data(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
