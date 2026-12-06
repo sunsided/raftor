@@ -100,7 +100,10 @@ pub use raftor_domain::InterfaceId;
 pub use raftor_domain::MethodId;
 pub use raftor_domain::StorageError;
 pub use raftor_domain::Uuid;
+pub use raftor_domain::control::ControlView;
+pub use raftor_domain::control::NodeId;
 pub use raftor_domain::quarantine;
+pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
 pub use raftor_macros::grain;
@@ -111,6 +114,12 @@ pub use raftor_rt::TokioRuntime;
 
 use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
+use raftor_routing::Outbound;
+use raftor_routing::Router;
+
+pub use crate::network::MemoryNetwork;
+
+mod network;
 
 /// One Raftor node: hosts every registered grain type's activations.
 #[derive(Clone)]
@@ -142,18 +151,13 @@ impl Node {
         self.host.activation_count()
     }
 
-    /// Run a call that another node encoded ([`__private::wire`]) on grain `id` here, and
-    /// return its encoded reply. The transport between nodes calls this.
+    /// Run `call`, which another node encoded ([`__private::wire`]), here, and return its
+    /// encoded reply. The transport between nodes calls this.
     ///
     /// The call is queued before the returned future is first polled; dropping the future
     /// cancels it, as dropping a proxy call does. Must be called inside the runtime.
-    pub fn call_encoded(
-        &self,
-        id: GrainId,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>> {
-        self.host.call_encoded(id, method, args)
+    pub fn call_encoded(&self, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
+        self.host.call_encoded(call)
     }
 }
 
@@ -171,6 +175,18 @@ pub struct NodeBuilder {
     config: Config,
     /// Grain types to register, in order.
     grains: Vec<Registration>,
+    /// This node's place in a cluster; `None` for a node on its own.
+    cluster: Option<Cluster>,
+}
+
+/// A node's place in a cluster.
+struct Cluster {
+    /// The node's id in the control plane.
+    id: NodeId,
+    /// The node's view of the committed control state, which says who owns each grain.
+    view: Arc<dyn ControlView>,
+    /// How the node reaches the others.
+    network: MemoryNetwork,
 }
 
 impl NodeBuilder {
@@ -196,6 +212,35 @@ impl NodeBuilder {
         self
     }
 
+    /// Join a cluster as node `id`: calls to grains whose Shard Owner, according to `view`,
+    /// is another node go there over `network`, and calls from the others run here.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn view() -> std::sync::Arc<dyn raftor::ControlView> { unimplemented!() }
+    /// use raftor::{MemoryNetwork, Node, NodeId};
+    ///
+    /// let network = MemoryNetwork::new();
+    /// let nodes: Vec<Node> = (1..=3)
+    ///     .map(|id| Node::builder().cluster(NodeId(id), view(), &network).build())
+    ///     .collect();
+    /// ```
+    #[must_use]
+    pub fn cluster(
+        mut self,
+        id: NodeId,
+        view: Arc<dyn ControlView>,
+        network: &MemoryNetwork,
+    ) -> Self {
+        self.cluster = Some(Cluster {
+            id,
+            view,
+            network: network.clone(),
+        });
+        self
+    }
+
     /// Register grain type `G` (ADR 0008: explicit registration, no global registry).
     #[must_use]
     pub fn grain<G: Grain>(mut self) -> Self {
@@ -216,12 +261,21 @@ impl NodeBuilder {
         let storage = self
             .storage
             .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
-        let builder = HostBuilder::new(runtime, storage).config(self.config);
+        let mut builder = HostBuilder::new(runtime, storage).config(self.config);
+        if let Some(cluster) = &self.cluster {
+            let router = Router::new(Arc::clone(&cluster.view));
+            let transport = Arc::new(cluster.network.clone());
+            builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
+        }
+
         let host = self
             .grains
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
+        if let Some(cluster) = &self.cluster {
+            cluster.network.attach(cluster.id, &host);
+        }
 
         Node { host }
     }

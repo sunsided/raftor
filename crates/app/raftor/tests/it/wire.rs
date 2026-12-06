@@ -8,6 +8,8 @@ use raftor::GrainId;
 use raftor::GrainKey;
 use raftor::MethodId;
 use raftor::Node;
+use raftor::RemoteCall;
+use raftor_domain::CallChain;
 use tokio::sync::oneshot;
 
 use crate::account::Account;
@@ -20,6 +22,17 @@ fn account(key: u64) -> GrainId {
     GrainId::new(Account::TYPE_ID, GrainKey::from_u64(key))
 }
 
+/// A call from another node, made outside any grain, with no deadline of its own.
+fn remote_call(grain: GrainId, method: MethodId, args: Vec<u8>) -> RemoteCall {
+    RemoteCall {
+        grain,
+        method,
+        args,
+        chain: CallChain::root(),
+        timeout: None,
+    }
+}
+
 /// Run `request` on `node` as another node would: encode it, run the bytes, decode the reply.
 async fn remote<T: Send + 'static>(
     node: &Node,
@@ -28,7 +41,9 @@ async fn remote<T: Send + 'static>(
     reply: oneshot::Receiver<Result<T, CallError<AccountError>>>,
 ) -> Result<T, CallError<AccountError>> {
     let call = Account::encode_call(request).expect("Account is not local");
-    let bytes = node.call_encoded(id, call.method, &call.args).await;
+    let bytes = node
+        .call_encoded(remote_call(id, call.method, call.args))
+        .await;
     (call.complete)(&bytes);
 
     reply.await.expect("the reply was delivered")
@@ -88,7 +103,9 @@ async fn reply_after_caller_left_is_dropped() {
     })
     .expect("Account is not local");
     drop(rx);
-    let bytes = node.call_encoded(account(4), call.method, &call.args).await;
+    let bytes = node
+        .call_encoded(remote_call(account(4), call.method, call.args))
+        .await;
 
     (call.complete)(&bytes);
 }
@@ -100,13 +117,19 @@ async fn bad_calls_fail() {
     let node = node().grain::<Account>().build();
     let decode = |bytes: Vec<u8>| decode_reply::<u64, AccountError>(&bytes);
 
-    let unknown = node.call_encoded(account(3), MethodId(99), &[]).await;
+    let unknown = node
+        .call_encoded(remote_call(account(3), MethodId(99), Vec::new()))
+        .await;
     assert_eq!(decode(unknown), Err(CallError::VersionMismatch));
 
-    let missing = node.call_encoded(account(3), MethodId(1), &[]).await;
+    let missing = node
+        .call_encoded(remote_call(account(3), MethodId(1), Vec::new()))
+        .await;
     assert!(matches!(decode(missing), Err(CallError::Transport(_))));
 
     let other = GrainId::new(raftor::GrainTypeId(999), GrainKey::from_u64(3));
-    let unregistered = node.call_encoded(other, MethodId(1), &[]).await;
+    let unregistered = node
+        .call_encoded(remote_call(other, MethodId(1), Vec::new()))
+        .await;
     assert_eq!(decode(unregistered), Err(CallError::Unavailable));
 }

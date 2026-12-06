@@ -3,6 +3,7 @@
 #[path = "../../examples/account/grain.rs"]
 mod account;
 mod accounts;
+mod cluster;
 mod codec;
 mod deadline;
 mod deadlock;

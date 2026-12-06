@@ -47,6 +47,7 @@ raftor-domain = { path = "crates/domain/raftor-domain" }
 raftor-membership = { path = "crates/features/raftor-membership" }
 raftor-macros = { path = "crates/app/raftor-macros" }
 raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
+raftor-routing = { path = "crates/features/raftor-routing" }
 raftor-rt = { path = "crates/platform/raftor-rt" }
 raftor-telemetry = { path = "crates/platform/raftor-telemetry" }
 

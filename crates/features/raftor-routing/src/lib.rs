@@ -21,6 +21,10 @@ use raftor_domain::GrainId;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 
+mod outbound;
+
+pub use crate::outbound::Outbound;
+
 /// Where a call to a grain goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
