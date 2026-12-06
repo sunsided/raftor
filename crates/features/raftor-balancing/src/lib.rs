@@ -52,6 +52,8 @@ pub fn next_move(state: &ControlState) -> Option<(u64, NodeId)> {
         .filter(|(_, status)| *status == Status::Active)
         .map(|(node, _)| (node, Vec::new()))
         .collect();
+    // A shard whose owner is not active belongs to the crash path: no move until it is
+    // reassigned, so the `?` ends the check on purpose.
     for shard in state.shards() {
         owned.get_mut(&shard.owner)?.push(shard.first);
     }
