@@ -25,8 +25,11 @@ use std::sync::PoisonError;
 use std::sync::Weak;
 use std::time::Duration;
 
+use openraft::Raft;
 use raftor_activation::Host;
 use raftor_activation::wire::encode_failure;
+use raftor_control::ControlConfig;
+use raftor_control::ControlStateMachine;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::Uuid;
@@ -45,8 +48,11 @@ use raftor_transport::Hello;
 use raftor_transport::PROTOCOL;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::Security;
+use raftor_transport::security::Stream;
 use tokio::sync::watch;
 
+use crate::network::raft::Dial;
+use crate::network::raft::serve_raft;
 use crate::network::receive;
 
 /// How long a new connection may take to connect, protect and introduce itself, in either
@@ -97,8 +103,22 @@ struct Shared {
     clients: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Option<Client>>>>>,
     /// The node this network serves, once it is built.
     local: OnceLock<Local>,
+    /// Serves connections for cluster traffic, once Raft runs; without it they are refused.
+    cluster_traffic: OnceLock<ClusterTraffic>,
     /// Runs the tasks of connections.
     runtime: TokioRuntime,
+}
+
+/// Serves one connection of cluster traffic, past its handshake, until it ends.
+type ClusterTraffic =
+    Arc<dyn Fn(Box<dyn Stream>) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
+
+/// What an accepted connection carries, past its handshake.
+enum Accepted {
+    /// Grain calls, for the handler.
+    Grain(Box<dyn Stream>, Handler),
+    /// Raft RPCs, for the control plane.
+    Cluster(Box<dyn Stream>, ClusterTraffic),
 }
 
 /// The node that serves calls arriving over a [`TcpNetwork`].
@@ -124,6 +144,7 @@ impl TcpNetwork {
             peers,
             clients: Mutex::default(),
             local: OnceLock::new(),
+            cluster_traffic: OnceLock::new(),
             runtime: TokioRuntime::new(),
         };
 
@@ -154,6 +175,32 @@ impl TcpNetwork {
                 }
             }
         }
+    }
+
+    /// Answer the Raft RPCs of connections that ask for cluster traffic with `raft`. Set
+    /// once; until then such connections are refused.
+    pub fn serve_raft<C: ControlConfig>(&self, raft: Raft<C, ControlStateMachine<C>>) {
+        let traffic: ClusterTraffic =
+            Arc::new(move |stream| Box::pin(serve_raft(stream, raft.clone())));
+        if self.shared.cluster_traffic.set(traffic).is_err() {
+            tracing::warn!("a TCP network serves one Raft instance; ignored another");
+        }
+    }
+
+    /// Opens Raft connections for [`RaftNetwork`](crate::RaftNetwork): to the address of
+    /// a node's membership entry, with the host part of it as the TLS name, for cluster
+    /// traffic, and only to the node that the entry names.
+    #[must_use]
+    pub fn raft_dial(&self) -> Dial {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |target, address| {
+            let shared = Arc::clone(&shared);
+            Box::pin(async move {
+                let name = host_of(&address).to_owned();
+                let opening = shared.dial(NodeId(target), &address, &name, TrafficKind::Cluster);
+                shared.within_setup(opening).await
+            })
+        })
     }
 
     /// Serve calls for node `id` on `host`, admitting them with `inbound`. A node is
@@ -240,33 +287,57 @@ impl Shared {
         Ok(client)
     }
 
-    /// Connect to node `to`, protect the stream and run the handshake.
+    /// Open a connection for grain calls to node `to`, at its address in `peers`.
     ///
     /// # Errors
     ///
-    /// Fails when this node is not built yet, `to` is unknown or unreachable, TLS fails,
-    /// or the handshake refuses the peer or names another node than `to`.
+    /// As [`Shared::dial`]; also fails when `to` is not in `peers`.
     async fn open(&self, to: NodeId) -> io::Result<Client> {
-        let local = self
-            .local
-            .get()
-            .ok_or_else(|| refused("this node is not built"))?;
         let peer = self
             .peers
             .get(&to)
             .ok_or_else(|| refused("the node is unknown"))?;
+        let stream = self
+            .dial(to, &peer.address, &peer.name, TrafficKind::Grain)
+            .await?;
 
-        let stream = TcpStream::connect(&peer.address).await?;
+        Ok(Client::new(stream, &self.runtime))
+    }
+
+    /// Connect to node `to` at `address`, protect the stream for the TLS name `name`, and
+    /// run the handshake for `kind` traffic.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node is not built yet, `address` is unreachable, TLS fails, or the
+    /// handshake refuses the peer or names another node than `to`.
+    async fn dial(
+        &self,
+        to: NodeId,
+        address: &str,
+        name: &str,
+        kind: TrafficKind,
+    ) -> io::Result<Box<dyn Stream>> {
+        let local = self
+            .local
+            .get()
+            .ok_or_else(|| refused("this node is not built"))?;
+        let hello = Hello {
+            kind,
+            ..local.hello.clone()
+        };
+
+        let stream = TcpStream::connect(address).await?;
         stream.set_nodelay(true)?;
-        let mut stream = self.security.connect(stream, &peer.name).await?;
-        let theirs = raftor_transport::initiate(&mut stream, &local.hello)
+        let mut stream = self.security.connect(stream, name).await?;
+        let theirs = raftor_transport::initiate(&mut stream, &hello)
             .await
             .map_err(io::Error::other)?;
         if theirs.node != to {
             return Err(refused("the peer is another node than its address says"));
         }
 
-        Ok(Client::new(stream, &self.runtime))
+        Ok(stream)
     }
 
     /// `setup`, or an error once [`SETUP_TIMEOUT`] passes first.
@@ -283,16 +354,20 @@ impl Shared {
     /// Protect `stream`, run the handshake as acceptor, then serve the calls on it until
     /// the connection ends or `closed` says that the listener stopped.
     async fn connection(self: Arc<Self>, stream: TcpStream, mut closed: watch::Receiver<()>) {
-        let (stream, handler) = match self.within_setup(self.accept(stream)).await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::debug!(%error, "a connection was refused");
-                return;
-            }
-        };
+        let served: BoxFuture<'_, io::Result<()>> =
+            match self.within_setup(self.accept(stream)).await {
+                Ok(Accepted::Grain(stream, handler)) => {
+                    Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
+                }
+                Ok(Accepted::Cluster(stream, traffic)) => traffic(stream),
+                Err(error) => {
+                    tracing::debug!(%error, "a connection was refused");
+                    return;
+                }
+            };
 
         tokio::select! {
-            served = raftor_transport::serve(stream, handler, &self.runtime) => {
+            served = served => {
                 if let Err(error) = served {
                     tracing::debug!(%error, "a connection failed");
                 }
@@ -301,17 +376,14 @@ impl Shared {
         }
     }
 
-    /// Protect `stream` and run the handshake as acceptor; the stream and the handler for
-    /// its calls.
+    /// Protect `stream` and run the handshake as acceptor; the stream and what serves the
+    /// traffic it asked for.
     ///
     /// # Errors
     ///
-    /// Fails when this node is not built yet, TLS fails, or the handshake refuses the
-    /// peer or asks for traffic other than grain calls.
-    async fn accept(
-        &self,
-        stream: TcpStream,
-    ) -> io::Result<(Box<dyn raftor_transport::security::Stream>, Handler)> {
+    /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
+    /// or the peer asks for cluster traffic while Raft is not served here.
+    async fn accept(&self, stream: TcpStream) -> io::Result<Accepted> {
         let local = self
             .local
             .get()
@@ -321,11 +393,16 @@ impl Shared {
         let theirs = raftor_transport::accept(&mut stream, &local.hello)
             .await
             .map_err(io::Error::other)?;
-        if theirs.kind != TrafficKind::Grain {
-            return Err(refused("only grain traffic is served here"));
+        match theirs.kind {
+            TrafficKind::Grain => Ok(Accepted::Grain(stream, handler(local))),
+            TrafficKind::Cluster => {
+                let traffic = self
+                    .cluster_traffic
+                    .get()
+                    .ok_or_else(|| refused("Raft is not served here"))?;
+                Ok(Accepted::Cluster(stream, Arc::clone(traffic)))
+            }
         }
-
-        Ok((stream, handler(local)))
     }
 }
 
@@ -349,4 +426,12 @@ fn handler(local: &Local) -> Handler {
 /// An error that refuses a connection for `reason`.
 fn refused(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, reason)
+}
+
+/// The host part of `address`, `host:port` or `[v6]:port`.
+fn host_of(address: &str) -> &str {
+    let host = address
+        .rsplit_once(':')
+        .map_or(address, |(host, _port)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
 }

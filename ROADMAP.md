@@ -126,7 +126,9 @@ iceoryx2 is deferred (ADR 0014).
    at startup once it serves), ~~interface version checks~~ (done: `Message` format 2
    carries the interface id and version; a mismatch answers `VersionMismatch`), ~~grain
    calls over TCP~~ (done: `TcpNetwork`, next to `MemoryNetwork`; the three-process run
-   comes with the binary) and optional split ports.
+   comes with the binary), ~~Raft over the transport~~ (done: `RaftNetwork` and
+   `serve_raft`, cluster traffic on the same port), the serving binary (#99) and optional
+   split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
    `raftor-reminders`.
 8. **Later:** per-shard directory and placement policies, Migration, load-aware balancing and

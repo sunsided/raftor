@@ -16,9 +16,14 @@ use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
 use raftor_routing::Inbound;
 
+pub use crate::network::raft::Dial;
+pub use crate::network::raft::RaftConnection;
+pub use crate::network::raft::RaftNetwork;
+pub use crate::network::raft::serve_raft;
 pub use crate::network::tcp::Peer;
 pub use crate::network::tcp::TcpNetwork;
 
+mod raft;
 mod tcp;
 
 /// An in-process network: nodes built with the same network reach each other's grains.

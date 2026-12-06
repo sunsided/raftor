@@ -120,10 +120,14 @@ use raftor_routing::Inbound;
 use raftor_routing::Outbound;
 use raftor_routing::Router;
 
+pub use crate::network::Dial;
 pub use crate::network::MemoryNetwork;
 pub use crate::network::Network;
 pub use crate::network::Peer;
+pub use crate::network::RaftConnection;
+pub use crate::network::RaftNetwork;
 pub use crate::network::TcpNetwork;
+pub use crate::network::serve_raft;
 pub use raftor_transport::security;
 
 mod network;

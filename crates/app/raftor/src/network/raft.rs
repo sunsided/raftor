@@ -1,0 +1,443 @@
+// SPDX-FileCopyrightText: Databend Labs and openraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// Ported from openraft v0.10.2, tests-turmoil/src/network.rs and network/append_reply.rs
+// (https://github.com/databendlabs/openraft), by way of Raftor's simulation network: postcard
+// instead of bincode, Raftor's frames and handshake, a dialer in place of a fixed socket
+// type, no pre-vote RPC.
+
+//! The control plane's Raft RPCs between processes (ADR 0009, E6.7).
+//!
+//! [`RaftNetwork`] opens one connection per target node through a [`Dial`], which protects
+//! it and runs the handshake for cluster traffic. Each RPC is one request frame and one
+//! reply frame; openraft sends them one at a time per connection. [`serve_raft`] answers
+//! them on the other side.
+//!
+//! A request frame is the RPC's code byte followed by its postcard bytes; a reply frame is
+//! the postcard bytes of its result. The codes match the simulation's, which also uses 4
+//! to 6 for membership.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::io::Cursor;
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+
+use openraft::BasicNode;
+use openraft::Raft;
+use openraft::error::RPCError;
+use openraft::error::ReplicationClosed;
+use openraft::error::StreamingError;
+use openraft::error::Unreachable;
+use openraft::network::RPCOption;
+use openraft::network::RaftNetworkFactory;
+use openraft::network::v2::RaftNetworkV2;
+use openraft::raft::AppendEntriesRequest;
+use openraft::raft::AppendError;
+use openraft::raft::AppendResult;
+use openraft::raft::ConflictHint;
+use openraft::raft::SnapshotResponse;
+use openraft::raft::VoteRequest;
+use openraft::raft::VoteResponse;
+use openraft::type_config::TypeConfigExt as _;
+use openraft::type_config::alias::LogIdOf;
+use openraft::type_config::alias::SnapshotMetaOf;
+use openraft::type_config::alias::SnapshotOf;
+use openraft::type_config::alias::VoteOf;
+use raftor_control::ControlConfig;
+use raftor_control::ControlStateMachine;
+use raftor_domain::BoxFuture;
+use raftor_transport::read_frame;
+use raftor_transport::security::Stream;
+use raftor_transport::write_frame;
+use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Opens a connection to Raft node `target` at `addr`, protected and past the handshake
+/// for cluster traffic, which must name `target`.
+pub type Dial =
+    Arc<dyn Fn(u64, String) -> BoxFuture<'static, io::Result<Box<dyn Stream>>> + Send + Sync>;
+
+/// The RPC a request frame carries, as its first byte.
+#[derive(Clone, Copy, Debug)]
+enum RpcType {
+    /// Replicate log entries.
+    AppendEntries,
+    /// Request a vote.
+    Vote,
+    /// Install a full snapshot.
+    InstallSnapshot,
+}
+
+impl RpcType {
+    /// The byte that identifies the RPC on the wire.
+    fn code(self) -> u8 {
+        match self {
+            Self::AppendEntries => 1,
+            Self::Vote => 2,
+            Self::InstallSnapshot => 3,
+        }
+    }
+
+    /// The RPC that `code` identifies, if any.
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::AppendEntries),
+            2 => Some(Self::Vote),
+            3 => Some(Self::InstallSnapshot),
+            _ => None,
+        }
+    }
+}
+
+/// A full snapshot as sent over the wire.
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotRequest<C: ControlConfig> {
+    /// The sender's vote.
+    vote: VoteOf<C>,
+    /// What the snapshot covers.
+    meta: SnapshotMetaOf<C>,
+    /// The snapshot's bytes.
+    data: Vec<u8>,
+}
+
+/// An [`AppendResult`] in wire format, since [`AppendResult`] does not implement serde.
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+enum AppendReply<C: ControlConfig> {
+    /// The entries were accepted, up to this log id.
+    Accepted(Option<LogIdOf<C>>),
+    /// The follower's log conflicts with the request.
+    Conflict {
+        /// The conflicting log id of the request.
+        log_id: LogIdOf<C>,
+        /// Log ids the follower suggests to resume from.
+        hint: Option<Vec<LogIdOf<C>>>,
+    },
+    /// The follower saw a higher vote.
+    HigherVote(VoteOf<C>),
+}
+
+impl<C: ControlConfig> From<AppendResult<C>> for AppendReply<C> {
+    fn from(result: AppendResult<C>) -> Self {
+        match result {
+            Ok(log_id) => Self::Accepted(log_id),
+            Err(AppendError::Conflict { log_id, hint }) => Self::Conflict {
+                log_id,
+                hint: hint.map(|hint| hint.log_ids),
+            },
+            Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote),
+        }
+    }
+}
+
+impl<C: ControlConfig> From<AppendReply<C>> for AppendResult<C> {
+    fn from(reply: AppendReply<C>) -> Self {
+        match reply {
+            AppendReply::Accepted(log_id) => Ok(log_id),
+            AppendReply::Conflict { log_id, hint } => Err(AppendError::Conflict {
+                log_id,
+                hint: hint.map(ConflictHint::new),
+            }),
+            AppendReply::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
+        }
+    }
+}
+
+/// Creates a [`RaftConnection`] per target node.
+pub struct RaftNetwork<C> {
+    /// Opens connections.
+    dial: Dial,
+    /// The type configuration the connections speak.
+    config: PhantomData<fn() -> C>,
+}
+
+impl<C> RaftNetwork<C> {
+    /// A network whose connections `dial` opens.
+    #[must_use]
+    pub fn new(dial: Dial) -> Self {
+        Self {
+            dial,
+            config: PhantomData,
+        }
+    }
+}
+
+impl<C> Clone for RaftNetwork<C> {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.dial))
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's factory is async, while connections open lazily on first use"
+)]
+impl<C: ControlConfig> RaftNetworkFactory<C> for RaftNetwork<C> {
+    type Network = RaftConnection<C>;
+
+    async fn new_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        RaftConnection {
+            target,
+            addr: node.addr.clone(),
+            dial: Arc::clone(&self.dial),
+            stream: Mutex::new(None),
+            config: PhantomData,
+        }
+    }
+}
+
+/// A lazily opened connection to one Raft node.
+pub struct RaftConnection<C> {
+    /// The target's Raft node id.
+    target: u64,
+    /// The target's `host:port`, as its membership entry names it.
+    addr: String,
+    /// Opens the connection.
+    dial: Dial,
+    /// The open stream; `None` until the first RPC and after a failed one. Behind a mutex
+    /// only so the connection is `Sync`, as openraft requires; `&mut self` reaches it
+    /// without locking.
+    stream: Mutex<Option<Box<dyn Stream>>>,
+    /// The type configuration the connection speaks.
+    config: PhantomData<fn() -> C>,
+}
+
+impl<C: ControlConfig> RaftConnection<C> {
+    /// The stream slot, reached through `&mut self` without locking.
+    fn stream(&mut self) -> &mut Option<Box<dyn Stream>> {
+        self.stream
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Send one RPC and wait for its reply, bounded by `ttl`. Any failure drops the
+    /// stream, since a late reply would desynchronize the next request, and the next RPC
+    /// connects anew.
+    async fn call<Req, Resp>(
+        &mut self,
+        kind: RpcType,
+        req: &Req,
+        ttl: Duration,
+    ) -> Result<Resp, RPCError<C>>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let payload = postcard::to_allocvec(req).map_err(|e| unreachable::<C>(&e))?;
+        let outcome = match C::timeout(ttl, self.send(kind, &payload)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{kind:?} timed out after {ttl:?}"),
+            )),
+        };
+
+        outcome.map_err(|e| {
+            *self.stream() = None;
+            unreachable::<C>(&e)
+        })
+    }
+
+    /// Write one request frame, opening the connection if needed, and read the reply.
+    async fn send<Resp: DeserializeOwned>(
+        &mut self,
+        kind: RpcType,
+        payload: &[u8],
+    ) -> io::Result<Resp> {
+        let (target, addr, dial) = (self.target, self.addr.clone(), Arc::clone(&self.dial));
+        let slot = self.stream();
+        let stream = match slot {
+            Some(stream) => stream,
+            None => slot.insert(dial(target, addr).await?),
+        };
+        let mut frame = Vec::with_capacity(payload.len().saturating_add(1));
+        frame.push(kind.code());
+        frame.extend_from_slice(payload);
+        write_frame(stream, &frame).await?;
+
+        let reply = read_frame(stream)
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        postcard::from_bytes(&reply).map_err(invalid_data)
+    }
+}
+
+impl<C: ControlConfig> RaftNetworkV2<C> for RaftConnection<C> {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<C>,
+        option: RPCOption,
+    ) -> Result<AppendResult<C>, RPCError<C>> {
+        let reply: AppendReply<C> = self
+            .call(RpcType::AppendEntries, &rpc, option.soft_ttl())
+            .await?;
+        Ok(reply.into())
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<C>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<C>, RPCError<C>> {
+        self.call(RpcType::Vote, &rpc, option.soft_ttl()).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<C>,
+        snapshot: SnapshotOf<C, Cursor<Vec<u8>>>,
+        _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<C>, StreamingError<C>> {
+        let req = SnapshotRequest::<C> {
+            vote,
+            meta: snapshot.meta,
+            data: snapshot.snapshot.into_inner(),
+        };
+        self.call(RpcType::InstallSnapshot, &req, option.soft_ttl())
+            .await
+            .map_err(|e| match e {
+                RPCError::Unreachable(u) => StreamingError::Unreachable(u),
+                RPCError::Network(n) => StreamingError::Network(n),
+                RPCError::Timeout(t) => StreamingError::Timeout(t),
+                RPCError::RemoteError(r) => StreamingError::Unreachable(Unreachable::new(&r)),
+            })
+    }
+}
+
+/// Answer the Raft RPCs arriving on `stream` with `raft` until the peer closes it.
+///
+/// # Errors
+///
+/// Fails when the stream breaks, a frame does not decode, or Raft stops.
+pub async fn serve_raft<C, S>(
+    mut stream: S,
+    raft: Raft<C, ControlStateMachine<C>>,
+) -> io::Result<()>
+where
+    C: ControlConfig,
+    S: Stream,
+{
+    while let Some(frame) = read_frame(&mut stream).await? {
+        let (&code, payload) = frame
+            .split_first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "an empty RPC frame"))?;
+        let kind = RpcType::from_code(code).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("unknown RPC {code}"))
+        })?;
+
+        let reply = answer(&raft, kind, payload).await?;
+        write_frame(&mut stream, &reply).await?;
+    }
+
+    Ok(())
+}
+
+/// The reply frame to the RPC `kind` with `payload`.
+async fn answer<C>(
+    raft: &Raft<C, ControlStateMachine<C>>,
+    kind: RpcType,
+    payload: &[u8],
+) -> io::Result<Vec<u8>>
+where
+    C: ControlConfig,
+{
+    let reply = match kind {
+        RpcType::AppendEntries => {
+            let req = postcard::from_bytes(payload).map_err(invalid_data)?;
+            let result = raft.append_entries(req).await.map_err(io::Error::other)?;
+            postcard::to_allocvec(&AppendReply::<C>::from(result))
+        }
+        RpcType::Vote => {
+            let req = postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&raft.vote(req).await.map_err(io::Error::other)?)
+        }
+        RpcType::InstallSnapshot => {
+            let req: SnapshotRequest<C> = postcard::from_bytes(payload).map_err(invalid_data)?;
+            let snapshot = SnapshotOf::<C, Cursor<Vec<u8>>> {
+                meta: req.meta,
+                snapshot: Cursor::new(req.data),
+            };
+            let response = raft
+                .install_full_snapshot(req.vote, snapshot)
+                .await
+                .map_err(io::Error::other)?;
+            postcard::to_allocvec(&response)
+        }
+    };
+
+    reply.map_err(invalid_data)
+}
+
+/// An RPC error that tells openraft the target cannot be reached for now.
+fn unreachable<C: ControlConfig>(e: &(impl std::error::Error + 'static)) -> RPCError<C> {
+    RPCError::Unreachable(Unreachable::new(e))
+}
+
+/// An I/O error for bytes that do not decode or encode.
+fn invalid_data(e: impl fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The RPC payloads that the live tests do not reach survive postcard.
+
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+
+    use openraft::Membership;
+    use openraft::StoredMembership;
+    use openraft::type_config::alias::LogIdOf;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::Rejection;
+
+    use super::*;
+
+    openraft::declare_raft_types!(
+        /// The control plane's types on tokio.
+        TypeConfig:
+            D = Command,
+            R = Result<(), Rejection>,
+            Node = BasicNode,
+    );
+
+    /// A snapshot request with a membership of three nodes round-trips.
+    #[test]
+    fn snapshot_requests_round_trip() {
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let nodes: BTreeMap<u64, BasicNode> = voters
+            .iter()
+            .map(|&id| (id, BasicNode::new(format!("node-{id}:9000"))))
+            .collect();
+        let membership = Membership::new(vec![voters], nodes).unwrap();
+        let leader = openraft::impls::leader_id_adv::LeaderId {
+            term: 2,
+            node_id: 1,
+        };
+        let log_id = LogIdOf::<TypeConfig>::new(leader, 7);
+        let request = SnapshotRequest::<TypeConfig> {
+            vote: openraft::Vote::new_committed(2, 1),
+            meta: SnapshotMetaOf::<TypeConfig> {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::new(Some(log_id), membership),
+            },
+            data: vec![1, 2, 3],
+        };
+
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        let back: SnapshotRequest<TypeConfig> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back.vote, request.vote);
+        assert_eq!(back.meta, request.meta);
+        assert_eq!(back.data, request.data);
+    }
+}

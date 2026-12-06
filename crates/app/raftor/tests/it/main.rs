@@ -13,6 +13,8 @@ mod lease;
 mod one_way;
 mod poison;
 mod quarantine;
+#[cfg(test)]
+mod raft_tcp;
 mod registration;
 mod support;
 #[cfg(test)]
