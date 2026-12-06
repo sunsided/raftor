@@ -1,0 +1,13 @@
+error: method id used twice
+  --> tests/ui/duplicate_method_id.rs:16:5
+   |
+16 |     fn peek(&self, _ctx: &SharedContext<'_, Self>) -> u64 {
+   |     ^^
+
+warning: unused import: `raftor::SharedContext`
+ --> tests/ui/duplicate_method_id.rs:3:5
+  |
+3 | use raftor::SharedContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

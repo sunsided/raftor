@@ -1,4 +1,5 @@
-//! `#[method(id = n)]`, `#[timer]` and `#[activate]` functions inside a grain's `impl`.
+//! `#[method(id = n)]`, `#[method(id = n, one_way)]`, `#[timer]` and `#[activate]` functions
+//! inside a grain's `impl`.
 
 use proc_macro2::TokenStream;
 use quote::format_ident;
@@ -12,6 +13,15 @@ use syn::PathArguments;
 use syn::ReturnType;
 use syn::Type;
 use syn::spanned::Spanned;
+
+/// How a method's caller receives its result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The caller waits for the reply.
+    Reply,
+    /// `one_way`: the caller sends and does not wait; the method returns nothing.
+    OneWay,
+}
 
 /// One grain method.
 pub(crate) struct Method {
@@ -33,6 +43,8 @@ pub(crate) struct Method {
     pub(crate) err: TokenStream,
     /// Whether the method returns `Result<T, E>`.
     pub(crate) fallible: bool,
+    /// Whether callers wait for a reply or send one-way.
+    pub(crate) delivery: Delivery,
     /// Whether the method is `async fn` (its result must be awaited).
     is_async: bool,
 }
@@ -52,10 +64,18 @@ impl Method {
         function.attrs.push(syn::parse_quote!(
             #[allow(clippy::needless_pass_by_value, reason = "calls move arguments into the turn")]
         ));
-        let mut id = None;
+        if matches!(attr.meta, syn::Meta::Path(_)) {
+            return Err(syn::Error::new(attr.span(), "#[method] needs `id = n`"));
+        }
+
+        let (mut id, mut one_way) = (None, false);
         attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("one_way") {
+                one_way = true;
+                return Ok(());
+            }
             if !meta.path.is_ident("id") {
-                return Err(meta.error("expected `id = n`"));
+                return Err(meta.error("expected `id = n` or `one_way`"));
             }
             let lit: LitInt = meta.value()?.parse()?;
             id = Some(lit.base10_parse()?);
@@ -67,6 +87,12 @@ impl Method {
         let exclusive = receiver(sig)?;
         let (arg_names, arg_types) = arguments(sig)?;
         let (ok, err, fallible) = outcome(&sig.output);
+        if one_way && !matches!(sig.output, ReturnType::Default) {
+            return Err(syn::Error::new(
+                sig.output.span(),
+                "a one-way method returns nothing: nobody waits for its result",
+            ));
+        }
 
         Ok(Some(Self {
             name: sig.ident.clone(),
@@ -78,6 +104,11 @@ impl Method {
             ok,
             err,
             fallible,
+            delivery: if one_way {
+                Delivery::OneWay
+            } else {
+                Delivery::Reply
+            },
             is_async: sig.asyncness.is_some(),
         }))
     }

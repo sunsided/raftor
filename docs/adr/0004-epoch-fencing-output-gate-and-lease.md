@@ -44,3 +44,12 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   Default values are decided with leases (ROADMAP step 4), before Handoff.
 - 2026-12-04: `docs/research/orleans-to-rust.md` §4.2 said the gate also holds outgoing calls.
   This ADR is authoritative: calls made mid-turn are sent immediately.
+- 2026-12-06: Output gate as built. A one-way method is `#[method(id = …, one_way)]` and
+  returns nothing; its proxy method queues the message and returns at once. References
+  taken from an exclusive turn's context hold one-way messages in that turn's outbox: they
+  leave in order once `persist()` or the end-of-turn commit succeeds, and are discarded if
+  the turn panics, its commit fails or it is dropped at its deadline. Every exclusive turn
+  holds, whether or not it staged a change; a turn that staged nothing commits at once.
+  Shared turns, `unconfirmed` grains and callers outside any grain send at once, and so does
+  a reference kept past the turn that took it. A one-way message has no deadline and no call
+  chain. `#[grain(unconfirmed)]` also releases a turn's reply before its commit.

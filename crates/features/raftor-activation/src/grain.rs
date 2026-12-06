@@ -28,6 +28,10 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     /// Whether shared turns run as parallel tasks (`#[grain(parallel)]`) instead of
     /// interleaving on the activation's task.
     const PARALLEL: bool;
+    /// Whether the output gate is off (`#[grain(unconfirmed)]`): replies and one-way
+    /// messages leave as soon as they exist instead of after the turn's commit, so a caller
+    /// may see an effect that a failed commit later undoes (ADR 0004).
+    const UNCONFIRMED: bool = false;
 
     /// The persisted Grain State, `state = …`; `()` for a grain that keeps nothing.
     type State: Message + Send + Sync + 'static;

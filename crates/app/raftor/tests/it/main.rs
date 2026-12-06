@@ -7,6 +7,7 @@ mod deadline;
 mod deadlock;
 mod gate;
 mod idle;
+mod one_way;
 mod poison;
 mod quarantine;
 mod registration;

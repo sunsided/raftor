@@ -186,3 +186,38 @@ async fn failed_commit_poisons() {
     assert_eq!(cell.set(2).await, Err(CallError::Poisoned));
     assert_eq!(cell.get().await, Ok(1), "staged write was discarded");
 }
+
+/// Like [`Cell`], with the output gate off.
+#[derive(Default)]
+pub struct EagerCell;
+
+#[raftor::grain(type_id = 21, state = CellState, unconfirmed)]
+impl EagerCell {
+    /// Stage `value`; committed when the turn ends.
+    #[method(id = 1)]
+    fn set(&mut self, ctx: &mut ExclusiveContext<'_, Self>, value: u64) -> u64 {
+        ctx.state_mut().value = value;
+        value
+    }
+}
+
+/// An `unconfirmed` grain's reply is not held: it arrives while the commit is in flight.
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_reply_is_not_held() {
+    let storage = Arc::new(GatedStorage::default());
+    let node = node().storage(storage.clone()).grain::<EagerCell>().build();
+    let cell: EagerCellRef = node.get(1);
+
+    let set = tokio::spawn(cell.set(7));
+    settle().await;
+
+    assert_eq!(storage.started.load(Ordering::SeqCst), 1, "commit started");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), set)
+            .await
+            .expect("reply released before the commit finished")
+            .expect("call task"),
+        Ok(7)
+    );
+    storage.permits.add_permits(1);
+}

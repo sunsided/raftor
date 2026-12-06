@@ -270,7 +270,14 @@ async fn run_exclusive<G: Grain>(
     };
 
     // A panic drops the request and its reply channel: the caller sees `Poisoned`.
-    let Ok(reply) = ran else { return false };
+    let Ok(mut reply) = ran else { return false };
+    // No output gate for unconfirmed grains: the reply leaves before the commit.
+    if G::UNCONFIRMED
+        && let Some(early) = reply.take()
+    {
+        early.deliver();
+    }
+
     let committed = ctx.finish().await;
     match reply {
         Some(reply) if committed => reply.deliver(),
@@ -371,6 +378,7 @@ fn env<G: Grain>(
         id: id.clone(),
         chain,
         cancellation: control.token.clone(),
+        outbox: None,
     }
 }
 

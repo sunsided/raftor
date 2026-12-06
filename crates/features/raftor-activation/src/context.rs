@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Grain;
 use crate::Reference;
 use crate::arena::Arena;
+use crate::outbox::Outbox;
 
 /// A grain's state as one turn sees it: the last committed value plus staged changes.
 pub(crate) struct Staged<S> {
@@ -77,6 +78,9 @@ pub(crate) struct TurnEnv<G: Grain> {
     /// Fires when the turn's call is cancelled or its deadline passes; never for timers and
     /// activation hooks.
     pub(crate) cancellation: CancellationToken,
+    /// Where one-way messages wait for the commit point; `None` sends them at once (shared
+    /// turns, and `#[grain(unconfirmed)]` grains).
+    pub(crate) outbox: Option<Arc<Outbox>>,
 }
 
 impl<G: Grain> TurnEnv<G> {
@@ -84,7 +88,9 @@ impl<G: Grain> TurnEnv<G> {
     fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
         let chain = self.chain.extended(&self.id);
 
-        self.arena.host().get_in_chain(key.into(), chain)
+        self.arena
+            .host()
+            .get_in_chain(key.into(), chain, self.outbox.clone())
     }
 }
 
@@ -99,8 +105,13 @@ pub struct ExclusiveContext<'a, G: Grain> {
 }
 
 impl<'a, G: Grain> ExclusiveContext<'a, G> {
-    /// The context of an exclusive turn in `env` over `staged`.
-    pub(crate) fn new(env: TurnEnv<G>, staged: &'a mut Staged<G::State>) -> Self {
+    /// The context of an exclusive turn in `env` over `staged`. Unless the grain is
+    /// `unconfirmed`, one-way messages the turn sends are held until its commit point.
+    pub(crate) fn new(mut env: TurnEnv<G>, staged: &'a mut Staged<G::State>) -> Self {
+        if !G::UNCONFIRMED {
+            env.outbox = Some(Outbox::new());
+        }
+
         Self {
             env,
             staged,
@@ -141,7 +152,8 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     }
 
     /// Commit the staged state now instead of at the end of the turn, opening the output
-    /// gate for what the turn has produced so far.
+    /// gate for what the turn has produced so far: one-way messages sent before this call
+    /// leave once the commit succeeds.
     ///
     /// # Errors
     ///
@@ -153,6 +165,10 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
             tracing::warn!(grain = %self.env.id, %error, "commit failed");
             self.failed_commit = true;
             return Err(CallError::Poisoned);
+        }
+
+        if let Some(outbox) = &self.env.outbox {
+            outbox.release();
         }
 
         Ok(())
@@ -187,6 +203,17 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     /// Returns whether the turn's effects may be released.
     pub(crate) async fn finish(&mut self) -> bool {
         !self.failed_commit && self.persist().await.is_ok()
+    }
+}
+
+impl<G: Grain> Drop for ExclusiveContext<'_, G> {
+    /// End the turn's hold on one-way messages. Whatever is still held did not reach a
+    /// successful commit point (a failed commit, a panic, or a dropped turn) and is discarded.
+    fn drop(&mut self) {
+        if let Some(outbox) = &self.env.outbox {
+            outbox.discard();
+            outbox.close();
+        }
     }
 }
 

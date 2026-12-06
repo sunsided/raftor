@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Grain;
 use crate::Replier;
 use crate::arena::Arena;
+use crate::outbox::Outbox;
 
 /// Settings shared by every grain type on a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,15 +193,21 @@ impl Host {
     /// Panics if `R::Grain` is not registered.
     #[must_use]
     pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
-        self.get_in_chain(key.into(), CallChain::root())
+        self.get_in_chain(key.into(), CallChain::root(), None)
     }
 
-    /// A reference to grain `key` whose calls carry `chain`.
+    /// A reference to grain `key` whose calls carry `chain`, and whose one-way messages wait
+    /// in `outbox` if it is given.
     #[expect(
         clippy::panic,
         reason = "an unregistered grain type is a caller bug; `Node::get` documents the panic"
     )]
-    pub(crate) fn get_in_chain<R: Reference>(&self, key: GrainKey, chain: CallChain) -> R {
+    pub(crate) fn get_in_chain<R: Reference>(
+        &self,
+        key: GrainKey,
+        chain: CallChain,
+        outbox: Option<Arc<Outbox>>,
+    ) -> R {
         let arena = self
             .arenas
             .get(&TypeId::of::<R::Grain>())
@@ -214,6 +221,7 @@ impl Host {
             arena,
             id: GrainId::new(R::Grain::TYPE_ID, key),
             chain,
+            outbox,
         })
     }
 
@@ -235,6 +243,9 @@ pub struct GrainRef<G: Grain> {
     id: GrainId,
     /// The grains waiting on calls made through this reference.
     chain: CallChain,
+    /// Where one-way messages wait for the commit point of the turn that took this
+    /// reference; `None` outside exclusive turns of confirmed grains.
+    outbox: Option<Arc<Outbox>>,
 }
 
 impl<G: Grain> Clone for GrainRef<G> {
@@ -243,6 +254,7 @@ impl<G: Grain> Clone for GrainRef<G> {
             arena: Arc::clone(&self.arena),
             id: self.id.clone(),
             chain: self.chain.clone(),
+            outbox: self.outbox.clone(),
         }
     }
 }
@@ -324,6 +336,55 @@ impl<G: Grain> GrainRef<G> {
                 })
             })
         }
+    }
+}
+
+impl<G: Grain> GrainRef<G> {
+    /// Send the one-way message whose request `make` builds around a reply channel nobody
+    /// reads. Generated proxy methods of `#[method(one_way)]` methods are this call.
+    ///
+    /// Taken from the context of an exclusive turn of a confirmed grain, the message waits
+    /// for that turn's commit point and is discarded if the turn is poisoned. Otherwise it is
+    /// queued at once. A one-way message has no deadline and carries no call chain, since
+    /// nobody waits for it.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Quarantined`] when the message is queued at once and the grain is
+    /// quarantined. A held message that meets a quarantine when it leaves is dropped and
+    /// logged.
+    pub fn tell<T, E>(
+        &self,
+        make: impl FnOnce(Replier<T, E>) -> G::Request,
+    ) -> Result<(), CallError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let (replier, _unread) = tokio::sync::oneshot::channel();
+        let request = make(replier);
+        let Some(outbox) = &self.outbox else {
+            return self.send_one_way(request);
+        };
+
+        let this = self.clone();
+        outbox.hold(Box::new(move || {
+            if let Err(error) = this.send_one_way(request) {
+                tracing::warn!(grain = %this.id, %error, "held one-way message dropped");
+            }
+        }));
+
+        Ok(())
+    }
+
+    /// Queue a one-way `request`: no deadline, no call chain.
+    fn send_one_way(&self, request: G::Request) -> Result<(), CallError> {
+        self.arena.send(
+            self.id.clone(),
+            request,
+            CallChain::root(),
+            CallControl::none(),
+        )
     }
 }
 

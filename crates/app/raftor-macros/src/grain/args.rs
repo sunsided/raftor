@@ -1,4 +1,5 @@
-//! The arguments of `#[grain(type_id = …, interface = …, version = …, state = …, parallel)]`.
+//! The arguments of
+//! `#[grain(type_id = …, interface = …, version = …, state = …, parallel, unconfirmed)]`.
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -20,13 +21,15 @@ pub(crate) struct Args {
     pub(crate) state: TokenStream,
     /// `parallel`: run shared turns as parallel tasks.
     pub(crate) parallel: bool,
+    /// `unconfirmed`: turn the output gate off for this grain type.
+    pub(crate) unconfirmed: bool,
 }
 
 impl Args {
     /// Parse the attribute's arguments; `type_id` is required.
     pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
         let (mut type_id, mut interface, mut version) = (None, None, None);
-        let (mut state, mut parallel) = (None, false);
+        let (mut state, mut parallel, mut unconfirmed) = (None, false, false);
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("type_id") {
                 type_id = Some(int(&meta)?);
@@ -39,8 +42,12 @@ impl Args {
                 state = Some(quote!(#ty));
             } else if meta.path.is_ident("parallel") {
                 parallel = true;
+            } else if meta.path.is_ident("unconfirmed") {
+                unconfirmed = true;
             } else {
-                return Err(meta.error("expected type_id, interface, version, state or parallel"));
+                return Err(meta.error(
+                    "expected type_id, interface, version, state, parallel or unconfirmed",
+                ));
             }
             Ok(())
         });
@@ -55,6 +62,7 @@ impl Args {
             version: version.unwrap_or(1),
             state: state.unwrap_or_else(|| quote!(())),
             parallel,
+            unconfirmed,
         })
     }
 }
