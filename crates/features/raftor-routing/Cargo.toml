@@ -10,7 +10,10 @@ description = "Raftor's routing: which node owns a grain, under which Epoch"
 publish = false
 
 [dependencies]
+futures-util.workspace = true
 raftor-domain.workspace = true
+raftor-rt.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

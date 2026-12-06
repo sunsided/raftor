@@ -1,5 +1,6 @@
 //! A router resolves grains to their Shard Owner and Epoch, and a refresh waits for the
-//! table version a receiver reported.
+//! table version a receiver reported. A sender retries a stale route once, and a receiver
+//! admits only requests whose route matches its table.
 
 #[cfg(test)]
 mod routing {
@@ -9,18 +10,30 @@ mod routing {
     use std::time::Duration;
 
     use raftor_domain::BoxFuture;
+    use raftor_domain::CallChain;
+    use raftor_domain::CallError;
     use raftor_domain::Epoch;
     use raftor_domain::GrainId;
     use raftor_domain::GrainKey;
     use raftor_domain::GrainTypeId;
+    use raftor_domain::MethodId;
     use raftor_domain::Uuid;
     use raftor_domain::control::Command;
     use raftor_domain::control::ControlState;
     use raftor_domain::control::ControlView;
     use raftor_domain::control::NodeId;
     use raftor_domain::control::Settings;
+    use raftor_domain::remote::Remote;
+    use raftor_domain::remote::RemoteCall;
+    use raftor_domain::remote::Request;
+    use raftor_domain::remote::Response;
+    use raftor_domain::remote::Transport;
+    use raftor_routing::Inbound;
+    use raftor_routing::Outbound;
     use raftor_routing::Route;
     use raftor_routing::Router;
+    use raftor_rt::SimRuntime;
+    use std::sync::Mutex;
     use tokio::sync::watch;
 
     /// A control view whose state the test sets.
@@ -133,5 +146,172 @@ mod routing {
         let router = Router::new(Arc::new(View(watch::Sender::new(Arc::new(founded())))));
 
         assert_eq!(router.refresh(&grain(), 2).await, router.route(&grain()));
+    }
+
+    /// `state` with the grain's shard moved to `owner` at index 3, as version 3.
+    fn moved(state: &ControlState, owner: u64) -> ControlState {
+        let shard = state.shard_of(&grain()).unwrap().first;
+        let mut moved = state.clone();
+        moved
+            .apply(
+                3,
+                Command::Assign {
+                    shard,
+                    owner: NodeId(owner),
+                },
+            )
+            .unwrap();
+        moved
+    }
+
+    /// A call to [`grain`] with `timeout` left.
+    fn call(timeout: Option<Duration>) -> RemoteCall {
+        RemoteCall {
+            grain: grain(),
+            method: MethodId(1),
+            args: Vec::new(),
+            chain: CallChain::root(),
+            timeout,
+        }
+    }
+
+    /// The request `call` makes along `route`.
+    fn request(route: Route, timeout: Option<Duration>) -> Request {
+        Request {
+            call: call(timeout),
+            shard: route.shard,
+            epoch: route.epoch,
+            table_version: route.table_version,
+        }
+    }
+
+    /// A transport that records every send and answers with `answer`, given the number of
+    /// sends before.
+    struct Scripted {
+        /// Each send: the node and the request's table version and Epoch.
+        sends: Mutex<Vec<(NodeId, u64, Epoch)>>,
+        /// The answer to the send with the given index.
+        answer: Box<dyn Fn(usize) -> Response + Send + Sync>,
+    }
+
+    impl Transport for Scripted {
+        fn send(
+            &self,
+            to: NodeId,
+            request: Request,
+        ) -> BoxFuture<'static, Result<Response, CallError>> {
+            let mut sends = self.sends.lock().unwrap();
+            let answer = (self.answer)(sends.len());
+            sends.push((to, request.table_version, request.epoch));
+            Box::pin(std::future::ready(Ok(answer)))
+        }
+    }
+
+    /// A stale route draws one rejection; the sender waits for the receiver's table version
+    /// and its retry along the new route succeeds (AC-2).
+    #[tokio::test(start_paused = true)]
+    async fn stale_route_is_retried_once() {
+        let state = founded();
+        let view = Arc::new(View(watch::Sender::new(Arc::new(state.clone()))));
+        let newer = moved(&state, 2);
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new({
+                let view = Arc::clone(&view);
+                move |index| {
+                    if index == 0 {
+                        // The receiver knows version 3; this node applies it shortly after.
+                        view.0.send_replace(Arc::new(newer.clone()));
+                        Response::Stale { table_version: 3 }
+                    } else {
+                        Response::Reply(b"done".to_vec())
+                    }
+                }
+            }),
+        });
+        let outbound = Outbound::new(Router::new(view), NodeId(9), transport.clone());
+
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+        assert_eq!(
+            *transport.sends.lock().unwrap(),
+            [(NodeId(1), 2, Epoch(1)), (NodeId(2), 3, Epoch(3))]
+        );
+    }
+
+    /// A request rejected twice is not sent a third time; the call is unavailable (AC-3).
+    #[tokio::test(start_paused = true)]
+    async fn second_rejection_is_unavailable() {
+        let view = Arc::new(View(watch::Sender::new(Arc::new(founded()))));
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new(|_| Response::Stale { table_version: 2 }),
+        });
+        let outbound = Outbound::new(Router::new(view), NodeId(9), transport.clone());
+
+        assert_eq!(outbound.call(call(None)).await, Err(CallError::Unavailable));
+        assert_eq!(transport.sends.lock().unwrap().len(), 2);
+    }
+
+    /// An inbound check over `state` for node `local`.
+    fn inbound(state: ControlState, local: u64) -> (Inbound, Arc<View>) {
+        let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
+        let runtime = Arc::new(SimRuntime::new(1));
+        (
+            Inbound::new(Router::new(view.clone()), NodeId(local), runtime),
+            view,
+        )
+    }
+
+    /// The owner admits a request routed by its own table, and another node rejects it
+    /// with its table version.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owner_admits() {
+        let state = founded();
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(state.clone())))))
+            .route(&grain())
+            .unwrap();
+
+        let (owner, _view) = inbound(state.clone(), 1);
+        assert_eq!(owner.admit(&request(route, None)).await, Ok(()));
+
+        let (other, _view) = inbound(state, 2);
+        assert_eq!(other.admit(&request(route, None)).await, Err(2));
+    }
+
+    /// A request routed under an Epoch the receiver has since replaced is rejected, even
+    /// when it still names the receiver as owner.
+    #[tokio::test(start_paused = true)]
+    async fn old_epoch_is_rejected() {
+        let state = founded();
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(state.clone())))))
+            .route(&grain())
+            .unwrap();
+
+        let (owner, _view) = inbound(moved(&state, 1), 1);
+        assert_eq!(owner.admit(&request(route, None)).await, Err(3));
+    }
+
+    /// A receiver behind the sender waits for the sender's table within the call's
+    /// remaining time, and rejects the request once that runs out.
+    #[tokio::test(start_paused = true)]
+    async fn receiver_waits_for_the_senders_table() {
+        let state = founded();
+        let newer = moved(&state, 2);
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(newer.clone())))))
+            .route(&grain())
+            .unwrap();
+
+        let (behind, view) = inbound(state.clone(), 2);
+        let admitted = tokio::spawn({
+            let request = request(route, Some(Duration::from_secs(5)));
+            async move { behind.admit(&request).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        view.0.send_replace(Arc::new(newer));
+        assert_eq!(admitted.await.unwrap(), Ok(()));
+
+        let (stuck, _view) = inbound(state, 2);
+        let late = request(route, Some(Duration::from_secs(5)));
+        assert_eq!(stuck.admit(&late).await, Err(2));
     }
 }

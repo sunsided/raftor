@@ -14,7 +14,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
-| `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner |
+| `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner and retries a stale route once; `Inbound` admits only requests routed by the current table |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -84,9 +84,10 @@ iceoryx2 is deferred (ADR 0014).
    `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation); ~~voter
    maintenance and dead-node detection~~ (done: `maintain`, run by the simulation). (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
-4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
-   caching (route lookup done: `Router`, which reads routes from the committed control
-   state) over an in-memory transport (done: `raftor::MemoryNetwork`, behind the domain's
+4. **Multi-node in one process**: ~~`raftor-routing` with epoch-checked requests and route
+   caching~~ (done: `Router` reads routes from the committed control state; requests carry
+   shard, Epoch and table version, `Inbound` rejects a mismatch with its table version,
+   waiting first for a newer sender within the call's time, and `Outbound` retries once) over an in-memory transport (done: `raftor::MemoryNetwork`, behind the domain's
    `Remote` and `Transport` traits; calls carry their call chain and remaining time, so a
    cycle across nodes fails with `Deadlock`; trace context waits for step 6). Calls and replies are serialized with
    `raftor-codec` already here (done: generated `encode_call`/`call_encoded`,

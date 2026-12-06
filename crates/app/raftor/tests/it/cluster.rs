@@ -90,9 +90,9 @@ fn single(state: ControlState) -> Node {
         .build()
 }
 
-/// A three-node cluster in which each grain of `owners` belongs to the given node, and the
-/// nodes `up` of it running on one network, in that order.
-fn cluster(owners: &[(GrainId, u64)], up: &[u64]) -> Vec<Node> {
+/// The control state of a three-node cluster in which each grain of `owners` was moved,
+/// in that order, to the given node.
+fn state(owners: &[(GrainId, u64)]) -> ControlState {
     let mut state = ControlState::default();
     let bootstrap = Command::Bootstrap {
         cluster_id: Uuid::from_u128(1),
@@ -113,17 +113,39 @@ fn cluster(owners: &[(GrainId, u64)], up: &[u64]) -> Vec<Node> {
         state.apply(index, assign).expect("the shard moves");
     }
 
-    let view: Arc<dyn ControlView> = Arc::new(View(watch::Sender::new(Arc::new(state))));
+    state
+}
+
+/// A view that holds `state`.
+fn view(state: ControlState) -> Arc<View> {
+    Arc::new(View(watch::Sender::new(Arc::new(state))))
+}
+
+/// The nodes `up`, each with its own view, on one network, in that order.
+fn nodes(up: &[(u64, Arc<View>)]) -> Vec<Node> {
     let network = MemoryNetwork::new();
     up.iter()
-        .map(|&node_id| {
+        .map(|(node_id, view)| {
+            let view: Arc<dyn ControlView> = view.clone();
             node()
-                .cluster(NodeId(node_id), Arc::clone(&view), &network)
+                .cluster(NodeId(*node_id), view, &network)
                 .grain::<Account>()
                 .grain::<Bounce>()
                 .build()
         })
         .collect()
+}
+
+/// A three-node cluster in which each grain of `owners` belongs to the given node, and the
+/// nodes `up` of it running on one network with the same view, in that order.
+fn cluster(owners: &[(GrainId, u64)], up: &[u64]) -> Vec<Node> {
+    let shared = view(state(owners));
+
+    nodes(
+        &up.iter()
+            .map(|&id| (id, Arc::clone(&shared)))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// A call made on any node runs on the Shard Owner, and only there (AC-1).
@@ -182,4 +204,29 @@ async fn stalled_owner_times_out() {
 
     assert_eq!(stalled.stall().await, Err(CallError::Timeout));
     assert_eq!(start.elapsed(), raftor::Config::default().call_timeout);
+}
+
+/// A node whose table is behind sends to the old owner, which rejects the request; once
+/// the node has applied the newer table, the retry reaches the new owner (AC-2).
+#[tokio::test(start_paused = true)]
+async fn stale_route_is_rejected_and_retried() {
+    let account = id::<Account>(8);
+    let old = state(&[(account.clone(), 2)]);
+    let new = state(&[(account.clone(), 2), (account, 3)]);
+    let behind = view(old);
+    let nodes = nodes(&[
+        (1, Arc::clone(&behind)),
+        (2, view(new.clone())),
+        (3, view(new.clone())),
+    ]);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        behind.0.send_replace(Arc::new(new));
+    });
+
+    let from_first: AccountRef = nodes[0].get(8);
+    assert_eq!(from_first.deposit(2).await, Ok(2));
+
+    let counts: Vec<usize> = nodes.iter().map(Node::activation_count).collect();
+    assert_eq!(counts, [0, 0, 1], "the call ran on the new owner only");
 }

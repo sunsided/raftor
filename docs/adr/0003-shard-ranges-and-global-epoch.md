@@ -37,3 +37,11 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
 - 2026-12-06: The hash input is the grain type id as four big-endian bytes followed by the
   Grain Key's canonical bytes (`GrainId::shard_hash`). A regression test pins two values,
   checked against an independent xxh3 implementation.
+- 2026-12-06: Epoch-checked requests. A request carries its shard, Epoch and the sender's
+  table version. The receiver first waits, within the call's remaining time, until it has
+  applied the sender's table version, then runs the request only if it owns the shard under
+  that Epoch. Otherwise it answers `Stale` with its own table version; the sender waits
+  until it has applied that version and sends once more along the route it then reads. A
+  second `Stale` fails the call with `CallError::Unavailable`, so a request reaches at most
+  two nodes and the rejection never reaches the caller as an error of its own. A one-way
+  message is checked the same way, but the receiver does not wait for a newer table.
