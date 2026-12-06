@@ -142,16 +142,15 @@ mod tests {
     fn handoffs_resolve_towards_the_live_node() {
         let mut state = three();
         let (first, second) = (firsts(&state)[0], firsts(&state)[1]);
-        let to_two = Command::BeginHandoff {
-            shard: first,
-            to: NodeId(2),
-        };
-        let to_three = Command::BeginHandoff {
-            shard: second,
-            to: NodeId(3),
-        };
-        state.apply(4, to_two).unwrap();
-        state.apply(5, to_three).unwrap();
+        // Both move to node 3, though node 2 would be the least-loaded choice for the
+        // first: only the Handoff sends it to node 3.
+        for (index, shard) in (4..).zip([first, second]) {
+            let command = Command::BeginHandoff {
+                shard,
+                to: NodeId(3),
+            };
+            state.apply(index, command).unwrap();
+        }
         let mut owner_dead = state.clone();
         owner_dead
             .apply(6, Command::Dead { node: NodeId(1) })
@@ -159,9 +158,12 @@ mod tests {
         state.apply(6, Command::Dead { node: NodeId(3) }).unwrap();
 
         let plan = reassignments(&owner_dead);
-        assert!(plan.contains(&(first, NodeId(2))));
-        assert!(plan.contains(&(second, NodeId(3))));
-        assert_eq!(reassignments(&state), [(second, NodeId(1))]);
+        assert!(plan.contains(&(first, NodeId(3))), "{plan:?}");
+        assert!(plan.contains(&(second, NodeId(3))), "{plan:?}");
+        assert_eq!(
+            reassignments(&state),
+            [(first, NodeId(1)), (second, NodeId(1))]
+        );
     }
 
     /// With no active node left, nothing can be planned.
