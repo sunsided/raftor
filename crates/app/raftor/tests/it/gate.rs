@@ -129,7 +129,16 @@ impl GrainStorage for GatedStorage {
 #[tokio::test(start_paused = true)]
 async fn reply_waits_for_commit() {
     let storage = Arc::new(GatedStorage::default());
-    let node = node().storage(storage.clone()).grain::<Cell>().build();
+    // No deadline: the test holds the commit for longer than the default call timeout.
+    let node = node()
+        .config(raftor::Config {
+            idle_timeout: Duration::from_secs(10),
+            call_timeout: Duration::MAX,
+            ..raftor::Config::default()
+        })
+        .storage(storage.clone())
+        .grain::<Cell>()
+        .build();
     let cell: CellRef = node.get(1);
 
     let mut set = tokio::spawn(cell.set(7));
@@ -137,7 +146,7 @@ async fn reply_waits_for_commit() {
 
     assert_eq!(storage.started.load(Ordering::SeqCst), 1, "commit started");
     assert!(
-        tokio::time::timeout(Duration::from_secs(60), &mut set)
+        tokio::time::timeout(Duration::from_mins(1), &mut set)
             .await
             .is_err(),
         "reply released before the commit finished"

@@ -212,6 +212,9 @@ fn racing_callers() {
         let host = HostBuilder::new(Arc::new(ShuttleRuntime), Arc::new(MemoryStorage::new()))
             .config(Config {
                 idle_timeout: Duration::ZERO,
+                // Sleeps here are one yield, so any deadline would pass at once. A timeout
+                // past the clock's range means no deadline.
+                call_timeout: Duration::MAX,
                 ..Config::default()
             })
             .grain::<Counter>()

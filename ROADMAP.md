@@ -103,8 +103,8 @@ iceoryx2 is deferred (ADR 0014).
 - Release automation (crates.io, changelogs) is not set up; every crate has
   `publish = false` until an API is ready to publish.
 - Not built in step 1, to be placed in later steps:
-  - deadlines and cancellation (ADR 0006): `CallError::Timeout` and `Cancelled` are
-    never produced, and the cooperative token with its grace period does not exist;
+  - per-grain-type cancellation grace periods, and deadlines that shrink along a call
+    chain (a call made inside a turn gets a fresh `call_timeout`);
   - one-way messages, so the output gate holds only replies;
   - a system lane in the mailbox, timers declared shared, `#[grain(unconfirmed)]`, an
     activation cap with eviction, and `Uuid` and compound Grain Keys;

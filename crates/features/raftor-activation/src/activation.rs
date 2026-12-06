@@ -15,6 +15,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::StreamExt;
@@ -23,6 +24,7 @@ use raftor_codec::Message;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
 use raftor_domain::GrainId;
+use raftor_rt::RuntimeRef;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tracing::Instrument;
@@ -37,6 +39,7 @@ use crate::arena::Next;
 use crate::context::Staged;
 use crate::context::TurnEnv;
 use crate::context::staged_value;
+use crate::host::CallControl;
 
 /// Run the activation of `id` until its queue is empty.
 pub(crate) async fn run<G: Grain>(arena: Arc<Arena<G>>, id: GrainId) {
@@ -230,13 +233,21 @@ async fn run_exclusive<G: Grain>(
     envelope: Envelope<G>,
 ) -> bool {
     let Body { grain, state } = body;
-    let (chain, request, timer) = match envelope {
-        Envelope::Call { request, chain } => (chain, Some(request), None),
-        Envelope::Timer(name) => (CallChain::root(), None, Some(name)),
+    let (chain, control, request, timer) = match envelope {
+        Envelope::Call {
+            request,
+            chain,
+            control,
+        } => (chain, control, Some(request), None),
+        Envelope::Timer(name) => (CallChain::root(), CallControl::none(), None, Some(name)),
     };
-    let mut ctx = ExclusiveContext::new(env(arena, id, chain), state);
+    // Nobody waits for a call that ended while it was queued; skip it.
+    if control.is_over(arena.runtime().now()) {
+        return true;
+    }
 
-    let ran = AssertUnwindSafe(async {
+    let mut ctx = ExclusiveContext::new(env(arena, id, chain, &control), state);
+    let turn = AssertUnwindSafe(async {
         match (request, timer) {
             (Some(request), _) => Some(grain.exclusive(&mut ctx, request).await),
             (None, Some(name)) => {
@@ -246,8 +257,17 @@ async fn run_exclusive<G: Grain>(
             (None, None) => unreachable!("an envelope is a call or a timer"),
         }
     })
-    .catch_unwind()
-    .await;
+    .catch_unwind();
+    let ran = tokio::select! {
+        biased;
+        ran = turn => ran,
+        () = overrun(arena.runtime(), &control, arena.config().cancel_grace) => {
+            // Dropping the turn drops its request and reply channel; staged changes are lost
+            // with the poisoned body.
+            tracing::warn!(grain = %id, "exclusive turn ran past its cancellation grace period");
+            return false;
+        }
+    };
 
     // A panic drops the request and its reply channel: the caller sees `Poisoned`.
     let Ok(reply) = ran else { return false };
@@ -269,21 +289,34 @@ async fn shared_turn<G: Grain>(
     envelope: Envelope<G>,
 ) -> bool {
     let span = turn_span::<G>(&id, &envelope);
-    let Envelope::Call { request, chain } = envelope else {
+    let Envelope::Call {
+        request,
+        chain,
+        control,
+    } = envelope
+    else {
         unreachable!("timers run as exclusive turns");
     };
-    let ctx = SharedContext::new(TurnEnv { arena, id, chain }, staged_value(&body.state));
+    let runtime = arena.runtime().clone();
+    if control.is_over(runtime.now()) {
+        return false;
+    }
 
-    match AssertUnwindSafe(body.grain.shared(ctx, request))
+    let ctx = SharedContext::new(env(&arena, &id, chain, &control), staged_value(&body.state));
+    let turn = AssertUnwindSafe(body.grain.shared(ctx, request))
         .catch_unwind()
-        .instrument(span)
-        .await
-    {
-        Ok(reply) => {
-            reply.deliver();
-            false
-        }
-        Err(_) => true,
+        .instrument(span);
+    tokio::select! {
+        biased;
+        ran = turn => match ran {
+            Ok(reply) => {
+                reply.deliver();
+                false
+            }
+            Err(_) => true,
+        },
+        // Shared turns stage nothing, so dropping one at once is safe (ADR 0006).
+        () = control.stopped(&runtime) => false,
     }
 }
 
@@ -307,7 +340,8 @@ async fn load<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId) -> Result<Body<G>, 
     };
 
     let Body { grain, state } = &mut body;
-    let mut ctx = ExclusiveContext::new(env(arena, id, CallChain::root()), state);
+    let control = CallControl::none();
+    let mut ctx = ExclusiveContext::new(env(arena, id, CallChain::root(), &control), state);
     match AssertUnwindSafe(grain.activate(&mut ctx))
         .catch_unwind()
         .await
@@ -325,13 +359,28 @@ async fn load<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId) -> Result<Body<G>, 
     Ok(body)
 }
 
-/// The surroundings of a turn of `id` on behalf of `chain`.
-fn env<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId, chain: CallChain) -> TurnEnv<G> {
+/// The surroundings of a turn of `id` on behalf of `chain`, cancelled through `control`.
+fn env<G: Grain>(
+    arena: &Arc<Arena<G>>,
+    id: &GrainId,
+    chain: CallChain,
+    control: &CallControl,
+) -> TurnEnv<G> {
     TurnEnv {
         arena: Arc::clone(arena),
         id: id.clone(),
         chain,
+        cancellation: control.token.clone(),
     }
+}
+
+/// Resolve once the call behind an exclusive turn is over and `grace` has passed since.
+///
+/// The turn's token fires when the call ends, which gives a cooperative turn the grace period
+/// to return (ADR 0006). Never resolves for timers and activation hooks.
+async fn overrun(runtime: &RuntimeRef, control: &CallControl, grace: Duration) {
+    control.stopped(runtime).await;
+    runtime.sleep(grace).await;
 }
 
 /// The tracing span of one turn. Grain ids appear in spans, never in metric labels.

@@ -13,6 +13,7 @@ use raftor_domain::Epoch;
 use raftor_domain::Etag;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
+use tokio_util::sync::CancellationToken;
 
 use crate::Grain;
 use crate::Reference;
@@ -73,6 +74,9 @@ pub(crate) struct TurnEnv<G: Grain> {
     pub(crate) id: GrainId,
     /// The grains waiting on this turn, not including this one.
     pub(crate) chain: CallChain,
+    /// Fires when the turn's call is cancelled or its deadline passes; never for timers and
+    /// activation hooks.
+    pub(crate) cancellation: CancellationToken,
 }
 
 impl<G: Grain> TurnEnv<G> {
@@ -108,6 +112,18 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     #[must_use]
     pub fn id(&self) -> &GrainId {
         &self.env.id
+    }
+
+    /// Fires when the caller stops waiting or the call's deadline passes.
+    ///
+    /// An exclusive turn should then return soon: once [`Config::cancel_grace`] has passed
+    /// too, the turn is dropped at its next `.await`, its staged changes are discarded and the
+    /// activation is poisoned. Timer turns and the activation hook are never cancelled.
+    ///
+    /// [`Config::cancel_grace`]: crate::Config::cancel_grace
+    #[must_use]
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.env.cancellation
     }
 
     /// The grain's state, with this turn's staged changes.
@@ -198,6 +214,13 @@ impl<'a, G: Grain> SharedContext<'a, G> {
     #[must_use]
     pub fn state(&self) -> &G::State {
         self.state
+    }
+
+    /// Fires when the caller stops waiting or the call's deadline passes. The shared turn is
+    /// dropped at that moment anyway; the token lets it stop work it started elsewhere.
+    #[must_use]
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.env.cancellation
     }
 
     /// A reference to grain `key` of type `R::Grain`.
