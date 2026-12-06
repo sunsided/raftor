@@ -149,8 +149,9 @@ async fn calls_cross_tcp_with_mutual_tls() {
     assert_eq!(counts, [0, 1, 0]);
 }
 
-/// Stopping the owner's listener closes its connections. The caller's next call fails,
-/// since it may have run, and the call after it connects anew.
+/// Stopping the owner's listener closes its connections. A call that meets the closed
+/// connection fails, since it may have run, and the call after it connects anew. The
+/// connections close on their own tasks, so the first call may still get through.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_connection_is_replaced() {
     let (_files, security) = tls();
@@ -164,10 +165,10 @@ async fn a_closed_connection_is_replaced() {
     let _aborted = (&mut owner.serving).await;
     owner.serving = serve(&owner.network, owner.address).await;
 
-    assert_eq!(account.deposit(4).await, Err(CallError::Unavailable));
-    assert_eq!(
-        account.deposit(4).await,
-        Ok(7),
-        "the owner kept its activation"
-    );
+    let mut answer = account.deposit(4).await;
+    if answer == Err(CallError::Unavailable) {
+        answer = account.deposit(4).await;
+    }
+
+    assert_eq!(answer, Ok(7), "the owner kept its activation");
 }
