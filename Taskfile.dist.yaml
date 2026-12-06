@@ -150,6 +150,17 @@ tasks:
       # raftor-memstore carries broken links from its openraft origin until it is reworked.
       - cargo doc --workspace --exclude raftor-memstore --all-features --no-deps --document-private-items
 
+  coverage:
+    desc: Coverage report (lcov.info, gitignored; HTML with -- --html)
+    preconditions:
+      - sh: cargo llvm-cov --version
+        msg: "cargo-llvm-cov not found - cargo install --locked cargo-llvm-cov"
+    cmds:
+      - cmd: cargo llvm-cov nextest --workspace --all-features --lcov --output-path lcov.info {{.CLI_ARGS}}
+        if: '[ "{{.NEXTEST}}" = "yes" ]'
+      - cmd: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info {{.CLI_ARGS}}
+        if: '[ "{{.NEXTEST}}" = "no" ]'
+
   bench:
     desc: "Run benchmarks (criterion flags after --: task bench -- --quick)"
     cmds:
