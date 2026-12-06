@@ -105,7 +105,7 @@ fn test_reopen_reads_back_vote_and_logs() {
                 vec![3, 4],
                 entries
                     .iter()
-                    .map(|entry| entry.index())
+                    .map(openraft::entry::RaftEntry::index)
                     .collect::<Vec<_>>()
             );
         }

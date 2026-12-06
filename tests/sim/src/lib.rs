@@ -90,6 +90,7 @@ pub struct Shared {
 
 impl Shared {
     /// The node that currently believes it is leader with the highest term, if any.
+    #[must_use]
     pub fn leader(&self) -> Option<(NodeId, Arc<Raft>)> {
         self.rafts
             .iter()
@@ -119,6 +120,7 @@ pub struct Cluster {
 
 impl Cluster {
     /// Start `size` nodes; node 1 initializes the cluster with all of them as voters.
+    #[must_use]
     pub fn new(seed: u64, size: u64) -> Self {
         let sim = turmoil::Builder::new()
             .simulation_duration(Duration::from_secs(600))

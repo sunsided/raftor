@@ -375,7 +375,7 @@ fn index_key(index: u64) -> [u8; 8] {
 fn key_index(key: &[u8]) -> Result<u64, io::Error> {
     let bytes = key
         .try_into()
-        .map_err(|_| invalid_data(format!("invalid log key: {:?}", key)))?;
+        .map_err(|_| invalid_data(format!("invalid log key: {key:?}")))?;
     Ok(u64::from_be_bytes(bytes))
 }
 

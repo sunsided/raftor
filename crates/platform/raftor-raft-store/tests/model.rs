@@ -174,7 +174,10 @@ async fn check(store: &mut FjallLogStore<TypeConfig>, model: &Model) {
     assert_eq!(last, state.last_log_id, "last log id");
 
     let entries = store.try_get_log_entries(..).await.unwrap();
-    let got: Vec<LogId> = entries.iter().map(|e| e.log_id()).collect();
+    let got: Vec<LogId> = entries
+        .iter()
+        .map(openraft::entry::RaftEntry::log_id)
+        .collect();
     let want: Vec<LogId> = model.logs.values().copied().collect();
     assert_eq!(want, got, "entries");
 

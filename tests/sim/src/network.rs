@@ -29,12 +29,16 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use turmoil::net::TcpStream;
 
-use crate::typ::*;
+use crate::typ::{
+    AppendEntriesRequest, AppendResult, LogId, NodeId, Raft, Snapshot, SnapshotData, SnapshotMeta,
+    SnapshotResponse, TypeConfig, Vote, VoteRequest, VoteResponse,
+};
 
 /// The port every node listens on.
 pub const PORT: u16 = 9000;
 
 /// The turmoil host name of a node.
+#[must_use]
 pub fn host_name(id: NodeId) -> String {
     format!("node-{id}")
 }
