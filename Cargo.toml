@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "bins/*",
-    "crates/raftor-memstore",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -11,7 +10,6 @@ members = [
 ]
 default-members = [
     "bins/raftor",
-    "crates/raftor-memstore",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
