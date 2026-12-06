@@ -1,5 +1,5 @@
-//! TCP through the operating system's network stack, the only place outside tests that
-//! opens sockets (ADR 0012). Of the other crates, only app crates use it.
+//! TCP through the operating system's network stack. Only the runtime crate declares it,
+//! and only app crates use it (ADR 0012). No other tier opens sockets.
 //!
 //! Simulations do not use it: turmoil brings its own sockets.
 

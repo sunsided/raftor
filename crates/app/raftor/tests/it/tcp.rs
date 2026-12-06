@@ -34,13 +34,13 @@ use crate::cluster::state;
 use crate::cluster::view;
 
 /// The name in every test node's certificate.
-const NAME: &str = "localhost";
+pub(crate) const NAME: &str = "localhost";
 
 /// The cluster every test node belongs to.
-const CLUSTER: Uuid = Uuid::from_u128(1);
+pub(crate) const CLUSTER: Uuid = Uuid::from_u128(1);
 
 /// A directory of PEM files, removed with its private key on drop.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -50,7 +50,7 @@ impl Drop for Scratch {
 
 /// A CA and one certificate for [`NAME`] it signed, which every node presents; the
 /// mutual TLS settings that load them.
-fn tls() -> (Scratch, Security) {
+pub(crate) fn tls() -> (Scratch, Security) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("raftor-node-tls-{}-{n}", std::process::id()));

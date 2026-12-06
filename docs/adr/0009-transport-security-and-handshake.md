@@ -82,3 +82,16 @@ reject mismatches.
   - Over TCP, a caller that stops waiting does not cancel the turn on the owner. The turn
     runs to its end, and its answer is dropped.
   - Sockets come from `raftor_rt::net`, and only app crates use it (ADR 0012).
+- 2026-12-06: Raft over the transport as built (`raftor::RaftNetwork`, issue #52).
+  - The Raft network lives in the app crate. The tier rules keep `raftor-control` and
+    `raftor-transport` apart, since both are features crates.
+  - `TcpNetwork` dials a Raft peer at the address in its membership entry. The TLS name
+    is the host part of that address. The hello must name the target node.
+  - `TcpNetwork` serves cluster traffic on the same port as grain calls, once
+    `serve_raft` gives it a Raft instance. Until then it refuses cluster traffic.
+  - Each RPC is one request frame and one reply frame. A request frame is a code byte,
+    then the postcard bytes. One RPC at a time runs per connection.
+  - The codes match the simulation's: 1 to 3 for Raft, 4 to 6 for membership.
+  - Any failure drops the connection. The next RPC dials again.
+  - Deadlines use openraft's `C::timeout`, which follows the runtime of the type
+    configuration.
