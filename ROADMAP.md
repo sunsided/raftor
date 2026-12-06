@@ -87,15 +87,16 @@ iceoryx2 is deferred (ADR 0014).
 4. **Multi-node in one process**: ~~`raftor-routing` with epoch-checked requests and route
    caching~~ (done: `Router` reads routes from the committed control state; requests carry
    shard, Epoch and table version, `Inbound` rejects a mismatch with its table version,
-   waiting first for a newer sender within the call's time, and `Outbound` retries once) over an in-memory transport (done: `raftor::MemoryNetwork`, behind the domain's
+   waiting first for a newer sender within the call's time, and `Outbound` retries once)
+   over an in-memory transport (done: `raftor::MemoryNetwork`, behind the domain's
    `Remote` and `Transport` traits; calls carry their call chain and remaining time, so a
-   cycle across nodes fails with `Deadlock`; trace context waits for step 6). Calls and replies are serialized with
-   `raftor-codec` already here (done: generated `encode_call`/`call_encoded`,
-   `Node::call_encoded`; enums derive codec values), so the TCP transport (step 6) only swaps the pipe; a
-   stale-route rejection stays internal and surfaces as `CallError::Unavailable` if the one
-   retry also fails. Leases, with their period and drift bound fixed
-   against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
-   waiting for lease expiry (ADR 0010 amendment).
+   cycle across nodes fails with `Deadlock`; trace context waits for step 6). Calls and
+   replies are serialized with `raftor-codec` already here (done: generated
+   `encode_call`/`call_encoded`, `Node::call_encoded`; enums derive codec values), so the
+   TCP transport (step 6) only swaps the pipe; a stale-route rejection stays internal and
+   surfaces as `CallError::Unavailable` if the one retry also fails. Leases, with their
+   period and drift bound fixed against the Raft election timeout (ADR 0004 amendment),
+   and with crash reassignment waiting for lease expiry (ADR 0010 amendment).
 5. **Fencing and Handoff** (ADRs 0003, 0004): epoch-conditional writes, graceful and crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.

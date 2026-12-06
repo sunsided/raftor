@@ -61,7 +61,7 @@ impl Remote for Outbound {
                 Response::Stale { table_version } => table_version,
             };
 
-            tracing::debug!(grain = %call.grain, stale = ?route, table_version, "stale route, retrying");
+            tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
             let route = router
                 .refresh(&call.grain, table_version)
                 .await

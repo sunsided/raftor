@@ -20,22 +20,27 @@ pub struct Inbound {
     local: NodeId,
     /// Time, to bound the wait for a newer table.
     runtime: RuntimeRef,
+    /// How long a one-way message, which has no deadline, waits for a newer table.
+    one_way_wait: Duration,
 }
 
 impl Inbound {
-    /// The check of node `local`, against `router`'s routes.
+    /// The check of node `local`, against `router`'s routes; a one-way message waits at
+    /// most `one_way_wait` for a newer table.
     #[must_use]
-    pub fn new(router: Router, local: NodeId, runtime: RuntimeRef) -> Self {
+    pub fn new(router: Router, local: NodeId, runtime: RuntimeRef, one_way_wait: Duration) -> Self {
         Self {
             router,
             local,
             runtime,
+            one_way_wait,
         }
     }
 
     /// Whether this node may run `request`: it owns the request's shard under the request's
     /// Epoch. A sender with a newer table than this node's is waited for, within the call's
-    /// remaining time; a one-way message is not waited for.
+    /// remaining time, or the one-way wait for a message without a deadline. If the wait
+    /// runs out, the request is checked against this node's table as it is.
     ///
     /// # Errors
     ///
@@ -46,7 +51,7 @@ impl Inbound {
     pub fn admit(&self, request: &Request) -> BoxFuture<'static, Result<(), u64>> {
         let (this, grain) = (self.clone(), request.call.grain.clone());
         let (shard, epoch, version) = (request.shard, request.epoch, request.table_version);
-        let timeout = request.call.timeout.unwrap_or(Duration::ZERO);
+        let timeout = request.call.timeout.unwrap_or(self.one_way_wait);
 
         Box::pin(async move {
             let route = if this.router.current_version() < version {

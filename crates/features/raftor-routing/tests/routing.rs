@@ -257,7 +257,12 @@ mod routing {
         let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
         let runtime = Arc::new(SimRuntime::new(1));
         (
-            Inbound::new(Router::new(view.clone()), NodeId(local), runtime),
+            Inbound::new(
+                Router::new(view.clone()),
+                NodeId(local),
+                runtime,
+                Duration::from_secs(5),
+            ),
             view,
         )
     }
@@ -313,5 +318,25 @@ mod routing {
         let (stuck, _view) = inbound(state, 2);
         let late = request(route, Some(Duration::from_secs(5)));
         assert_eq!(stuck.admit(&late).await, Err(2));
+    }
+
+    /// A one-way message to a receiver behind the sender waits for its table too, within
+    /// the one-way wait.
+    #[tokio::test(start_paused = true)]
+    async fn one_way_message_waits_for_the_senders_table() {
+        let state = founded();
+        let newer = moved(&state, 2);
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(newer.clone())))))
+            .route(&grain())
+            .unwrap();
+
+        let (behind, view) = inbound(state, 2);
+        let admitted = tokio::spawn({
+            let request = request(route, None);
+            async move { behind.admit(&request).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        view.0.send_replace(Arc::new(newer));
+        assert_eq!(admitted.await.unwrap(), Ok(()));
     }
 }
