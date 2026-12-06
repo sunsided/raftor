@@ -32,5 +32,6 @@ refuses to start a cluster of more than one node when a grain type uses it.
   `conformance`) checks a provider end to end: write versions, version conflicts, Epoch
   fencing (a writer older than the stored Epoch is refused even with the right version),
   clearing, and independence of records. Clearing is not fenced by Epoch separately: it
-  needs the exact stored version, which a newer owner's write changes. Every provider's tests run it on a fresh store;
-  the in-memory provider does. It writes only to grain type `u32::MAX`.
+  needs the exact stored version, which a newer owner's write changes. Every provider's
+  tests run it on a fresh store; the in-memory provider does. It writes only to grain
+  type `u32::MAX`.
