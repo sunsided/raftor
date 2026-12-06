@@ -6,7 +6,7 @@
 // instead of bincode, Raftor's frames and handshake, a dialer in place of a fixed socket
 // type, no pre-vote RPC.
 
-//! The control plane's Raft RPCs between processes (ADR 0009, E6.7).
+//! The control plane's Raft RPCs between processes (ADR 0009, issue #52).
 //!
 //! [`RaftNetwork`] opens one connection per target node through a [`Dial`], which protects
 //! it and runs the handshake for cluster traffic. Each RPC is one request frame and one

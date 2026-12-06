@@ -1,6 +1,8 @@
-//! The control plane over TCP with mutual TLS (E6.7, AC-1 in one process): three Raft nodes
-//! form a cluster, replicate, elect a new leader when the first one stops, and route grain
-//! calls by what they replicated. A `cfg(test)` module, so helpers may unwrap.
+//! The control plane over TCP with mutual TLS (issue #52; AC-1 of E6, in one process).
+//!
+//! Three Raft nodes form a cluster and replicate. They route grain calls by what they
+//! replicated. When the first one stops, the others elect a new leader. A `cfg(test)`
+//! module, so helpers may unwrap.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;

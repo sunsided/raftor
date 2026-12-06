@@ -262,6 +262,22 @@ fn only_the_runtime_crate_touches_the_runtime() {
     );
 }
 
+/// Whether `line` names the socket module. A text match with the limit of the module doc:
+/// an alias such as `use raftor_rt::net as sockets;` is caught at the `use` line only.
+fn opens_sockets(line: &str) -> bool {
+    line.contains("raftor_rt::net")
+}
+
+/// The socket check flags the paths it guards and passes others.
+#[test]
+fn the_socket_check_flags_socket_paths() {
+    assert!(opens_sockets("use raftor_rt::net::TcpStream;"));
+    assert!(opens_sockets(
+        "let s = raftor_rt::net::TcpStream::connect(a).await?;"
+    ));
+    assert!(!opens_sockets("use raftor_rt::Runtime;"));
+}
+
 /// Sockets from `raftor_rt::net` are for app crates, which wire the network together;
 /// features and lower tiers take streams and dialers instead (ADR 0012).
 #[test]
@@ -273,7 +289,7 @@ fn only_app_crates_open_sockets() {
         }
 
         for (file, line) in code_lines(&krate.src) {
-            if line.contains("raftor_rt::net") {
+            if opens_sockets(&line) {
                 violations.push(format!("{name} opens sockets in {}", file.display()));
             }
         }
