@@ -79,8 +79,9 @@ pub trait Remote: Send + Sync {
     fn is_remote(&self, grain: &GrainId) -> bool;
 
     /// The Epoch under which this node owns `grain`'s shard, which its activation writes
-    /// under; [`Epoch::ZERO`] when the shard has no owner yet.
-    fn epoch(&self, grain: &GrainId) -> Epoch;
+    /// under, also while a Handoff drains the shard; `None` when another node owns it or
+    /// no node does yet.
+    fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
 
     /// Deliver `call` to the grain's owner and return the encoded reply.
     ///

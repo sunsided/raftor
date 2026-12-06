@@ -435,8 +435,10 @@ mod routing {
             Outbound::new(Router::new(view), NodeId(local), transport)
         };
 
-        assert!(outbound(begun, 1).is_remote(&grain()));
+        assert!(outbound(begun.clone(), 1).is_remote(&grain()));
+        assert_eq!(outbound(begun, 1).epoch(&grain()), Some(Epoch(1)));
         assert!(!outbound(done.clone(), 2).is_remote(&grain()));
-        assert_eq!(outbound(done, 2).epoch(&grain()), Epoch(4));
+        assert_eq!(outbound(done.clone(), 2).epoch(&grain()), Some(Epoch(4)));
+        assert_eq!(outbound(done, 1).epoch(&grain()), None);
     }
 }

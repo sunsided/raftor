@@ -334,8 +334,12 @@ async fn shared_turn<G: Grain>(
 /// Returns why activation failed: storage, decoding, the hook, or the hook's commit.
 async fn load<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId) -> Result<Body<G>, String> {
     // The Epoch is read before the state, so a write under it is refused once a newer
-    // owner has written.
-    let epoch = arena.host().epoch(id);
+    // owner has written. A grain whose shard moved since its call was admitted is not
+    // activated: it would write under the new owner's Epoch.
+    let epoch = arena
+        .host()
+        .epoch(id)
+        .ok_or("the grain's shard moved to another node")?;
     let stored = arena.storage().read(id).await.map_err(|e| e.to_string())?;
     let state = match stored {
         Some(stored) => {

@@ -383,11 +383,12 @@ impl Host {
     }
 
     /// The Epoch this node writes `grain`'s state under: its shard's, as the [`Remote`]
-    /// sees it when the grain activates; [`Epoch::ZERO`] on a host without one.
-    pub(crate) fn epoch(&self, grain: &GrainId) -> Epoch {
+    /// sees it when the grain activates; [`Epoch::ZERO`] on a host without one. `None` when
+    /// another node owns the grain by now, which must not be activated here.
+    pub(crate) fn epoch(&self, grain: &GrainId) -> Option<Epoch> {
         self.remote
             .as_ref()
-            .map_or(Epoch::ZERO, |remote| remote.epoch(grain))
+            .map_or(Some(Epoch::ZERO), |remote| remote.epoch(grain))
     }
 
     /// How many activations exist across all grain types.

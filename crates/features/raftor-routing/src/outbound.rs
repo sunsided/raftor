@@ -50,10 +50,11 @@ impl Remote for Outbound {
             .is_none_or(|route| route.owner != self.local || route.moving_to.is_some())
     }
 
-    fn epoch(&self, grain: &GrainId) -> Epoch {
+    fn epoch(&self, grain: &GrainId) -> Option<Epoch> {
         self.router
             .route(grain)
-            .map_or(Epoch::ZERO, |route| route.epoch)
+            .filter(|route| route.owner == self.local)
+            .map(|route| route.epoch)
     }
 
     /// Send `call` along the current route.
