@@ -104,7 +104,7 @@ iceoryx2 is deferred (ADR 0014).
    lease is lost; `L` = 2 s, `D` = 3 s), and with crash reassignment waiting for lease
    expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
    shards yet).
-5. **Fencing and Handoff** (ADRs 0003, 0004): ~~epoch-conditional writes~~ (done in the
+5. ~~**Fencing and Handoff**~~ (ADRs 0003, 0004) Done 2026-12-06: ~~epoch-conditional writes~~ (done in the
    storage contract and its conformance suite; activations write under their shard's
    Epoch), ~~graceful Handoff~~ (done: `raftor-handoff`, "moving" replies, drained
    activations; `tests/sim/tests/handoff.rs`), ~~crash Handoff~~ (done: the leader
@@ -112,7 +112,11 @@ iceoryx2 is deferred (ADR 0014).
    (done: `ControlNode::split`; `tests/sim/tests/split.rs`),
    ~~count-based balancing~~ (done: `raftor-balancing`; `tests/sim/tests/balancing.rs`),
    ~~graceful leave~~ (done: `raftor_membership::leave`; `tests/sim/tests/leave.rs`; the
-   binary calls it on SIGTERM once it serves, with step 6).
+   binary calls it on SIGTERM once it serves, with step 6). ~~Fencing verified~~ (done: a
+   stateright model of Handoff fencing over the shared `check_write` rule,
+   `raftor-domain/tests/fencing_model.rs`, which also shows that dropping the Epoch fence
+   or the output gate breaks it; a partition simulation in which a stale owner keeps
+   receiving calls after its shard moved, `tests/sim/tests/fencing.rs`).
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
    `tls`/`mesh`/`insecure_dev` modes and optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
