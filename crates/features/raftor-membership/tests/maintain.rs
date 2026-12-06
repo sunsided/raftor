@@ -140,6 +140,17 @@ mod maintain {
         );
     }
 
+    /// A leader the control state does not list as active leaves the voters alone, rather
+    /// than choosing an empty set.
+    #[test]
+    fn inactive_leader_keeps_the_voters() {
+        let mut state = state(3, &[2, 3]);
+        state.apply(4, Command::Dead { node: NodeId(1) }).unwrap();
+        let view = view(&[1, 2, 3], &[]);
+
+        assert_eq!(plan(&view, &state, &silence(&view)).voters, None);
+    }
+
     /// Nothing changes before the cluster is bootstrapped.
     #[test]
     fn nothing_before_bootstrap() {

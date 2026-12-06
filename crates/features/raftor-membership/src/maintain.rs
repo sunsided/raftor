@@ -1,6 +1,7 @@
 //! Voter maintenance and dead-node detection on the leader (ADR 0010).
 //!
-//! Every node runs [`maintain()`]; it acts only while its node leads. Each tick:
+//! Every node runs [`maintain()`] once it is a member; it acts only while its node leads.
+//! Each tick:
 //!
 //! ```mermaid
 //! flowchart LR
@@ -126,9 +127,12 @@ pub fn plan(view: &LeaderView, state: &ControlState, silent: &BTreeMap<NodeId, D
     chosen.truncate(odd_at_most(usize::from(settings.voters).min(chosen.len())));
     let chosen: BTreeSet<NodeId> = chosen.into_iter().collect();
 
+    // A leader the control state does not list as active chooses nobody; never empty the
+    // voter set on its word.
+    let keeps_leader = chosen.contains(&view.leader);
     Plan {
         dead,
-        voters: (chosen != view.voters).then_some(chosen),
+        voters: (keeps_leader && chosen != view.voters).then_some(chosen),
     }
 }
 

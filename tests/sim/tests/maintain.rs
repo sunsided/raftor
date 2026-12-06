@@ -46,7 +46,11 @@ fn formed(seed: u64) -> Formation {
 
 /// The node id of `host`, from its first start.
 fn id(members: &Members, host: &str) -> NodeId {
-    members.ids[host][0]
+    *members
+        .ids
+        .get(host)
+        .and_then(|ids| ids.first())
+        .unwrap_or_else(|| panic!("{host} never started"))
 }
 
 /// Whether the leader's committed state lists `node` as dead.
@@ -62,7 +66,8 @@ fn dead_voter_is_replaced() {
         let mut formation = formed(seed);
         let (victim, node) = {
             let shared = formation.shared.lock().unwrap();
-            let (host, _, view) = leader(&shared).unwrap();
+            let (host, _, view) =
+                leader(&shared).unwrap_or_else(|| panic!("seed {seed}: no leader"));
             let victim = HOSTS
                 .into_iter()
                 .find(|h| *h != host && view.voters.contains(&id(&shared, h)))
@@ -92,7 +97,7 @@ fn silent_learner_is_declared_dead() {
         let mut formation = formed(seed);
         let (victim, node, voters) = {
             let shared = formation.shared.lock().unwrap();
-            let (_, _, view) = leader(&shared).unwrap();
+            let (_, _, view) = leader(&shared).unwrap_or_else(|| panic!("seed {seed}: no leader"));
             let victim = HOSTS
                 .into_iter()
                 .find(|h| view.learners.contains(&id(&shared, h)))
@@ -105,6 +110,13 @@ fn silent_learner_is_declared_dead() {
         let dead = formation.run_until(Duration::from_secs(60), |m| declared_dead(m, node));
         assert!(dead, "seed {seed}: {victim} was not declared dead");
         let shared = formation.shared.lock().unwrap();
-        assert_eq!(leader(&shared).unwrap().2.voters, voters, "seed {seed}");
+        assert_eq!(
+            leader(&shared)
+                .unwrap_or_else(|| panic!("seed {seed}: no leader"))
+                .2
+                .voters,
+            voters,
+            "seed {seed}"
+        );
     }
 }
