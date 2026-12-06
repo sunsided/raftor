@@ -22,7 +22,6 @@ use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
 use raftor_domain::lease::Lease as _;
-use raftor_handoff::complete_handoffs;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
@@ -155,6 +154,14 @@ impl Formation {
             grains: Some(grains),
             ..Self::new(seed)
         }
+    }
+
+    /// This formation, with hosts that also run voter maintenance and dead-node detection,
+    /// as in [`Formation::maintained`].
+    #[must_use]
+    pub fn maintaining(mut self) -> Self {
+        self.maintained = true;
+        self
     }
 
     /// The network of the grain nodes, in a formation made [`Formation::with_grains`].
@@ -321,7 +328,7 @@ impl HostStart {
             self.report(|members| members.grain_nodes.insert(self.name.clone(), grains));
 
             let (node, runtime) = (node.clone(), runtime.clone());
-            tokio::spawn(async move { complete_handoffs(&*node, &*runtime, DRAIN).await });
+            tokio::spawn(async move { raftor_handoff::run(&*node, &*runtime, DRAIN).await });
         }
 
         if self.maintained {

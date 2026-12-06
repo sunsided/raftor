@@ -121,3 +121,12 @@ runs out are reassigned through the crash path.
     activation loaded (`Remote::epoch`), not the Epoch at commit time. A node whose table is
     out of date therefore cannot write over the new owner's records, even after reloading
     them.
+- 2026-12-06: Crash reassignment as built (`raftor_handoff::run`). The leader gives every
+  shard of a dead node to its Handoff's target if that node is active, otherwise to the
+  active node owning the fewest shards (`Assign`, new Epoch). A Handoff whose target died
+  goes back to its owner the same way. The wait for the lease (amendment of 2026-12-04)
+  is the dead-node declaration itself: `maintain` declares a node dead only after
+  `DEAD_AFTER` (5 s, the lease period plus the drift bound) of silence. The simulation
+  found that a cluster whose followers are still in the joint configuration that added
+  them cannot elect a leader without the founder; it is a property of Raft's joint
+  consensus, not of this code.
