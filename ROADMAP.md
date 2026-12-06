@@ -119,9 +119,11 @@ iceoryx2 is deferred (ADR 0014).
    or the output gate breaks it; a partition simulation in which a stale owner keeps
    receiving calls after its shard moved, `tests/sim/tests/fencing.rs`).
 6. **Real network** (ADR 0009): `raftor-transport` with TCP (~~framing and the message
-   header~~ done: `Message`, pipelined `Client` and `serve`), rustls, ~~the handshake~~
-   (done: `initiate`/`accept` refuse other protocols, clusters and grain types), the
-   `tls`/`mesh`/`insecure_dev` modes and optional split ports.
+   header~~ done: `Message`, pipelined `Client` and `serve`), ~~rustls~~ (done: mutual TLS
+   from PEM files, ring provider), ~~the handshake~~
+   (done: `initiate`/`accept` refuse other protocols, clusters and grain types), ~~the
+   `tls`/`mesh`/`insecure_dev` modes~~ (done: `security::resolve`; the binary checks them
+   at startup once it serves) and optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
    `raftor-reminders`.
 8. **Later:** per-shard directory and placement policies, Migration, load-aware balancing and

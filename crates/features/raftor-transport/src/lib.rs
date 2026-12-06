@@ -16,7 +16,8 @@
 //!
 //! The stream is any `AsyncRead + AsyncWrite`: TCP, TLS on top of it, or a simulated
 //! socket. Every connection opens with a handshake ([`initiate`], [`accept`]) that keeps
-//! nodes of other clusters, protocol versions or grain types apart.
+//! nodes of other clusters, protocol versions or grain types apart. Before it, the
+//! [`security`] mode protects the stream: mutual TLS by default.
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +25,7 @@ mod connection;
 mod frame;
 mod handshake;
 mod message;
+pub mod security;
 
 pub use crate::connection::Client;
 pub use crate::connection::Handler;
