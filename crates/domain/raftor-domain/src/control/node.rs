@@ -78,6 +78,15 @@ pub trait ControlNode: ControlView {
     /// is not an active member.
     fn assign(&self, shard: u64, owner: NodeId) -> BoxFuture<'_, io::Result<()>>;
 
+    /// Split the shard starting at `shard` in half, in place: both halves stay with its owner
+    /// under a new Epoch, and its activations keep running (ADR 0003). An admin command.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or the command is rejected, such as when the
+    /// shard is moving or holds a single hash.
+    fn split(&self, shard: u64) -> BoxFuture<'_, io::Result<()>>;
+
     /// Commit the start of a Handoff of the shard starting at `shard` to node `to`: its
     /// owner refuses new calls to it from then on (ADR 0010).
     ///
