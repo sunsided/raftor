@@ -179,12 +179,12 @@ impl Runtime for SimRuntime {
 
 /// The signed time from `start` to `end`, saturating at [`ExactDuration::MAX`] and
 /// [`ExactDuration::MIN`], which no real interval reaches.
-fn between(start: Instant, end: Instant) -> ExactDuration {
-    let exact = |duration| ExactDuration::try_from(duration).unwrap_or(ExactDuration::MAX);
+pub fn between(start: Instant, end: Instant) -> ExactDuration {
     match end.checked_duration_since(start) {
-        Some(forward) => exact(forward),
-        None => exact(start.duration_since(end))
-            .checked_neg()
+        Some(forward) => ExactDuration::try_from(forward).unwrap_or(ExactDuration::MAX),
+        None => ExactDuration::try_from(start.duration_since(end))
+            .ok()
+            .and_then(ExactDuration::checked_neg)
             .unwrap_or(ExactDuration::MIN),
     }
 }

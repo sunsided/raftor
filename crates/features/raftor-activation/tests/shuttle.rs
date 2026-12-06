@@ -66,8 +66,7 @@ impl MonotonicClock for ShuttleRuntime {
     }
 
     fn duration_between(&self, start: Instant, end: Instant) -> ExactDuration {
-        let elapsed = end.saturating_duration_since(start);
-        ExactDuration::try_from(elapsed).expect("test runs are short")
+        raftor_rt::between(start, end)
     }
 }
 
