@@ -1,5 +1,10 @@
 # Raftor
 
+[![CI](https://github.com/sunsided/raftor/actions/workflows/ci.yml/badge.svg)](https://github.com/sunsided/raftor/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/sunsided/raftor/graph/badge.svg)](https://codecov.io/gh/sunsided/raftor)
+[![License](https://img.shields.io/badge/license-EUPL--1.2%20OR%20MIT%20OR%20Apache--2.0-blue)](https://github.com/sunsided/raftor#license)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
+
 Orleans-style virtual actors for Rust, with Raft consensus for cluster membership and
 shard ownership.
 

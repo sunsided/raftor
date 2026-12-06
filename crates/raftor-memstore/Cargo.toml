@@ -1,8 +1,11 @@
 [package]
 name = "raftor-memstore"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "In-memory Raft log storage for openraft (superseded by raftor-raft-store)"
 # Not released yet (ROADMAP); release automation comes with the first published API.
 publish = false
 

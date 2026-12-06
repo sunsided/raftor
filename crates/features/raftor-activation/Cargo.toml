@@ -2,7 +2,9 @@
 name = "raftor-activation"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Raftor's activation layer: arena, task-on-demand turns, staged state, output gate"
 # Not released yet (ROADMAP); release automation comes with the first published API.
 publish = false

@@ -1,8 +1,10 @@
 [package]
 name = "raftor-raft-store"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+repository.workspace = true
 description = "fjall-backed Raft log storage for openraft"
 # Not released yet (ROADMAP); release automation comes with the first published API.
 publish = false
