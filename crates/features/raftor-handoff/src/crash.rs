@@ -1,0 +1,180 @@
+//! The crash path on the leader: shards of dead nodes go to live ones with a new Epoch.
+
+use std::collections::BTreeMap;
+
+use raftor_domain::control::ControlNode;
+use raftor_domain::control::ControlState;
+use raftor_domain::control::NodeId;
+use raftor_domain::control::Status;
+use tracing::Instrument as _;
+
+/// The shards of `state` that need a new owner, each with the node to give it to:
+///
+/// - a shard whose owner is dead goes to its Handoff's target if that one is active, else
+///   to the active node owning the fewest shards (the lowest id on a tie);
+/// - a shard moving to a dead target goes back to its owner, ending the Handoff.
+///
+/// Empty when no node is active.
+pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
+    let mut load: BTreeMap<NodeId, usize> = state
+        .members()
+        .filter(|(_, status)| *status == Status::Active)
+        .map(|(node, _)| (node, 0))
+        .collect();
+    if load.is_empty() {
+        return Vec::new();
+    }
+
+    for shard in state.shards() {
+        if let Some(count) = load.get_mut(&shard.owner) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    let mut plan = Vec::new();
+    for shard in state.shards() {
+        let owner_alive = load.contains_key(&shard.owner);
+        let target = shard.moving_to;
+        let target_alive = target.is_some_and(|to| load.contains_key(&to));
+        let new_owner = match (owner_alive, target) {
+            (true, Some(_)) if !target_alive => Some(shard.owner),
+            (false, Some(to)) if target_alive => Some(to),
+            (false, _) => least_loaded(&load),
+            (true, _) => None,
+        };
+
+        if let Some(owner) = new_owner {
+            if owner != shard.owner
+                && let Some(count) = load.get_mut(&owner)
+            {
+                *count = count.saturating_add(1);
+            }
+            plan.push((shard.first, owner));
+        }
+    }
+
+    plan
+}
+
+/// The active node owning the fewest shards, the lowest id on a tie.
+fn least_loaded(load: &BTreeMap<NodeId, usize>) -> Option<NodeId> {
+    load.iter()
+        .min_by_key(|&(node, count)| (*count, *node))
+        .map(|(node, _)| *node)
+}
+
+/// Commit that `shard` belongs to `owner` under a new Epoch, in a span naming both.
+pub(crate) async fn reassign(local: &dyn ControlNode, shard: u64, owner: NodeId) {
+    let span = tracing::info_span!(
+        "reassign",
+        shard = format_args!("{shard:#018x}"),
+        to = owner.0,
+    );
+
+    async {
+        match local.assign(shard, owner).await {
+            Ok(()) => tracing::info!("shard reassigned"),
+            Err(error) => tracing::warn!(%error, "reassigning the shard failed"),
+        }
+    }
+    .instrument(span)
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    //! Which shards go where after a node died.
+
+    use raftor_domain::Uuid;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::Settings;
+
+    use super::*;
+
+    /// Node 1 founded a cluster at index 1, nodes 2 and 3 joined at indexes 2 and 3.
+    fn three() -> ControlState {
+        let mut state = ControlState::default();
+        let bootstrap = Command::Bootstrap {
+            cluster_id: Uuid::from_u128(1),
+            node: NodeId(1),
+            settings: Settings { voters: 3 },
+        };
+        state.apply(1, bootstrap).unwrap();
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+        state.apply(3, Command::Join { node: NodeId(3) }).unwrap();
+        state
+    }
+
+    /// The first shards of `state`.
+    fn firsts(state: &ControlState) -> Vec<u64> {
+        state.shards().map(|shard| shard.first).collect()
+    }
+
+    /// Nothing moves while every owner lives.
+    #[test]
+    fn nothing_moves_while_owners_live() {
+        assert_eq!(reassignments(&three()), []);
+    }
+
+    /// A dead node's shards are spread over the live nodes, evenly.
+    #[test]
+    fn dead_owners_shards_are_spread_evenly() {
+        let mut state = three();
+        state.apply(4, Command::Dead { node: NodeId(1) }).unwrap();
+
+        let plan = reassignments(&state);
+        assert_eq!(plan.len(), firsts(&state).len());
+        let to = |node| {
+            plan.iter()
+                .filter(|(_, owner)| *owner == NodeId(node))
+                .count()
+        };
+        let (two, three) = (to(2), to(3));
+        assert_eq!(to(1), 0);
+        assert_eq!(two + three, firsts(&state).len());
+        assert!(two > 0 && three > 0, "{two} and {three}");
+        assert!(two.abs_diff(three) <= 1, "{two} and {three}");
+    }
+
+    /// A dead owner's moving shard goes to its target; a shard moving to a dead target goes
+    /// back to its owner.
+    #[test]
+    fn handoffs_resolve_towards_the_live_node() {
+        let mut state = three();
+        let (first, second) = (firsts(&state)[0], firsts(&state)[1]);
+        // Both move to node 3, though node 2 would be the least-loaded choice for the
+        // first: only the Handoff sends it to node 3.
+        for (index, shard) in (4..).zip([first, second]) {
+            let command = Command::BeginHandoff {
+                shard,
+                to: NodeId(3),
+            };
+            state.apply(index, command).unwrap();
+        }
+        let mut owner_dead = state.clone();
+        owner_dead
+            .apply(6, Command::Dead { node: NodeId(1) })
+            .unwrap();
+        state.apply(6, Command::Dead { node: NodeId(3) }).unwrap();
+
+        let plan = reassignments(&owner_dead);
+        assert!(plan.contains(&(first, NodeId(3))), "{plan:?}");
+        assert!(plan.contains(&(second, NodeId(3))), "{plan:?}");
+        assert_eq!(
+            reassignments(&state),
+            [(first, NodeId(1)), (second, NodeId(1))]
+        );
+    }
+
+    /// With no active node left, nothing can be planned.
+    #[test]
+    fn no_plan_without_live_nodes() {
+        let mut state = three();
+        for (index, node) in (4..).zip([2, 3, 1]) {
+            let dead = Command::Dead { node: NodeId(node) };
+            state.apply(index, dead).unwrap();
+        }
+
+        assert_eq!(reassignments(&state), []);
+    }
+}

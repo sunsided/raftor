@@ -14,12 +14,12 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features; `RaftLease`, the node Lease renewed by contact with the leader |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
-| `raftor-handoff` | `complete_handoffs`: the leader ends each Handoff once its shard has been moving for the drain period |
+| `raftor-handoff` | `run`: the leader ends each Handoff once its shard has been moving for the drain period, and gives a dead node's shards to live nodes under new Epochs |
 | `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner, retries a stale route once and waits out a Handoff; `Inbound` admits only requests routed by the current table and answers "moving" during a Handoff |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
-| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; leases under partitions; grain nodes routed by each host's control node; a graceful Handoff; seeds reproduce runs |
+| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; leases under partitions; grain nodes routed by each host's control node; a graceful Handoff; crash reassignment; seeds reproduce runs |
 | Control plane, network transport, durable grain storage | Not started |
 
 ## Next steps
@@ -106,9 +106,9 @@ iceoryx2 is deferred (ADR 0014).
 5. **Fencing and Handoff** (ADRs 0003, 0004): ~~epoch-conditional writes~~ (done in the
    storage contract and its conformance suite; activations write under their shard's
    Epoch), ~~graceful Handoff~~ (done: `raftor-handoff`, "moving" replies, drained
-   activations; `tests/sim/tests/handoff.rs`), crash
-   Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
-   SIGTERM.
+   activations; `tests/sim/tests/handoff.rs`), ~~crash Handoff~~ (done: the leader
+   reassigns a dead node's shards; `tests/sim/tests/crash.rs`), split by admin command,
+   count-based balancing (`raftor-balancing`), drain on SIGTERM.
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
    `tls`/`mesh`/`insecure_dev` modes and optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,

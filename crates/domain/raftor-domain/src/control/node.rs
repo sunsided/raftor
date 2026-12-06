@@ -69,6 +69,15 @@ pub trait ControlNode: ControlView {
     /// Fails when this node does not lead or the command is rejected.
     fn declare_dead(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>>;
 
+    /// Commit that the shard starting at `shard` belongs to `owner` under a new Epoch,
+    /// ending any Handoff of it: the crash path, for shards of a dead node.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or the command is rejected, such as when `owner`
+    /// is not an active member.
+    fn assign(&self, shard: u64, owner: NodeId) -> BoxFuture<'_, io::Result<()>>;
+
     /// Commit the start of a Handoff of the shard starting at `shard` to node `to`: its
     /// owner refuses new calls to it from then on (ADR 0010).
     ///

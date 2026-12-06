@@ -248,6 +248,15 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         })
     }
 
+    fn assign(&self, shard: u64, owner: NodeId) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            match self.propose(Command::Assign { shard, owner }, None).await? {
+                Ok(()) => Ok(()),
+                Err(_) => Err(io::Error::other("not the leader, cannot assign a shard")),
+            }
+        })
+    }
+
     fn begin_handoff(&self, shard: u64, to: NodeId) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             match self
