@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -195,6 +196,29 @@ impl Formation {
                     .map_err(|error| -> Box<dyn std::error::Error> { error })
             })
         });
+    }
+
+    /// Run `work` as a simulated client named `name`, and the simulation until `work`
+    /// finished or `limit` passed; what `work` returned, if it finished.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a simulated host fails.
+    pub fn run_client<T: Send + 'static>(
+        &mut self,
+        name: &str,
+        limit: Duration,
+        work: impl Future<Output = T> + 'static,
+    ) -> Option<T> {
+        let slot = Arc::new(Mutex::new(None));
+        let result = slot.clone();
+        self.sim.client(name, async move {
+            let value = work.await;
+            *slot.lock().unwrap() = Some(value);
+            Ok(())
+        });
+        self.run_until(limit, |_| result.lock().unwrap().is_some());
+        result.lock().unwrap().take()
     }
 
     /// Step until `done` holds or `limit` of simulated time passes; returns whether it held.

@@ -2,14 +2,11 @@
 //! crashed and was declared dead, the leader gives its shards to live nodes under new
 //! Epochs, and calls succeed there with every earlier write (AC-4).
 
-use std::future::Future;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
 use raftor::__private::Grain as _;
-use raftor::CallError;
 use raftor::GrainId;
 use raftor::GrainKey;
 use raftor::Node;
@@ -21,7 +18,7 @@ use raftor_sim::formation::Formation;
 use raftor_sim::formation::Members;
 use raftor_sim::formation::static_discovery;
 use raftor_sim::grains::Counter;
-use raftor_sim::grains::CounterRef;
+use raftor_sim::grains::add;
 use raftor_sim::network::ControlNode;
 
 const SEEDS: [u64; 2] = [7, 2026];
@@ -67,31 +64,6 @@ fn formed(seed: u64) -> Formation {
     formation
 }
 
-/// Run `work` as a simulated client until it finished or `limit` passed; its result, if
-/// it finished.
-fn run<T: Send + 'static>(
-    formation: &mut Formation,
-    name: &str,
-    limit: Duration,
-    work: impl Future<Output = T> + 'static,
-) -> Option<T> {
-    let slot = Arc::new(Mutex::new(None));
-    let result = slot.clone();
-    formation.sim.client(name, async move {
-        let value = work.await;
-        *slot.lock().unwrap() = Some(value);
-        Ok(())
-    });
-    formation.run_until(limit, |_| result.lock().unwrap().is_some());
-    result.lock().unwrap().take()
-}
-
-/// Add `amount` to the counter through `node`.
-fn add(node: &Node, amount: u64) -> impl Future<Output = Result<u64, CallError>> + use<> {
-    let counter: CounterRef = node.get(7);
-    async move { counter.add(amount).await }
-}
-
 /// The node with `host`'s grain node, taken out of the shared report.
 fn grain_node(formation: &Formation, host: &str) -> Node {
     formation.shared.lock().unwrap().grain_nodes[host].clone()
@@ -115,12 +87,7 @@ fn crashed_owners_shards_are_reassigned() {
         );
 
         let caller = grain_node(&formation, "node-3");
-        let first = run(
-            &mut formation,
-            "first",
-            Duration::from_secs(10),
-            add(&caller, 5),
-        );
+        let first = formation.run_client("first", Duration::from_secs(10), add(&caller, 7, 5));
         assert_eq!(first, Some(Ok(5)), "seed {seed}");
 
         formation.crash("node-1");
@@ -143,12 +110,7 @@ fn crashed_owners_shards_are_reassigned() {
         let owners: Vec<NodeId> = after.shards().map(|shard| shard.owner).collect();
         assert!(owners.iter().all(|owner| *owner != dead), "seed {seed}");
 
-        let second = run(
-            &mut formation,
-            "second",
-            Duration::from_secs(20),
-            add(&caller, 5),
-        );
+        let second = formation.run_client("second", Duration::from_secs(20), add(&caller, 7, 5));
         assert_eq!(second, Some(Ok(10)), "seed {seed}: AC-4");
         let owner = after.shard_of(&grain()).unwrap().owner;
         let host = if *formation.shared.lock().unwrap().ids["node-2"]

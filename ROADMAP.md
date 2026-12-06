@@ -107,7 +107,8 @@ iceoryx2 is deferred (ADR 0014).
    storage contract and its conformance suite; activations write under their shard's
    Epoch), ~~graceful Handoff~~ (done: `raftor-handoff`, "moving" replies, drained
    activations; `tests/sim/tests/handoff.rs`), ~~crash Handoff~~ (done: the leader
-   reassigns a dead node's shards; `tests/sim/tests/crash.rs`), split by admin command,
+   reassigns a dead node's shards; `tests/sim/tests/crash.rs`), ~~split by admin command~~
+   (done: `ControlNode::split`; `tests/sim/tests/split.rs`),
    count-based balancing (`raftor-balancing`), drain on SIGTERM.
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
    `tls`/`mesh`/`insecure_dev` modes and optional split ports.

@@ -2,9 +2,7 @@
 //! answers "moving" (AC-2), and callers succeed once it has moved, with no acknowledged
 //! write lost (AC-3).
 
-use std::future::Future;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use raftor::__private::Grain as _;
@@ -12,7 +10,6 @@ use raftor::CallError;
 use raftor::GrainId;
 use raftor::GrainKey;
 use raftor::MethodId;
-use raftor::Node;
 use raftor::RemoteCall;
 use raftor_domain::CallChain;
 use raftor_domain::control::ControlNode as _;
@@ -26,7 +23,7 @@ use raftor_sim::formation::Formation;
 use raftor_sim::formation::Members;
 use raftor_sim::formation::static_discovery;
 use raftor_sim::grains::Counter;
-use raftor_sim::grains::CounterRef;
+use raftor_sim::grains::add;
 use raftor_sim::network::ControlNode;
 
 const SEEDS: [u64; 2] = [7, 2026];
@@ -57,31 +54,6 @@ fn formed(seed: u64) -> Formation {
     formation
 }
 
-/// Run `work` as a simulated client and the simulation until it finished or `limit` passed;
-/// its result, if it finished.
-fn run<T: Send + 'static>(
-    formation: &mut Formation,
-    name: &str,
-    limit: Duration,
-    work: impl Future<Output = T> + 'static,
-) -> Option<T> {
-    let slot = Arc::new(Mutex::new(None));
-    let result = slot.clone();
-    formation.sim.client(name, async move {
-        let value = work.await;
-        *slot.lock().unwrap() = Some(value);
-        Ok(())
-    });
-    formation.run_until(limit, |_| result.lock().unwrap().is_some());
-    result.lock().unwrap().take()
-}
-
-/// Add `amount` to the counter through `node`.
-fn add(node: &Node, amount: u64) -> impl Future<Output = Result<u64, CallError>> + use<> {
-    let counter: CounterRef = node.get(7);
-    async move { counter.add(amount).await }
-}
-
 /// The leader commits the start of a Handoff of `shard` to `target`.
 fn begin(formation: &mut Formation, leader: &Arc<ControlNode>, shard: &Shard, target: NodeId) {
     let (leader, first) = (leader.clone(), shard.first);
@@ -90,7 +62,7 @@ fn begin(formation: &mut Formation, leader: &Arc<ControlNode>, shard: &Shard, ta
         begun.map_err(|error| error.to_string())
     };
 
-    let result = run(formation, "begin", Duration::from_secs(10), commit);
+    let result = formation.run_client("begin", Duration::from_secs(10), commit);
     assert_eq!(result, Some(Ok(())));
 }
 
@@ -115,7 +87,7 @@ fn ask_owner(
     };
     let owner = shard.owner;
 
-    run(formation, "ask", Duration::from_secs(5), async move {
+    formation.run_client("ask", Duration::from_secs(5), async move {
         network.send(owner, request).await
     })
 }
@@ -135,12 +107,7 @@ fn handoff_moves_a_grain_without_losing_writes() {
         let before = leader.current().shard_of(&grain()).cloned().unwrap();
         let caller = &nodes["node-3"];
 
-        let first = run(
-            &mut formation,
-            "first",
-            Duration::from_secs(10),
-            add(caller, 5),
-        );
+        let first = formation.run_client("first", Duration::from_secs(10), add(caller, 7, 5));
         assert_eq!(first, Some(Ok(5)), "seed {seed}");
         assert_eq!(nodes["node-1"].activation_count(), 1, "seed {seed}");
 
@@ -152,12 +119,7 @@ fn handoff_moves_a_grain_without_losing_writes() {
             "seed {seed}: AC-2"
         );
 
-        let second = run(
-            &mut formation,
-            "second",
-            Duration::from_secs(20),
-            add(caller, 5),
-        );
+        let second = formation.run_client("second", Duration::from_secs(20), add(caller, 7, 5));
         assert_eq!(second, Some(Ok(10)), "seed {seed}: AC-3");
 
         let after = leader.current().shard_of(&grain()).cloned().unwrap();
