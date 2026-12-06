@@ -53,6 +53,8 @@
 //! Multiple `LogStore` instances can safely share the same underlying data, but all
 //! operations are serialized through the mutex.
 
+#![forbid(unsafe_code)]
+
 mod log_store;
 
 pub use log_store::LogStore;

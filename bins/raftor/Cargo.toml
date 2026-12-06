@@ -16,5 +16,5 @@ path = "src/main.rs"
 raftor-telemetry.workspace = true
 tracing.workspace = true
 
-# Predates the workspace lints; opts in when reworked.
 [lints]
+workspace = true

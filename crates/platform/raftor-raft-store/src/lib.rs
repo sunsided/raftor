@@ -10,6 +10,7 @@
 //! keyed by the big-endian log index, and the vote, the committed log id and the last purged
 //! log id in the `meta` keyspace.
 
+#![forbid(unsafe_code)]
 #![deny(unused_crate_dependencies)]
 #![deny(unused_qualifications)]
 

@@ -14,6 +14,8 @@
 //! from another thread, and the workspace builds with `--cfg tokio_unstable`
 //! (`.cargo/config.toml`), under which turmoil also seeds tokio's own randomness.
 
+#![forbid(unsafe_code)]
+
 pub mod network;
 pub mod state_machine;
 
