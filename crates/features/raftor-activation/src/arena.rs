@@ -215,7 +215,7 @@ impl<G: Grain> Arena<G> {
         chain: CallChain,
         control: CallControl,
     ) -> Result<(), CallError> {
-        let now = self.runtime.now();
+        let now = self.runtime.read();
         if control.is_over(now) {
             return Ok(());
         }
@@ -364,7 +364,7 @@ impl<G: Grain> Arena<G> {
             loop {
                 runtime.sleep(period).await;
                 let Some(arena) = arena.upgrade() else { break };
-                let deactivated = arena.deactivate_idle(runtime.now());
+                let deactivated = arena.deactivate_idle(runtime.read());
                 if deactivated > 0 {
                     tracing::debug!(grain_type = G::TYPE_ID.0, deactivated, "idle sweep");
                 }
@@ -385,7 +385,7 @@ impl<G: Grain> Arena<G> {
 
     /// Admit the next turns of `id`, or park: return `body` to the arena and unschedule.
     pub(crate) fn next(&self, id: &GrainId, body: &mut Option<Arc<Body<G>>>) -> Next<G> {
-        let now = self.runtime.now();
+        let now = self.runtime.read();
         let mut inner = lock(&self.inner);
         let entry = inner
             .entries
@@ -414,7 +414,7 @@ impl<G: Grain> Arena<G> {
     /// Record that `finished` shared turns of `id` ended, and admit the shared turns now at
     /// the head of its queue.
     pub(crate) fn finish_shared(&self, id: &GrainId, finished: usize) -> Vec<Envelope<G>> {
-        let now = self.runtime.now();
+        let now = self.runtime.read();
         let mut inner = lock(&self.inner);
         let entry = inner
             .entries
@@ -446,7 +446,7 @@ impl<G: Grain> Arena<G> {
     /// towards quarantine. Its queued calls are dropped, which their callers see as
     /// [`CallError::Poisoned`].
     pub(crate) fn fail_activation(&self, id: &GrainId) {
-        let now = self.runtime.now();
+        let now = self.runtime.read();
         let mut inner = lock(&self.inner);
         let entry = inner.entries.remove(id);
         let failures = inner.failures.entry(id.clone()).or_default();

@@ -20,3 +20,12 @@ labelled by Grain Id.
 - **Add simulation once the system works.** Rejected: retrofitting the `Runtime` interface
   means touching every component, and the fencing protocol is exactly what ordinary tests
   cannot exercise.
+
+## Amendments
+
+- 2026-12-06: The runtime's clock uses the `timebridge` vocabulary. `Runtime` extends
+  `MonotonicClock<Instant = tokio::time::Instant>`, read with `read()`, for elapsed time and
+  deadlines, and `WallClock`, read with `now()` as a `Timestamp`, for calendar time.
+  `TokioRuntime` takes wall time from the operating system through `timebridge-clock`. In
+  `SimRuntime`, wall time starts at `SIM_EPOCH` (2025-01-01T00:00:00Z) and advances with
+  simulated time, so a seed also fixes wall time. Only `raftor-rt` may use `timebridge-clock`.

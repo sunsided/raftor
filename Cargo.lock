@@ -1305,6 +1305,8 @@ dependencies = [
 name = "raftor-rt"
 version = "0.1.0"
 dependencies = [
+ "timebridge",
+ "timebridge-clock",
  "tokio",
 ]
 
@@ -1836,6 +1838,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "timebridge"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f7a3a6dcbd0a54acc2dcb1989d52ec10c5fd8467e19b101fa20c9f468d13617"
+
+[[package]]
+name = "timebridge-clock"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c9a806d93164aab50069d14aa17c11885e114efe7c4f8db049b64aff655c5c"
+dependencies = [
+ "timebridge",
 ]
 
 [[package]]

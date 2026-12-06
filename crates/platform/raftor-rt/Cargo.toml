@@ -10,6 +10,8 @@ description = "Time, spawning and randomness behind one interface, for tokio and
 publish = false
 
 [dependencies]
+timebridge.workspace = true
+timebridge-clock.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]

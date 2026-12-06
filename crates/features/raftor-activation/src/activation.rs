@@ -242,7 +242,7 @@ async fn run_exclusive<G: Grain>(
         Envelope::Timer(name) => (CallChain::root(), CallControl::none(), None, Some(name)),
     };
     // Nobody waits for a call that ended while it was queued; skip it.
-    if control.is_over(arena.runtime().now()) {
+    if control.is_over(arena.runtime().read()) {
         return true;
     }
 
@@ -305,7 +305,7 @@ async fn shared_turn<G: Grain>(
         unreachable!("timers run as exclusive turns");
     };
     let runtime = arena.runtime().clone();
-    if control.is_over(runtime.now()) {
+    if control.is_over(runtime.read()) {
         return false;
     }
 

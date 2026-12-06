@@ -36,8 +36,12 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
+use raftor_rt::ExactDuration;
 use raftor_rt::Instant;
+use raftor_rt::MonotonicClock;
 use raftor_rt::Runtime;
+use raftor_rt::Timestamp;
+use raftor_rt::WallClock;
 
 /// Callers racing on one grain.
 const CALLERS: u64 = 3;
@@ -54,11 +58,25 @@ static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// A runtime whose tasks are shuttle tasks and whose sleeps are a single yield.
 struct ShuttleRuntime;
 
-impl Runtime for ShuttleRuntime {
-    fn now(&self) -> Instant {
+impl MonotonicClock for ShuttleRuntime {
+    type Instant = Instant;
+
+    fn read(&self) -> Instant {
         Instant::now()
     }
 
+    fn duration_between(&self, start: Instant, end: Instant) -> ExactDuration {
+        raftor_rt::between(start, end)
+    }
+}
+
+impl WallClock for ShuttleRuntime {
+    fn now(&self) -> Timestamp {
+        raftor_rt::SIM_EPOCH
+    }
+}
+
+impl Runtime for ShuttleRuntime {
     fn sleep(&self, _duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(shuttle::future::yield_now())
     }
