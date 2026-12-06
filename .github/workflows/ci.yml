@@ -14,7 +14,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # RUSTFLAGS replaces .cargo/config.toml's rustflags, so it repeats tokio_unstable there:
+  # turmoil needs it to seed tokio's scheduler (ADR 0012).
+  RUSTFLAGS: -D warnings --cfg tokio_unstable
 
 jobs:
   fmt:
@@ -49,3 +51,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
+      - name: Shuttle schedules of the activation arena
+        run: cargo test -p raftor-activation --features shuttle --test shuttle --locked
+
+  doc:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # raftor-memstore carries broken links from its openraft origin; it is retired in
+      # ROADMAP step 3.
+      - run: cargo doc --workspace --exclude raftor-memstore --no-deps --document-private-items --locked

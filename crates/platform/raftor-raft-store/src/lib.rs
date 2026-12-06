@@ -60,6 +60,10 @@ where
     /// Log entries, keyed by the big-endian log index so that key order is index order.
     logs: Keyspace,
 
+    /// Complete writes on the calling task instead of another thread; see
+    /// [`FjallLogStore::inline_io`].
+    inline_io: bool,
+
     _p: PhantomData<C>,
 }
 
@@ -94,8 +98,22 @@ where
             db,
             meta,
             logs,
+            inline_io: false,
             _p: PhantomData,
         })
+    }
+
+    /// Complete every write on the calling task and flush it to the operating system without
+    /// fsync, for deterministic simulation.
+    ///
+    /// By default, `append` syncs on a separate thread and `save_vote` on the blocking pool;
+    /// their completions arrive at times that depend on the host, so a simulation seed would
+    /// not reproduce a run. Inline writes survive a process crash, which is what simulations
+    /// inject, but not a power loss: never use this outside tests.
+    #[must_use]
+    pub fn inline_io(mut self) -> Self {
+        self.inline_io = true;
+        self
     }
 
     /// Read a store metadata, or `None` if it has never been written.
@@ -195,7 +213,13 @@ where
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
         // The vote must be on disk before returning: commit with fsync, off the async runtime.
         let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
+        if self.inline_io {
+            batch = self.db.batch().durability(Some(PersistMode::Buffer));
+        }
         self.put_meta::<meta::Vote>(&mut batch, vote)?;
+        if self.inline_io {
+            return batch.commit().map_err(io::Error::other);
+        }
 
         C::spawn_blocking(move || batch.commit())
             .await?
@@ -226,6 +250,14 @@ where
 
         // Commit before returning: the entries must be readable when this method returns.
         batch.commit().map_err(io::Error::other)?;
+        if self.inline_io {
+            callback.io_completed(
+                self.db
+                    .persist(PersistMode::Buffer)
+                    .map_err(io::Error::other),
+            );
+            return Ok(());
+        }
 
         // Make the entries durable on another thread and report the result through `callback`.
         // All keyspaces of a database share one journal, and syncing it also persists every

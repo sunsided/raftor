@@ -1,7 +1,18 @@
 [package]
-name = "raftor"
+name = "raftor-bin"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
+description = "The Raftor node binary"
+publish = false
+
+[[bin]]
+name = "raftor"
+path = "src/main.rs"
 
 [dependencies]
+raftor-telemetry.workspace = true
+tracing.workspace = true
+
+# Predates the workspace lints; opts in when reworked.
+[lints]

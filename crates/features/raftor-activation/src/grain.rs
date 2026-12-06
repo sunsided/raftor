@@ -1,0 +1,118 @@
+//! The [`Grain`] trait that `#[raftor::grain]` implements, and the held [`Reply`].
+
+use std::convert::Infallible;
+
+use raftor_codec::Message;
+use raftor_domain::BoxFuture;
+use raftor_domain::CallError;
+use raftor_domain::GrainTypeId;
+use raftor_domain::TurnKind;
+
+use crate::ExclusiveContext;
+use crate::SharedContext;
+
+/// A grain type. Implemented by `#[raftor::grain]` on the grain's `impl` block.
+///
+/// Grain types must be `Sync` as well as `Send`: a shared turn's future holds `&Self` across
+/// `.await`, and the activation task that polls it can move between threads (ADR 0005,
+/// amendment 2026-12-06).
+pub trait Grain: Default + Send + Sync + Sized + 'static {
+    /// The grain type's stable id, `type_id = …`.
+    const TYPE_ID: GrainTypeId;
+    /// The id of the interface this type implements, `interface = …`.
+    const INTERFACE_ID: u32;
+    /// The interface version this type serves, `version = …`.
+    const VERSION: u16;
+    /// Whether shared turns run as parallel tasks (`#[grain(parallel)]`) instead of
+    /// interleaving on the activation's task.
+    const PARALLEL: bool;
+
+    /// The persisted Grain State, `state = …`; `()` for a grain that keeps nothing.
+    type State: Message + Send + Sync + 'static;
+    /// One variant per method: its arguments and the caller's reply channel.
+    type Request: Send + 'static;
+
+    /// Whether `request` runs as an exclusive or a shared turn.
+    fn kind(request: &Self::Request) -> TurnKind;
+
+    /// The stable method id of `request`, for tracing.
+    fn method_id(request: &Self::Request) -> u16;
+
+    /// Run an exclusive turn for `request`. Its reply is held until the turn's commit.
+    fn exclusive<'a, 'b: 'a>(
+        &'a mut self,
+        ctx: &'a mut ExclusiveContext<'b, Self>,
+        request: Self::Request,
+    ) -> BoxFuture<'a, Reply>;
+
+    /// Run a shared turn for `request`.
+    fn shared<'a>(
+        &'a self,
+        ctx: SharedContext<'a, Self>,
+        request: Self::Request,
+    ) -> BoxFuture<'a, Reply>;
+
+    /// Run when the activation is created, after its state is loaded, as an exclusive turn.
+    ///
+    /// An error or a panic fails the activation; repeated failures quarantine the grain.
+    fn activate<'a, 'b: 'a>(
+        &'a mut self,
+        ctx: &'a mut ExclusiveContext<'b, Self>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let _ = ctx;
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Run when the timer `name` fires, as an exclusive turn.
+    fn timer<'a, 'b: 'a>(
+        &'a mut self,
+        ctx: &'a mut ExclusiveContext<'b, Self>,
+        name: &'static str,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (ctx, name);
+        Box::pin(async {})
+    }
+}
+
+/// The channel a caller waits on for the result of a method returning `T` or failing with
+/// `E`.
+pub type Replier<T, E> = tokio::sync::oneshot::Sender<Result<T, CallError<E>>>;
+
+/// Hold `result` for `replier` until the output gate opens.
+pub fn reply<T, E>(replier: Replier<T, E>, result: Result<T, CallError<E>>) -> Reply
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    Reply::new(move |failure| {
+        // The caller may have stopped waiting; then nobody needs the reply.
+        let _ = replier.send(match failure {
+            Some(error) => Err(error.widen()),
+            None => result,
+        });
+    })
+}
+
+/// A turn's result, not yet sent to its caller.
+///
+/// The output gate (ADR 0004) holds it until the turn's commit point, then sends
+/// the result, or an infrastructure error in its place if the commit failed.
+pub struct Reply(Box<dyn FnOnce(Option<CallError>) + Send>);
+
+impl Reply {
+    /// Wrap `send`, which receives `None` to send the turn's own result or `Some(error)` to
+    /// send `error` instead.
+    pub fn new(send: impl FnOnce(Option<CallError>) + Send + 'static) -> Self {
+        Self(Box::new(send))
+    }
+
+    /// Send the turn's result to the caller.
+    pub(crate) fn deliver(self) {
+        (self.0)(None);
+    }
+
+    /// Send `error` to the caller instead of the turn's result.
+    pub(crate) fn fail(self, error: CallError<Infallible>) {
+        (self.0)(Some(error));
+    }
+}

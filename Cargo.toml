@@ -1,10 +1,52 @@
 [workspace]
 resolver = "3"
-members = ["bins/*", "crates/raftor-memstore", "crates/platform/*", "tests/sim"]
-default-members = ["bins/raftor", "crates/raftor-memstore", "crates/platform/*", "tests/sim"]
+members = [
+    "bins/*",
+    "crates/raftor-memstore",
+    "crates/platform/*",
+    "crates/domain/*",
+    "crates/features/*",
+    "crates/app/*",
+    "tests/sim",
+]
+default-members = [
+    "bins/raftor",
+    "crates/raftor-memstore",
+    "crates/platform/*",
+    "crates/domain/*",
+    "crates/features/*",
+    "crates/app/*",
+    "tests/sim",
+]
 
 [workspace.package]
+version = "0.1.0"
+edition = "2024"
 license = "EUPL-1.2 OR MIT OR Apache-2.0"
 
 [workspace.dependencies]
 openraft = "0.10.2"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+proptest = "1.9"
+tokio = { version = "1.47", default-features = false }
+tracing = "0.1.40"
+turmoil = "0.7.2"
+
+raftor-activation = { path = "crates/features/raftor-activation" }
+raftor-codec = { path = "crates/platform/raftor-codec" }
+raftor-domain = { path = "crates/domain/raftor-domain" }
+raftor-macros = { path = "crates/app/raftor-macros" }
+raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
+raftor-rt = { path = "crates/platform/raftor-rt" }
+raftor-telemetry = { path = "crates/platform/raftor-telemetry" }
+
+# Lints for the tiered crates (ADR 0011). Older crates opt in when they are reworked.
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn"
+mod_module_files = "deny"

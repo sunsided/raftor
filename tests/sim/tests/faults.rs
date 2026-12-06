@@ -89,3 +89,31 @@ fn lossy_links_do_not_lose_writes() {
         cluster.assert_converged(Duration::from_secs(60));
     }
 }
+
+/// The crash scenario, run on `seed`, returning the cluster's history.
+fn crash_history(seed: u64) -> Vec<String> {
+    let mut cluster = Cluster::new(seed, 3);
+    let leader = await_leader(&mut cluster);
+    cluster.client(20);
+    cluster.run_for(Duration::from_secs(1));
+    cluster.crash(leader);
+    cluster.run_for(Duration::from_secs(3));
+    cluster.restart(leader);
+    cluster.assert_converged(Duration::from_secs(60));
+
+    cluster.history
+}
+
+/// A seed reproduces a run exactly: every role, term and applied-index change happens at the
+/// same simulated time. This rests on openraft drawing election timeouts from the seed
+/// (`DeterministicRng`), the log store completing writes inline, and, under
+/// `--cfg tokio_unstable`, turmoil seeding tokio's own randomness such as `select!` order.
+#[test]
+fn seed_reproduces_run() {
+    for seed in [3, 2026] {
+        let first = crash_history(seed);
+
+        assert!(first.len() > 3, "history too short to compare: {first:?}");
+        assert_eq!(first, crash_history(seed), "seed {seed} did not reproduce");
+    }
+}

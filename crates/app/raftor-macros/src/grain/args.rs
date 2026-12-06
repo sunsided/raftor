@@ -1,0 +1,71 @@
+//! The arguments of `#[grain(type_id = …, interface = …, version = …, state = …, parallel)]`.
+
+use proc_macro2::Span;
+use proc_macro2::TokenStream;
+use quote::quote;
+use syn::LitInt;
+use syn::Type;
+use syn::meta::ParseNestedMeta;
+use syn::parse::Parser;
+
+/// Parsed grain arguments.
+pub(crate) struct Args {
+    /// `type_id = n`: the grain type's stable id.
+    pub(crate) type_id: u32,
+    /// `interface = n`: the interface id; defaults to the type id.
+    pub(crate) interface: u32,
+    /// `version = n`: the interface version; defaults to 1.
+    pub(crate) version: u16,
+    /// `state = Type`: the Grain State type; defaults to `()`.
+    pub(crate) state: TokenStream,
+    /// `parallel`: run shared turns as parallel tasks.
+    pub(crate) parallel: bool,
+}
+
+impl Args {
+    /// Parse the attribute's arguments; `type_id` is required.
+    pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
+        let (mut type_id, mut interface, mut version) = (None, None, None);
+        let (mut state, mut parallel) = (None, false);
+        let parser = syn::meta::parser(|meta| {
+            if meta.path.is_ident("type_id") {
+                type_id = Some(int(&meta)?);
+            } else if meta.path.is_ident("interface") {
+                interface = Some(int(&meta)?);
+            } else if meta.path.is_ident("version") {
+                version = Some(int(&meta)?);
+            } else if meta.path.is_ident("state") {
+                let ty: Type = meta.value()?.parse()?;
+                state = Some(quote!(#ty));
+            } else if meta.path.is_ident("parallel") {
+                parallel = true;
+            } else {
+                return Err(meta.error("expected type_id, interface, version, state or parallel"));
+            }
+            Ok(())
+        });
+        parser.parse2(tokens)?;
+
+        let type_id = type_id
+            .ok_or_else(|| syn::Error::new(Span::call_site(), "#[grain] needs `type_id = …`"))?;
+
+        Ok(Self {
+            type_id,
+            interface: interface.unwrap_or(type_id),
+            version: version.unwrap_or(1),
+            state: state.unwrap_or_else(|| quote!(())),
+            parallel,
+        })
+    }
+}
+
+/// Parse `= <integer>` into any integer type.
+fn int<N>(meta: &ParseNestedMeta<'_>) -> syn::Result<N>
+where
+    N: std::str::FromStr,
+    N::Err: std::fmt::Display,
+{
+    let lit: LitInt = meta.value()?.parse()?;
+
+    lit.base10_parse()
+}

@@ -1,14 +1,21 @@
 //! Deterministic simulations of a Raft cluster under network and process faults.
 //!
 //! A [`Cluster`] runs openraft nodes as turmoil hosts that talk over simulated TCP
-//! ([`network`]). Storage is openraft's in-memory store, kept outside the hosts so that it
-//! survives a crash like a disk would. While the simulation steps, the cluster checks election
-//! safety; scenarios then check convergence and that no acknowledged write is lost.
+//! ([`network`]). Each node keeps its Raft log in `raftor-raft-store` (fjall) in its own
+//! directory, reopened from disk when the node restarts after a crash. Writes complete inline
+//! ([`FjallLogStore::inline_io`]). The state machine ([`state_machine`]) is in memory, kept
+//! outside the hosts so that it survives a crash too. While the
+//! simulation steps, the cluster checks election safety; scenarios then check convergence and
+//! that no acknowledged write is lost.
 //!
-//! Turmoil seeds tokio's scheduler only when built with `--cfg tokio_unstable`; without it, a
-//! seed reproduces the fault schedule but not every task interleaving.
+//! A seed reproduces a run, every task interleaving included ([`Cluster::history`] is
+//! identical across runs of one seed). Three things make it so: openraft's randomness comes
+//! from the seed through `DeterministicRng` in [`TypeConfig`], no storage completion arrives
+//! from another thread, and the workspace builds with `--cfg tokio_unstable`
+//! (`.cargo/config.toml`), under which turmoil also seeds tokio's own randomness.
 
 pub mod network;
+pub mod state_machine;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -18,23 +25,42 @@ use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver;
 use openraft_memstore::ClientRequest;
-use openraft_memstore::MemLogStore;
-use openraft_memstore::MemStateMachine;
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt_tokio::TokioRuntime;
+use raftor_raft_store::FjallLogStore;
+use tempfile::TempDir;
 use turmoil::net::TcpListener;
 
 use crate::network::Network;
 use crate::network::PORT;
 use crate::network::host_name;
+use crate::state_machine::KvStateMachine;
 pub use crate::typ::*;
 
-/// Type aliases for openraft's in-memory store configuration.
+/// The simulation's Raft type configuration and aliases.
 pub mod typ {
-    pub use openraft_memstore::TypeConfig;
+    use openraft_memstore::ClientRequest;
+    use openraft_memstore::ClientResponse;
+    use openraft_rt::deterministic_rng::DeterministicRng;
+    use openraft_rt_tokio::TokioRuntime;
+
+    openraft::declare_raft_types!(
+        /// openraft-memstore's request and response types on a runtime whose randomness
+        /// (election timeouts) comes from the seed given to `DeterministicRng::scope`, and is
+        /// passed on to every task openraft spawns.
+        pub TypeConfig:
+            D = ClientRequest,
+            R = ClientResponse,
+            Node = (),
+            // Standard Raft: at most one leader per term, the invariant the harness checks.
+            // openraft's default, `leader_id_adv`, allows several leaders per term.
+            LeaderId = openraft::impls::leader_id_std::LeaderId<Self::Term, Self::NodeId>,
+            AsyncRuntime = DeterministicRng<TokioRuntime>,
+    );
 
     pub type NodeId = u64;
-    pub type Raft = openraft::Raft<TypeConfig, std::sync::Arc<openraft_memstore::MemStateMachine>>;
+    pub type Raft =
+        openraft::Raft<TypeConfig, std::sync::Arc<crate::state_machine::KvStateMachine>>;
     pub type Vote = openraft::alias::VoteOf<TypeConfig>;
     pub type LogId = openraft::alias::LogIdOf<TypeConfig>;
     pub type SnapshotMeta = openraft::alias::SnapshotMetaOf<TypeConfig>;
@@ -50,8 +76,8 @@ pub mod typ {
 /// State shared between the hosts, the client and the test.
 #[derive(Default)]
 pub struct Shared {
-    /// Storage of every node; it outlives crashes.
-    stores: BTreeMap<NodeId, (Arc<MemLogStore>, Arc<MemStateMachine>)>,
+    /// State machine of every node; it outlives crashes.
+    state_machines: BTreeMap<NodeId, Arc<KvStateMachine>>,
     /// Raft handles of the nodes that are up.
     rafts: BTreeMap<NodeId, Arc<Raft>>,
     /// The leader seen for each term, to check election safety.
@@ -83,6 +109,10 @@ pub struct Cluster {
     nodes: Vec<NodeId>,
     /// Writes the client must have acknowledged before the cluster counts as converged.
     writes: usize,
+    /// Holds every node's log directory; removed when the cluster is dropped.
+    disks: TempDir,
+    /// Every change of a node's role, term or applied index, with the simulated time.
+    pub history: Vec<String>,
 }
 
 impl Cluster {
@@ -110,10 +140,12 @@ impl Cluster {
             shared: Arc::default(),
             nodes: nodes.clone(),
             writes: 0,
+            disks: TempDir::new().expect("temporary directory"),
+            history: Vec::new(),
         };
         for &id in &nodes {
-            let store = openraft_memstore::new_mem_store();
-            cluster.shared.lock().unwrap().stores.insert(id, store);
+            let sm = Arc::new(KvStateMachine::default());
+            cluster.shared.lock().unwrap().state_machines.insert(id, sm);
             cluster.spawn(id, seed, config.clone());
         }
         cluster
@@ -122,14 +154,18 @@ impl Cluster {
     fn spawn(&mut self, id: NodeId, seed: u64, config: Arc<openraft::Config>) {
         let shared = self.shared.clone();
         let voters: BTreeSet<NodeId> = self.nodes.iter().copied().collect();
-        // Called again on every restart; the storage in `shared` carries over.
+        let disk = self.disks.path().join(host_name(id));
+        // Called again on every restart: the log is reopened from disk, the state machine in
+        // `shared` carries over.
         self.sim.host(host_name(id), move || {
             let (shared, config, voters) = (shared.clone(), config.clone(), voters.clone());
+            let disk = disk.clone();
             DeterministicRng::<TokioRuntime>::scope(seed.wrapping_add(id), async move {
                 let result: Result<(), Box<dyn std::error::Error>> = async {
                     let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
-                    let (log_store, sm) = shared.lock().unwrap().stores[&id].clone();
-                    let fresh = sm.get_state_machine().await.last_applied_log.is_none()
+                    let log_store = FjallLogStore::<TypeConfig>::open(&disk)?.inline_io();
+                    let sm = shared.lock().unwrap().state_machines[&id].clone();
+                    let fresh = sm.last_applied().is_none()
                         && openraft::storage::RaftLogStorage::get_log_state(&mut log_store.clone())
                             .await?
                             .last_log_id
@@ -194,6 +230,7 @@ impl Cluster {
             self.sim.step().expect("simulation step");
             let mut shared = self.shared.lock().unwrap();
             check_election_safety(&mut shared);
+            record_history(&mut self.history, self.sim.elapsed(), &shared);
             if done(&shared) {
                 return true;
             }
@@ -262,13 +299,10 @@ impl Cluster {
         assert!(converged, "cluster did not converge within {limit:?}");
 
         let shared = self.shared.lock().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
         let states: Vec<_> = shared
-            .stores
+            .state_machines
             .values()
-            .map(|(_, sm)| runtime.block_on(sm.get_state_machine()).client_status)
+            .map(|sm| sm.client_status())
             .collect();
         for state in &states[1..] {
             assert_eq!(&states[0], state, "state machines diverged");
@@ -279,6 +313,26 @@ impl Cluster {
                 "acknowledged write {key} was lost"
             );
         }
+    }
+}
+
+/// Append the nodes' roles, terms and applied indexes to `history` if they changed.
+fn record_history(history: &mut Vec<String>, elapsed: Duration, shared: &Shared) {
+    let nodes: Vec<String> = shared
+        .rafts
+        .iter()
+        .map(|(id, raft)| {
+            let m = raft.metrics().borrow_watched().clone();
+            format!("{id}:{:?}@{}/{:?}", m.state, m.current_term, m.last_applied)
+        })
+        .collect();
+    let line = nodes.join(" ");
+    let unchanged = history
+        .last()
+        .and_then(|last| last.split_once(' '))
+        .is_some_and(|(_, last)| last == line);
+    if !unchanged {
+        history.push(format!("{}ms {line}", elapsed.as_millis()));
     }
 }
 

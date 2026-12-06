@@ -1,0 +1,15 @@
+[package]
+name = "raftor-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Time, spawning and randomness behind one interface, for tokio and for simulation"
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
+
+[lints]
+workspace = true

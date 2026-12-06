@@ -33,3 +33,10 @@ are not recalled; that is the caller's concern (idempotency).
 - 2026-12-04: Only exclusive turns can stage state (ADR 0005, amended). The quarantine
   threshold (consecutive activation failures, back-off) is defined with the single-node
   runtime (ROADMAP step 1).
+- 2026-12-06: Quarantine as built in step 1. An activation fails when its state cannot be
+  read or decoded, or when its `#[activate]` hook returns `Err`, panics, or cannot commit.
+  Calls queued on a failed activation get `CallError::Poisoned`. After 3 consecutive
+  failures the grain is quarantined for 1 s, doubling with each further failure up to 5 min.
+  Calls during a quarantine fail at once with `CallError::Quarantined` (ADR 0008). One
+  successful activation clears the count. Cancellation (the cooperative token and the
+  grace period) is not built yet.

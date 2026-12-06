@@ -47,3 +47,18 @@ application error from an infrastructure error.
   version. Field-tagged encoding allows adding and removing fields without a version bump.
   An interface version bump needs a full cluster restart until version-aware routing exists
   (ROADMAP "Later"). `orleans-to-rust.md` §4.7 describes that later state, not v1.
+- 2026-12-06: Grain syntax in v1. With exactly one grain type per interface, one attribute
+  on the grain's inherent `impl` block declares both:
+  `#[raftor::grain(type_id = …, interface = …, version = …, state = …, parallel)]`, with
+  `#[method(id = …)]` on each callable method (`fn` or `async fn`). It generates the request
+  enum, the `<Name>Ref` proxy and the dispatch. A separate `#[grain_interface]` trait comes
+  when an interface can have more than one implementation.
+- 2026-12-06: Encoding. `#[derive(raftor::Message)]` with `#[id(n)]` fields encodes through
+  `raftor-codec`: a field-tagged format with protobuf's varint and length-delimited wire
+  types, defaults omitted, unknown ids skipped. bilrost was not used because its derive
+  needs its own attributes on the struct, so delegating from our derive would mean
+  re-emitting the user's type or calling bilrost's internal encoding API. The codec has no
+  dependencies and stays swappable behind the derive. Proptest round trips and
+  old-to-new and new-to-old decoding are tested.
+- 2026-12-06: `CallError::Quarantined` added for calls refused during a quarantine
+  (ADR 0006).

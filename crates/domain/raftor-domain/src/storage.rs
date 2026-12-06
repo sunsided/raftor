@@ -1,0 +1,174 @@
+//! The grain storage contract (ADR 0007).
+//!
+//! Each grain has one state record, keyed by its [`GrainId`]. Every write is conditional on
+//! the [`Etag`] the writer last saw and fenced by the writer's [`Epoch`] (ADR 0004).
+
+use std::fmt;
+
+use crate::BoxFuture;
+use crate::GrainId;
+
+/// A shard's ownership generation; writes under an older epoch are refused.
+///
+/// Single-node runtimes use [`Epoch::ZERO`] until shards exist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Epoch(pub u64);
+
+impl Epoch {
+    /// The epoch of a node that owns everything, before the control plane exists.
+    pub const ZERO: Self = Self(0);
+}
+
+/// The version of a stored record: the epoch that wrote it and a counter.
+///
+/// `version` increases by one with every write to the record, regardless of epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Etag {
+    /// The epoch of the writer that produced this version.
+    pub epoch: Epoch,
+    /// The record's write counter, starting at 1 for the first write.
+    pub version: u64,
+}
+
+/// A record read from storage: its bytes and their [`Etag`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The encoded Grain State.
+    pub data: Vec<u8>,
+    /// The version these bytes belong to; pass it as `expected` to the next write.
+    pub etag: Etag,
+}
+
+/// Why a storage operation failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// The stored version is not the one the writer expected, or it was written under a
+    /// newer epoch. `stored` is the current version, `None` when there is no record.
+    Conflict {
+        /// The version currently stored.
+        stored: Option<Etag>,
+    },
+    /// The provider could not complete the operation; the text says why.
+    Unavailable(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict { stored } => write!(f, "write conflict, stored version {stored:?}"),
+            Self::Unavailable(reason) => write!(f, "storage unavailable: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// A store of Grain State records.
+///
+/// Implementations must make each operation atomic per record.
+pub trait GrainStorage: Send + Sync + 'static {
+    /// Read the record of `id`, or `None` if it has never been written or was cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Unavailable`] when the provider fails.
+    fn read<'a>(&'a self, id: &'a GrainId) -> BoxFuture<'a, Result<Option<Stored>, StorageError>>;
+
+    /// Replace the record of `id` with `data`, if its current version is `expected` (`None`:
+    /// no record exists) and it was not written under an epoch newer than `epoch`.
+    ///
+    /// Returns the new version: `epoch`, with the version counter incremented.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Conflict`] when the condition fails; [`StorageError::Unavailable`] when
+    /// the provider fails.
+    fn write<'a>(
+        &'a self,
+        id: &'a GrainId,
+        data: Vec<u8>,
+        expected: Option<Etag>,
+        epoch: Epoch,
+    ) -> BoxFuture<'a, Result<Etag, StorageError>>;
+
+    /// Delete the record of `id` if its current version is `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Conflict`] when the current version differs;
+    /// [`StorageError::Unavailable`] when the provider fails.
+    fn clear<'a>(
+        &'a self,
+        id: &'a GrainId,
+        expected: Etag,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Check a conditional write against the stored version; providers share this rule.
+///
+/// Returns the version to store on success.
+///
+/// # Errors
+///
+/// [`StorageError::Conflict`] when `stored` differs from `expected` or was written under an
+/// epoch newer than `epoch`.
+pub fn check_write(
+    stored: Option<Etag>,
+    expected: Option<Etag>,
+    epoch: Epoch,
+) -> Result<Etag, StorageError> {
+    let conflict = Err(StorageError::Conflict { stored });
+    if stored != expected || stored.is_some_and(|etag| etag.epoch > epoch) {
+        return conflict;
+    }
+
+    Ok(Etag {
+        epoch,
+        version: stored.map_or(1, |etag| etag.version + 1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The conditional write rule.
+
+    use super::*;
+
+    /// A version stored under `epoch` with counter `version`.
+    fn etag(epoch: u64, version: u64) -> Etag {
+        Etag {
+            epoch: Epoch(epoch),
+            version,
+        }
+    }
+
+    /// The first write creates version 1; later writes increment it.
+    #[test]
+    fn versions_increment() {
+        assert_eq!(check_write(None, None, Epoch(3)), Ok(etag(3, 1)));
+        assert_eq!(
+            check_write(Some(etag(3, 1)), Some(etag(3, 1)), Epoch(4)),
+            Ok(etag(4, 2))
+        );
+    }
+
+    /// A stale expected version conflicts.
+    #[test]
+    fn stale_version_conflicts() {
+        let stored = Some(etag(1, 2));
+
+        assert_eq!(
+            check_write(stored, Some(etag(1, 1)), Epoch(1)),
+            Err(StorageError::Conflict { stored })
+        );
+        assert!(check_write(stored, None, Epoch(1)).is_err());
+    }
+
+    /// A writer from an older epoch is fenced off even with the right version.
+    #[test]
+    fn older_epoch_is_fenced() {
+        let stored = Some(etag(5, 2));
+
+        assert!(check_write(stored, stored, Epoch(4)).is_err());
+    }
+}

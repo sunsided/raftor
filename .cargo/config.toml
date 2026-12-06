@@ -1,0 +1,5 @@
+# turmoil seeds tokio's scheduler only under `tokio_unstable`, so that a simulation seed
+# fixes task order as well as the fault schedule (ADR 0012). CI sets the same flag in
+# RUSTFLAGS, which overrides this file.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

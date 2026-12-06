@@ -1,19 +1,23 @@
 # Roadmap
 
-Status as of 2026-10-22; next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
+Status as of 2026-12-06 (steps 1 and 2 done). Next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
 and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 ## Current state
 
 | Part | State |
 |---|---|
-| `bins/raftor` | Hello-world stub |
+| `bins/raftor` (package `raftor-bin`) | Stub that installs telemetry |
 | `raftor-memstore` | Raft log storage only; no state machine, no tests |
-| `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; passes openraft's storage test suite and a reopen test |
-| Grain runtime | Not started |
-| Control plane (membership, shard table, epochs) | Not started |
-| Network transport | Not started |
-| Grain state storage | Not started |
+| `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
+| `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
+| `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
+| `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy |
+| `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
+| `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
+| `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
+| `tests/sim` | Three-node openraft cluster on turmoil over the fjall store; seeds reproduce runs |
+| Control plane, network transport, durable grain storage | Not started |
 
 ## Next steps
 
@@ -31,41 +35,45 @@ iceoryx2 is deferred (ADR 0014).
 
    Crates are created when their code lands. The import-rule test waits until two tiers hold
    real code.
-1. **Single-node grain runtime on a thin `Runtime` interface, no Raft.**
-   - Crates: `raftor-rt` (time, spawn and randomness, with a tokio adapter and a minimal
-     turmoil adapter), `raftor-domain` (ids, `CallError`, turn and gate rules, the
-     `GrainStorage` trait), `raftor-codec`, `raftor-activation` (arena, scheduler, in-memory
-     storage provider), `raftor-macros`, `raftor`.
-   - The `Runtime` interface comes first because idle deactivation and deadlines need time,
-     and ADR 0012 rejects retrofitting it.
+1. ~~**Single-node grain runtime on a thin `Runtime` interface, no Raft.**~~ Done
+   2026-12-06. `raftor-rt`, `raftor-codec`, `raftor-domain`, `raftor-activation`,
+   `raftor-macros` and `raftor`, with:
+   - the `Account` example grain (`crates/app/raftor/examples/account`) and a
+     `#[grain(parallel)]` grain whose shared turns meet on separate threads;
+   - output-gate, `persist`, failed-commit, panic → poison → reload, quarantine, idle
+     deactivation and timer tests under tokio's paused clock (`crates/app/raftor/tests/it`);
+   - writer preference and deadlock tests; `trybuild` tests that shared turns cannot call
+     `state_mut` or mutate the grain;
+   - a turmoil test of the example grain;
+   - a criterion baseline (`benches/calls.rs`): about 6.7 µs per local call, shared or
+     exclusive, and about 165 k exclusive calls/s spread over 100 grains (2026-12-06, one
+     developer laptop);
+   - the import-rule test for the tiers (`crates/app/raftor/tests/tiers.rs`).
 
-   Done when:
-   - an `Account` example grain works with exclusive and shared turns, plus one grain using
-     `#[grain(parallel)]`;
-   - staged state commits through the in-memory provider, and tests show the output gate
-     holding replies until the commit;
-   - shared turns cannot reach `ctx.state_mut()`, and this is checked by a compile-fail test;
-   - writer preference is tested: a queued exclusive turn is not starved;
-   - timers run as exclusive turns;
-   - the panic → poison → reload path, quarantine, and idle deactivation (under simulated
-     time) are tested;
-   - one turmoil test runs the example grain;
-   - a criterion benchmark records local call latency and throughput as a baseline.
-2. **Simulation harness and telemetry** (ADR 0012).
-   - Done:
-     - `tests/sim` (`raftor-sim`) runs a three-node openraft cluster over turmoil. It covers
-       an isolated leader, crash and restart from storage, and links that drop 20 % of
-       messages, each under four seeds.
-     - After every step it checks election safety. At the end it checks that the cluster
-       converged and that no acknowledged write was lost.
-     - A proptest model test checks `raftor-raft-store`, including reopening the store.
-   - Open:
-     - Build with `--cfg tokio_unstable`, so that a seed also fixes how tokio orders tasks.
-     - Run the simulation against the fjall store; it uses openraft's in-memory store today.
-     - shuttle or loom on the mailbox and arena.
-     - `raftor-telemetry`.
-   - With step 6: a docker compose cluster with Toxiproxy for black-box fault tests of the
-     real binary.
+   Decisions on the way are amendments of ADRs 0005, 0006, 0008 and 0011 dated 2026-12-06.
+2. ~~**Simulation harness and telemetry** (ADR 0012).~~ Done 2026-12-06:
+   - `tests/sim` runs a three-node openraft cluster over turmoil. It covers an isolated
+     leader, crash and restart, and links that drop 20 % of messages, each under four
+     seeds. After every step it checks election safety; at the end, that the cluster
+     converged and no acknowledged write was lost.
+   - Nodes keep their Raft log in `raftor-raft-store` (fjall), reopened from disk after a
+     crash. The store's `inline_io` mode completes writes on the calling task, since
+     completions from other threads arrive at host-dependent simulation steps.
+   - A seed reproduces a run exactly, which a test checks. Three fixes were needed: the
+     sim's type config draws openraft's randomness from the seed (`DeterministicRng`;
+     before, election timeouts came from the OS), the log store completes inline, and the
+     workspace builds with `--cfg tokio_unstable` (`.cargo/config.toml`, CI `RUSTFLAGS`).
+   - The sim uses openraft's standard leader ids (one leader per term). Its default,
+     `leader_id_adv`, allows several leaders per term, which the election-safety check
+     reported as a violation once timeouts became seeded.
+   - A proptest model test checks `raftor-raft-store`, including reopening the store.
+   - shuttle explores schedules of the arena protocol (`raftor-activation/tests/shuttle.rs`,
+     a CI step): racing callers and an idle sweeper must not lose a wakeup, overlap
+     turns, run two activations of a grain, or lose a commit.
+   - `raftor-telemetry` installs the `tracing` subscriber (`RAFTOR_LOG`); turns run in spans.
+   - Moved to step 6: OpenTelemetry export, trace context in the message header, and
+     per-grain-type metrics, which need a serving node binary to be useful. With step 6: a
+     docker compose cluster with Toxiproxy for black-box fault tests of the real binary.
 3. **Control plane** (ADR 0010): the in-memory membership and shard-table state machine in
    `raftor-domain`, with its last snapshot persisted next to the log in fjall (ADR 0010
    amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Fold
@@ -92,6 +100,15 @@ iceoryx2 is deferred (ADR 0014).
 
 - `raftor-raft-store` encodes entries and metadata as JSON (from the upstream example);
   ADR 0008 asks for postcard with a format-version byte in the Raft log.
-- `raftor-memstore` has no state machine and does not run openraft's test suite.
+- `raftor-memstore` has no state machine, does not run openraft's test suite, and has
+  broken doc links (excluded from the CI doc job); step 3 retires it.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
 - pre-commit runs only `rustfmt`; clippy and tests run in CI only.
+- Not built in step 1, to be placed in later steps:
+  - deadlines and cancellation (ADR 0006): `CallError::Timeout` and `Cancelled` are
+    never produced, and the cooperative token with its grace period does not exist;
+  - one-way messages, so the output gate holds only replies;
+  - a system lane in the mailbox, timers declared shared, `#[grain(unconfirmed)]`, an
+    activation cap with eviction, and `Uuid` and compound Grain Keys;
+- One lock per grain type guards every activation's queue; the benchmark is the baseline to
+  beat if it becomes a bottleneck.

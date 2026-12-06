@@ -1,0 +1,14 @@
+[package]
+name = "raftor-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Field-tagged encoding for Raftor message bodies and grain state"
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

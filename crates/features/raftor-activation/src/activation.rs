@@ -1,0 +1,353 @@
+//! The task that runs an activation's turns until its queue is empty.
+//!
+//! ```mermaid
+//! flowchart TD
+//!     Next{arena.next} -->|exclusive| Load[load if needed] --> Excl[run with &mut body] --> Commit[commit, then reply] --> Next
+//!     Next -->|shared| Load2[load if needed] --> Phase[shared phase: admit more shared turns until none runs] --> Next
+//!     Next -->|parked| Exit
+//!     Load -->|failed| Fail[drop queue, count failure] --> Exit
+//! ```
+//!
+//! A shared phase runs shared turns as futures on this task, or, for `#[grain(parallel)]`
+//! grains, as separate tasks that each hold a clone of the body's `Arc`. Either way, when the
+//! phase ends no other reference to the body remains, so the next exclusive turn can take
+//! `&mut` through [`Arc::get_mut`].
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use futures_util::FutureExt;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use raftor_codec::Message;
+use raftor_domain::CallChain;
+use raftor_domain::CallError;
+use raftor_domain::GrainId;
+use tokio::sync::Notify;
+use tokio::sync::mpsc;
+use tracing::Instrument;
+
+use crate::ExclusiveContext;
+use crate::Grain;
+use crate::SharedContext;
+use crate::arena::Arena;
+use crate::arena::Body;
+use crate::arena::Envelope;
+use crate::arena::Next;
+use crate::context::Staged;
+use crate::context::TurnEnv;
+use crate::context::staged_value;
+
+/// Run the activation of `id` until its queue is empty.
+pub(crate) async fn run<G: Grain>(arena: Arc<Arena<G>>, id: GrainId) {
+    let (body, wake) = arena.claim(&id);
+    let activation = Activation {
+        arena,
+        id,
+        body,
+        wake,
+    };
+
+    activation.drive().await;
+}
+
+/// The state of an activation task.
+struct Activation<G: Grain> {
+    /// The arena the activation lives in.
+    arena: Arc<Arena<G>>,
+    /// The grain.
+    id: GrainId,
+    /// The grain's body; `None` until loaded, and again after poisoning.
+    body: Option<Arc<Body<G>>>,
+    /// Signalled when a turn is queued while this task runs.
+    wake: Arc<Notify>,
+}
+
+impl<G: Grain> Activation<G> {
+    /// Run turns until the arena parks the activation or loading it fails.
+    async fn drive(mut self) {
+        loop {
+            match self.arena.next(&self.id, &mut self.body) {
+                Next::Parked => return,
+                Next::Exclusive(envelope) => {
+                    if !self.ensure_loaded().await {
+                        return;
+                    }
+
+                    self.exclusive_turn(envelope).await;
+                    self.arena.finish_exclusive(&self.id);
+                }
+                Next::Shared(envelopes) => {
+                    if !self.ensure_loaded().await {
+                        return;
+                    }
+
+                    self.shared_phase(envelopes).await;
+                }
+            }
+        }
+    }
+
+    /// Load the body if it is not loaded. On failure the arena drops the activation and its
+    /// queue; returns whether the body is loaded.
+    async fn ensure_loaded(&mut self) -> bool {
+        if self.body.is_some() {
+            return true;
+        }
+
+        match load(&self.arena, &self.id).await {
+            Ok(body) => {
+                self.arena.activation_succeeded(&self.id);
+                self.body = Some(Arc::new(body));
+                true
+            }
+            Err(reason) => {
+                tracing::warn!(grain = %self.id, %reason, "could not activate");
+                self.arena.fail_activation(&self.id);
+                false
+            }
+        }
+    }
+
+    /// Run one exclusive turn: the method or timer, then the commit, then the reply.
+    async fn exclusive_turn(&mut self, envelope: Envelope<G>) {
+        let span = turn_span::<G>(&self.id, &envelope);
+        let body = Arc::get_mut(self.body.as_mut().expect("loaded before the turn"))
+            .expect("no shared turn holds the body during an exclusive turn");
+
+        let healthy = run_exclusive(&self.arena, &self.id, body, envelope)
+            .instrument(span)
+            .await;
+        if !healthy {
+            self.poison();
+        }
+    }
+
+    /// Run shared turns, admitting more as they arrive, until none runs.
+    async fn shared_phase(&mut self, first: Vec<Envelope<G>>) {
+        let body = Arc::clone(self.body.as_ref().expect("loaded before the turn"));
+        let panicked = if G::PARALLEL {
+            self.parallel_phase(body, first).await
+        } else {
+            self.interleaved_phase(&body, first).await
+        };
+
+        if panicked {
+            self.poison();
+        }
+    }
+
+    /// Run shared turns as futures on this task. Returns whether any panicked.
+    async fn interleaved_phase(&self, body: &Body<G>, first: Vec<Envelope<G>>) -> bool {
+        let mut running: FuturesUnordered<_> = first
+            .into_iter()
+            .map(|envelope| shared_turn(Arc::clone(&self.arena), self.id.clone(), body, envelope))
+            .collect();
+        let mut panicked = false;
+        while !running.is_empty() {
+            let mut finished = 0;
+            // Biased: completions first, and no draw from tokio's thread-local RNG, so that
+            // seeded simulations and shuttle schedules replay exactly.
+            tokio::select! {
+                biased;
+                Some(turn_panicked) = running.next() => {
+                    finished = 1;
+                    panicked |= turn_panicked;
+                }
+                () = self.wake.notified() => {}
+            }
+
+            for envelope in self.arena.finish_shared(&self.id, finished) {
+                running.push(shared_turn(
+                    Arc::clone(&self.arena),
+                    self.id.clone(),
+                    body,
+                    envelope,
+                ));
+            }
+        }
+
+        panicked
+    }
+
+    /// Run shared turns as separate tasks. Returns whether any panicked.
+    async fn parallel_phase(&self, body: Arc<Body<G>>, first: Vec<Envelope<G>>) -> bool {
+        let (done, mut finished_turns) = mpsc::unbounded_channel();
+        let spawn = |envelope| {
+            let (arena, id, body, done) = (
+                Arc::clone(&self.arena),
+                self.id.clone(),
+                Arc::clone(&body),
+                done.clone(),
+            );
+            self.arena.runtime().spawn(Box::pin(async move {
+                let panicked = shared_turn(arena, id, &body, envelope).await;
+                // Release the body before reporting, so `Arc::get_mut` succeeds afterwards.
+                drop(body);
+                let _ = done.send(panicked);
+            }));
+        };
+
+        let mut in_flight = first.len();
+        first.into_iter().for_each(spawn);
+        let mut panicked = false;
+        while in_flight > 0 {
+            let mut finished = 0;
+            tokio::select! {
+                biased;
+                Some(turn_panicked) = finished_turns.recv() => {
+                    finished = 1;
+                    in_flight -= 1;
+                    panicked |= turn_panicked;
+                }
+                () = self.wake.notified() => {}
+            }
+
+            let admitted = self.arena.finish_shared(&self.id, finished);
+            in_flight += admitted.len();
+            admitted.into_iter().for_each(spawn);
+        }
+
+        panicked
+    }
+
+    /// Discard the body; the next turn loads the grain from storage again.
+    fn poison(&mut self) {
+        tracing::warn!(grain = %self.id, "activation poisoned");
+        self.body = None;
+    }
+}
+
+/// Run an exclusive turn on `body`, commit, and release or fail its reply.
+///
+/// Returns `false` when the turn panicked or its commit failed, so that the activation must
+/// be poisoned.
+async fn run_exclusive<G: Grain>(
+    arena: &Arc<Arena<G>>,
+    id: &GrainId,
+    body: &mut Body<G>,
+    envelope: Envelope<G>,
+) -> bool {
+    let Body { grain, state } = body;
+    let (chain, request, timer) = match envelope {
+        Envelope::Call { request, chain } => (chain, Some(request), None),
+        Envelope::Timer(name) => (CallChain::root(), None, Some(name)),
+    };
+    let mut ctx = ExclusiveContext::new(env(arena, id, chain), state);
+
+    let ran = AssertUnwindSafe(async {
+        match (request, timer) {
+            (Some(request), _) => Some(grain.exclusive(&mut ctx, request).await),
+            (None, Some(name)) => {
+                grain.timer(&mut ctx, name).await;
+                None
+            }
+            (None, None) => unreachable!("an envelope is a call or a timer"),
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    // A panic drops the request and its reply channel: the caller sees `Poisoned`.
+    let Ok(reply) = ran else { return false };
+    let committed = ctx.finish().await;
+    match reply {
+        Some(reply) if committed => reply.deliver(),
+        Some(reply) => reply.fail(CallError::Poisoned),
+        None => {}
+    }
+
+    committed
+}
+
+/// Run one shared turn and send its reply. Returns whether it panicked.
+async fn shared_turn<G: Grain>(
+    arena: Arc<Arena<G>>,
+    id: GrainId,
+    body: &Body<G>,
+    envelope: Envelope<G>,
+) -> bool {
+    let span = turn_span::<G>(&id, &envelope);
+    let Envelope::Call { request, chain } = envelope else {
+        unreachable!("timers run as exclusive turns");
+    };
+    let ctx = SharedContext::new(TurnEnv { arena, id, chain }, staged_value(&body.state));
+
+    match AssertUnwindSafe(body.grain.shared(ctx, request))
+        .catch_unwind()
+        .instrument(span)
+        .await
+    {
+        Ok(reply) => {
+            reply.deliver();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Read the grain's state, build the grain and run its activation hook.
+///
+/// # Errors
+///
+/// Returns why activation failed: storage, decoding, the hook, or the hook's commit.
+async fn load<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId) -> Result<Body<G>, String> {
+    let stored = arena.storage().read(id).await.map_err(|e| e.to_string())?;
+    let state = match stored {
+        Some(stored) => {
+            let value = G::State::decode(&stored.data).map_err(|e| e.to_string())?;
+            Staged::new(value, Some(stored.etag))
+        }
+        None => Staged::new(G::State::default(), None),
+    };
+    let mut body = Body {
+        grain: G::default(),
+        state,
+    };
+
+    let Body { grain, state } = &mut body;
+    let mut ctx = ExclusiveContext::new(env(arena, id, CallChain::root()), state);
+    match AssertUnwindSafe(grain.activate(&mut ctx))
+        .catch_unwind()
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => return Err(reason),
+        Err(_) => return Err("activation hook panicked".into()),
+    }
+    if !ctx.finish().await {
+        return Err("activation commit failed".into());
+    }
+
+    drop(ctx);
+
+    Ok(body)
+}
+
+/// The surroundings of a turn of `id` on behalf of `chain`.
+fn env<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId, chain: CallChain) -> TurnEnv<G> {
+    TurnEnv {
+        arena: Arc::clone(arena),
+        id: id.clone(),
+        chain,
+    }
+}
+
+/// The tracing span of one turn. Grain ids appear in spans, never in metric labels.
+fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
+    match envelope {
+        Envelope::Call { request, .. } => tracing::debug_span!(
+            "turn",
+            grain = %id,
+            grain_type = G::TYPE_ID.0,
+            method = G::method_id(request),
+            kind = ?G::kind(request),
+        ),
+        Envelope::Timer(name) => tracing::debug_span!(
+            "timer",
+            grain = %id,
+            grain_type = G::TYPE_ID.0,
+            timer = name,
+        ),
+    }
+}

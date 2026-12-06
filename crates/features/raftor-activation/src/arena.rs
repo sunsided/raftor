@@ -1,0 +1,438 @@
+//! The activations of one grain type, and the protocol between callers and activation tasks.
+//!
+//! Every field of every activation sits behind one lock. Callers enqueue under it and spawn
+//! the activation's task if none runs; the task admits turns, and parks (returning the
+//! grain's body to the arena) under it. Because both sides decide under the same lock, a
+//! message can never arrive just as the task exits and be left without a task.
+//!
+//! ```mermaid
+//! stateDiagram-v2
+//!     [*] --> Scheduled: first call (task spawned)
+//!     Scheduled --> Parked: queue empty, no turn running
+//!     Parked --> Scheduled: call (task spawned)
+//!     Parked --> [*]: idle past timeout (deactivated)
+//!     Scheduled --> [*]: activation failed
+//! ```
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Weak;
+use std::time::Duration;
+
+use raftor_domain::CallChain;
+use raftor_domain::CallError;
+use raftor_domain::GrainId;
+use raftor_domain::GrainStorage;
+use raftor_domain::TurnKind;
+use raftor_domain::quarantine::Failures;
+use raftor_domain::turn::TurnGate;
+use raftor_domain::turn::reentry_deadlocks;
+use raftor_rt::Instant;
+use raftor_rt::RuntimeRef;
+use tokio::sync::Notify;
+
+use crate::Config;
+use crate::Grain;
+use crate::Host;
+use crate::activation;
+use crate::context::Staged;
+use crate::sync::Mutex;
+use crate::sync::lock;
+
+/// An activation's in-memory instance: the grain value and its staged state.
+pub(crate) struct Body<G: Grain> {
+    /// The grain value its methods run on.
+    pub(crate) grain: G,
+    /// The grain's state.
+    pub(crate) state: Staged<G::State>,
+}
+
+/// A turn waiting in an activation's queue.
+pub(crate) enum Envelope<G: Grain> {
+    /// A method call and the chain of grains waiting on it.
+    Call {
+        /// The method and its arguments, with the caller's reply channel.
+        request: G::Request,
+        /// The grains waiting on this call.
+        chain: CallChain,
+    },
+    /// A timer firing; always an exclusive turn.
+    Timer(&'static str),
+}
+
+impl<G: Grain> Envelope<G> {
+    /// The kind of turn this envelope runs as.
+    fn kind(&self) -> TurnKind {
+        match self {
+            Self::Call { request, .. } => G::kind(request),
+            Self::Timer(_) => TurnKind::Exclusive,
+        }
+    }
+}
+
+/// What the activation task does next, decided under the lock.
+pub(crate) enum Next<G: Grain> {
+    /// Run this exclusive turn.
+    Exclusive(Envelope<G>),
+    /// Start these shared turns.
+    Shared(Vec<Envelope<G>>),
+    /// Nothing to do: the body went back to the arena and the task must exit.
+    Parked,
+}
+
+/// One activation's bookkeeping.
+struct Entry<G: Grain> {
+    /// Distinguishes this activation from earlier ones of the same grain, for timers.
+    generation: u64,
+    /// Pending turns, oldest first.
+    queue: VecDeque<Envelope<G>>,
+    /// Which turns are running.
+    gate: TurnGate,
+    /// Whether a task is running for this activation.
+    scheduled: bool,
+    /// The body while parked; `None` while a task holds it, or before the first load.
+    body: Option<Arc<Body<G>>>,
+    /// When the last call arrived; timers do not count.
+    last_call: Instant,
+    /// Wakes a task in a shared phase when a new turn arrives.
+    wake: Arc<Notify>,
+    /// Names of the registered timers.
+    timers: HashSet<&'static str>,
+}
+
+impl<G: Grain> Entry<G> {
+    /// Whether nothing runs or waits, so the activation may be deactivated.
+    fn is_quiet(&self) -> bool {
+        !self.scheduled && self.queue.is_empty()
+    }
+
+    /// Whether an exclusive turn is waiting in the queue.
+    fn exclusive_queued(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|envelope| envelope.kind() == TurnKind::Exclusive)
+    }
+}
+
+/// Everything behind the arena's lock.
+struct Inner<G: Grain> {
+    /// Activations by grain.
+    entries: HashMap<GrainId, Entry<G>>,
+    /// Activation failures by grain; outlives the entries.
+    failures: HashMap<GrainId, Failures<Instant>>,
+    /// The generation the next activation gets.
+    next_generation: u64,
+}
+
+/// The activations of grain type `G` on one host.
+pub(crate) struct Arena<G: Grain> {
+    /// The host, for references to grains of other types.
+    host: Weak<Host>,
+    /// Time and spawning.
+    runtime: RuntimeRef,
+    /// Where Grain State is read and committed.
+    storage: Arc<dyn GrainStorage>,
+    /// Idle timeout and quarantine policy.
+    config: Config,
+    /// Every activation's bookkeeping.
+    inner: Mutex<Inner<G>>,
+}
+
+impl<G: Grain> Arena<G> {
+    /// An empty arena belonging to `host`.
+    pub(crate) fn new(
+        host: Weak<Host>,
+        runtime: RuntimeRef,
+        storage: Arc<dyn GrainStorage>,
+        config: Config,
+    ) -> Self {
+        Self {
+            host,
+            runtime,
+            storage,
+            config,
+            inner: Mutex::new(Inner {
+                entries: HashMap::new(),
+                failures: HashMap::new(),
+                next_generation: 0,
+            }),
+        }
+    }
+
+    /// The host this arena belongs to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host was dropped while one of its grains still runs.
+    pub(crate) fn host(&self) -> Arc<Host> {
+        self.host
+            .upgrade()
+            .expect("host dropped while its grains run")
+    }
+
+    /// Where Grain State is read and committed.
+    pub(crate) fn storage(&self) -> &dyn GrainStorage {
+        &*self.storage
+    }
+
+    /// Time and spawning.
+    pub(crate) fn runtime(&self) -> &RuntimeRef {
+        &self.runtime
+    }
+
+    /// Queue a call to `id`, activating the grain if needed.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Quarantined`] while the grain is quarantined; [`CallError::Deadlock`]
+    /// when `chain` re-enters the grain in a way that would wait on itself.
+    pub(crate) fn send(
+        self: &Arc<Self>,
+        id: GrainId,
+        request: G::Request,
+        chain: CallChain,
+    ) -> Result<(), CallError> {
+        let now = self.runtime.now();
+        let mut inner = lock(&self.inner);
+        if inner
+            .failures
+            .get(&id)
+            .is_some_and(|f| f.is_quarantined(now))
+        {
+            return Err(CallError::Quarantined);
+        }
+
+        let entry = Self::entry(&mut inner, &id, now);
+        if chain.contains(&id)
+            && reentry_deadlocks(G::kind(&request), entry.gate, entry.exclusive_queued())
+        {
+            return Err(CallError::Deadlock);
+        }
+
+        entry.last_call = now;
+        self.enqueue(entry, id, Envelope::Call { request, chain });
+
+        Ok(())
+    }
+
+    /// The entry of `id`, created if the grain has no activation.
+    fn entry<'a>(inner: &'a mut Inner<G>, id: &GrainId, now: Instant) -> &'a mut Entry<G> {
+        let generation = inner.next_generation;
+        let entry = inner.entries.entry(id.clone()).or_insert_with(|| Entry {
+            generation,
+            queue: VecDeque::new(),
+            gate: TurnGate::default(),
+            scheduled: false,
+            body: None,
+            last_call: now,
+            wake: Arc::new(Notify::new()),
+            timers: HashSet::new(),
+        });
+        if entry.generation == generation {
+            inner.next_generation += 1;
+        }
+
+        entry
+    }
+
+    /// Append `envelope` to the queue of `entry` and make sure a task will see it.
+    fn enqueue(self: &Arc<Self>, entry: &mut Entry<G>, id: GrainId, envelope: Envelope<G>) {
+        entry.queue.push_back(envelope);
+        if entry.scheduled {
+            entry.wake.notify_one();
+        } else {
+            entry.scheduled = true;
+            self.runtime
+                .spawn(Box::pin(activation::run(Arc::clone(self), id)));
+        }
+    }
+
+    /// Register the timer `name` of the current activation of `id`.
+    pub(crate) fn register_timer(
+        self: &Arc<Self>,
+        id: &GrainId,
+        name: &'static str,
+        period: Duration,
+    ) {
+        let generation = {
+            let mut inner = lock(&self.inner);
+            let Some(entry) = inner.entries.get_mut(id) else {
+                return;
+            };
+            if !entry.timers.insert(name) {
+                return;
+            }
+
+            entry.generation
+        };
+
+        let (arena, id, runtime) = (Arc::downgrade(self), id.clone(), self.runtime.clone());
+        self.runtime.spawn(Box::pin(async move {
+            loop {
+                runtime.sleep(period).await;
+                let Some(arena) = arena.upgrade() else { break };
+                if !arena.fire_timer(&id, generation, name) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Stop the timer `name` of the current activation of `id`.
+    pub(crate) fn unregister_timer(&self, id: &GrainId, name: &'static str) {
+        if let Some(entry) = lock(&self.inner).entries.get_mut(id) {
+            entry.timers.remove(name);
+        }
+    }
+
+    /// Queue a timer turn if activation `generation` of `id` still has the timer `name`.
+    ///
+    /// Returns `false` when the timer is gone and its loop should end.
+    fn fire_timer(self: &Arc<Self>, id: &GrainId, generation: u64, name: &'static str) -> bool {
+        let mut inner = lock(&self.inner);
+        let Some(entry) = inner.entries.get_mut(id) else {
+            return false;
+        };
+        if entry.generation != generation || !entry.timers.contains(name) {
+            return false;
+        }
+
+        self.enqueue(entry, id.clone(), Envelope::Timer(name));
+
+        true
+    }
+
+    /// Deactivate every parked activation whose last call is at least the idle timeout
+    /// before `now`. Returns how many were deactivated.
+    pub(crate) fn deactivate_idle(&self, now: Instant) -> usize {
+        let timeout = self.config.idle_timeout;
+        let mut inner = lock(&self.inner);
+        let before = inner.entries.len();
+        inner
+            .entries
+            .retain(|_, entry| !(entry.is_quiet() && now - entry.last_call >= timeout));
+
+        before - inner.entries.len()
+    }
+
+    /// How many activations exist, parked or running.
+    pub(crate) fn activation_count(&self) -> usize {
+        lock(&self.inner).entries.len()
+    }
+
+    /// Deactivate idle activations every quarter of the idle timeout, for as long as the
+    /// arena exists.
+    pub(crate) fn start_sweeper(self: &Arc<Self>) {
+        let (arena, runtime) = (Arc::downgrade(self), self.runtime.clone());
+        let period = self.config.idle_timeout / 4;
+        self.runtime.spawn(Box::pin(async move {
+            loop {
+                runtime.sleep(period).await;
+                let Some(arena) = arena.upgrade() else { break };
+                let deactivated = arena.deactivate_idle(runtime.now());
+                if deactivated > 0 {
+                    tracing::debug!(grain_type = G::TYPE_ID.0, deactivated, "idle sweep");
+                }
+            }
+        }));
+    }
+
+    /// Take the parked body of `id` and the activation's wake signal, as its task starts.
+    pub(crate) fn claim(&self, id: &GrainId) -> (Option<Arc<Body<G>>>, Arc<Notify>) {
+        let mut inner = lock(&self.inner);
+        let entry = inner
+            .entries
+            .get_mut(id)
+            .expect("a task runs only for an entry");
+
+        (entry.body.take(), Arc::clone(&entry.wake))
+    }
+
+    /// Admit the next turns of `id`, or park: return `body` to the arena and unschedule.
+    pub(crate) fn next(&self, id: &GrainId, body: &mut Option<Arc<Body<G>>>) -> Next<G> {
+        let mut inner = lock(&self.inner);
+        let entry = inner
+            .entries
+            .get_mut(id)
+            .expect("a task runs only for an entry");
+        let Some(head) = entry.queue.front() else {
+            entry.body = body.take();
+            entry.scheduled = false;
+            return Next::Parked;
+        };
+
+        let started = entry.gate.try_start(head.kind());
+        assert!(started, "the task asks for turns only when none runs");
+        let first = entry.queue.pop_front().expect("head exists");
+        if first.kind() == TurnKind::Exclusive {
+            return Next::Exclusive(first);
+        }
+
+        let mut shared = vec![first];
+        shared.extend(admit_shared(entry));
+
+        Next::Shared(shared)
+    }
+
+    /// Record that `finished` shared turns of `id` ended, and admit the shared turns now at
+    /// the head of its queue.
+    pub(crate) fn finish_shared(&self, id: &GrainId, finished: usize) -> Vec<Envelope<G>> {
+        let mut inner = lock(&self.inner);
+        let entry = inner
+            .entries
+            .get_mut(id)
+            .expect("a task runs only for an entry");
+        for _ in 0..finished {
+            entry.gate.finish(TurnKind::Shared);
+        }
+
+        admit_shared(entry)
+    }
+
+    /// Record that the exclusive turn of `id` ended.
+    pub(crate) fn finish_exclusive(&self, id: &GrainId) {
+        let mut inner = lock(&self.inner);
+        let entry = inner
+            .entries
+            .get_mut(id)
+            .expect("a task runs only for an entry");
+        entry.gate.finish(TurnKind::Exclusive);
+    }
+
+    /// Clear the failure record of `id` after it activated.
+    pub(crate) fn activation_succeeded(&self, id: &GrainId) {
+        lock(&self.inner).failures.remove(id);
+    }
+
+    /// Remove the activation of `id` after it failed to activate, and count the failure
+    /// towards quarantine. Its queued calls are dropped, which their callers see as
+    /// [`CallError::Poisoned`].
+    pub(crate) fn fail_activation(&self, id: &GrainId) {
+        let now = self.runtime.now();
+        let mut inner = lock(&self.inner);
+        let entry = inner.entries.remove(id);
+        let failures = inner.failures.entry(id.clone()).or_default();
+        failures.record_failure(now, &self.config.quarantine);
+        tracing::warn!(grain = %id, failures = failures.consecutive(), "activation failed");
+        drop(inner);
+
+        drop(entry);
+    }
+}
+
+/// Start the shared turns at the head of `entry`'s queue, up to the first exclusive one.
+fn admit_shared<G: Grain>(entry: &mut Entry<G>) -> Vec<Envelope<G>> {
+    let mut admitted = Vec::new();
+    while entry
+        .queue
+        .front()
+        .is_some_and(|head| head.kind() == TurnKind::Shared)
+        && entry.gate.try_start(TurnKind::Shared)
+    {
+        admitted.push(entry.queue.pop_front().expect("head exists"));
+    }
+
+    admitted
+}

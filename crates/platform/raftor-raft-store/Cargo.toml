@@ -16,3 +16,6 @@ tracing = "0.1.40"
 openraft-memstore = "0.10.2"
 proptest = "1.9"
 tempfile = "3.4.0"
+
+# Predates the workspace lints; opts in when reworked.
+[lints]

@@ -1,0 +1,220 @@
+//! Orleans-style virtual actors for Rust.
+//!
+//! A grain is addressed by its id, activated on its first call and deactivated when idle.
+//! Its methods run as turns: `&mut self` methods as exclusive turns, `&self` methods as shared
+//! turns that may overlap each other (ADR 0005). State changes are staged and committed at
+//! the end of the turn, and the reply is held until that commit succeeds (ADRs 0004, 0006).
+//!
+//! # Examples
+//!
+//! ```
+//! use raftor::{ExclusiveContext, Node, SharedContext};
+//!
+//! #[derive(Default, raftor::Message)]
+//! pub struct CounterState {
+//!     #[id(1)]
+//!     count: u64,
+//! }
+//!
+//! #[derive(Default)]
+//! pub struct Counter;
+//!
+//! #[raftor::grain(type_id = 1, state = CounterState)]
+//! impl Counter {
+//!     #[method(id = 1)]
+//!     fn add(&mut self, ctx: &mut ExclusiveContext<'_, Self>, n: u64) -> u64 {
+//!         ctx.state_mut().count += n;
+//!         ctx.state().count
+//!     }
+//!
+//!     #[method(id = 2)]
+//!     fn get(&self, ctx: &SharedContext<'_, Self>) -> u64 {
+//!         ctx.state().count
+//!     }
+//! }
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! let node = Node::builder().grain::<Counter>().build();
+//! let counter: CounterRef = node.get(7);
+//!
+//! assert_eq!(counter.add(2).await, Ok(2));
+//! assert_eq!(counter.get().await, Ok(2));
+//! # }
+//! ```
+//!
+//! # `#[grain]`
+//!
+//! `#[raftor::grain(type_id = n, interface = n, version = n, state = Type, parallel)]` goes
+//! on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
+//! defaults to `type_id`, `version` to 1 and `state` to `()`.
+//!
+//! Every function below may be `fn` or `async fn`; a turn that awaits nothing need not be
+//! `async`.
+//!
+//! - `#[method(id = n)] fn name(&mut self | &self, ctx, args…) -> T` is callable
+//!   through the generated `<Name>Ref` proxy, which returns `Result<T, CallError>`. A method
+//!   returning `Result<T, E>` yields `Result<T, CallError<E>>` with `E` passed through as
+//!   [`CallError::Application`]. Exclusive methods take `&mut ExclusiveContext<'_, Self>`,
+//!   shared methods `&SharedContext<'_, Self>`. Arguments are owned and moved, never
+//!   serialized, on a local call.
+//! - `#[timer] fn name(&mut self, ctx, name: &'static str)` runs for every timer the
+//!   grain registered with [`ExclusiveContext::register_timer`].
+//! - `#[activate] fn name(&mut self, ctx) -> Result<(), String>` runs once the state is
+//!   loaded; an error or panic fails the activation.
+//! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
+//!   activation's task.
+//!
+//! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
+//! are `pub`, so argument, return and error types must be visible wherever the grain is.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+pub use raftor_activation::Config;
+pub use raftor_activation::ExclusiveContext;
+pub use raftor_activation::Host;
+pub use raftor_activation::MemoryStorage;
+pub use raftor_activation::Reference;
+pub use raftor_activation::SharedContext;
+pub use raftor_domain::BoxFuture;
+pub use raftor_domain::CallError;
+pub use raftor_domain::Epoch;
+pub use raftor_domain::Etag;
+pub use raftor_domain::GrainId;
+pub use raftor_domain::GrainKey;
+pub use raftor_domain::GrainStorage;
+pub use raftor_domain::GrainTypeId;
+pub use raftor_domain::StorageError;
+pub use raftor_domain::quarantine;
+pub use raftor_domain::storage::Stored;
+pub use raftor_macros::Message;
+pub use raftor_macros::grain;
+pub use raftor_rt::Runtime;
+pub use raftor_rt::RuntimeRef;
+pub use raftor_rt::SimRuntime;
+pub use raftor_rt::TokioRuntime;
+
+use raftor_activation::Grain;
+use raftor_activation::HostBuilder;
+
+/// One Raftor node: hosts every registered grain type's activations.
+#[derive(Clone)]
+pub struct Node {
+    /// The activations.
+    host: Arc<Host>,
+}
+
+impl Node {
+    /// Start configuring a node.
+    #[must_use]
+    pub fn builder() -> NodeBuilder {
+        NodeBuilder::default()
+    }
+
+    /// A reference to the grain with key `key` of the proxy's grain type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the grain type was not registered with [`NodeBuilder::grain`].
+    #[must_use]
+    pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
+        self.host.get(key)
+    }
+
+    /// How many activations exist on this node.
+    #[must_use]
+    pub fn activation_count(&self) -> usize {
+        self.host.activation_count()
+    }
+}
+
+/// A step of the builder: register one grain type with the host.
+type Registration = Box<dyn FnOnce(HostBuilder) -> HostBuilder>;
+
+/// Configures and builds a [`Node`].
+#[derive(Default)]
+pub struct NodeBuilder {
+    /// Time, spawning and randomness; [`TokioRuntime`] unless set.
+    runtime: Option<RuntimeRef>,
+    /// Grain State storage; [`MemoryStorage`] unless set.
+    storage: Option<Arc<dyn GrainStorage>>,
+    /// Idle timeout and quarantine policy.
+    config: Config,
+    /// Grain types to register, in order.
+    grains: Vec<Registration>,
+}
+
+impl NodeBuilder {
+    /// Run on `runtime` instead of [`TokioRuntime`]; tests and simulations pass a
+    /// [`SimRuntime`].
+    #[must_use]
+    pub fn runtime(mut self, runtime: RuntimeRef) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Keep Grain State in `storage` instead of a fresh [`MemoryStorage`].
+    #[must_use]
+    pub fn storage(mut self, storage: Arc<dyn GrainStorage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Replace the default idle timeout and quarantine policy.
+    #[must_use]
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Register grain type `G` (ADR 0008: explicit registration, no global registry).
+    #[must_use]
+    pub fn grain<G: Grain>(mut self) -> Self {
+        self.grains.push(Box::new(HostBuilder::grain::<G>));
+        self
+    }
+
+    /// Build the node. Must run inside a tokio runtime with the time driver enabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two registered grain types share a type id.
+    #[must_use]
+    pub fn build(self) -> Node {
+        let runtime = self
+            .runtime
+            .unwrap_or_else(|| Arc::new(TokioRuntime::new()));
+        let storage = self
+            .storage
+            .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
+        let builder = HostBuilder::new(runtime, storage).config(self.config);
+        let host = self
+            .grains
+            .into_iter()
+            .fold(builder, |builder, register| register(builder))
+            .build();
+
+        Node { host }
+    }
+}
+
+/// What generated code refers to. Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use raftor_activation::ExclusiveContext;
+    pub use raftor_activation::Grain;
+    pub use raftor_activation::GrainRef;
+    pub use raftor_activation::Reference;
+    pub use raftor_activation::Replier;
+    pub use raftor_activation::Reply;
+    pub use raftor_activation::SharedContext;
+    pub use raftor_activation::reply;
+    pub use raftor_codec as codec;
+    pub use raftor_domain::BoxFuture;
+    pub use raftor_domain::CallError;
+    pub use raftor_domain::GrainId;
+    pub use raftor_domain::GrainTypeId;
+    pub use raftor_domain::TurnKind;
+}

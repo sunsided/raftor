@@ -11,3 +11,6 @@ serde = ["openraft/serde"]
 [dependencies]
 openraft = { workspace = true, features = ["type-alias"] }
 tokio = { version = "1.0", default-features = false, features = ["sync"] }
+
+# Predates the workspace lints; opts in when reworked.
+[lints]

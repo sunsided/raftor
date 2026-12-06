@@ -1,0 +1,10 @@
+error[E0594]: cannot assign to `self.count`, which is behind a `&` reference
+  --> tests/ui/shared_turn_cannot_mutate_grain.rs:14:9
+   |
+14 |         self.count += 1;
+   |         ^^^^^^^^^^^^^^^ `self` is a `&` reference, so it cannot be written to
+   |
+help: consider changing this to be a mutable reference
+   |
+13 |     async fn sneaky(&mut self, _ctx: &SharedContext<'_, Self>) {
+   |                      +++

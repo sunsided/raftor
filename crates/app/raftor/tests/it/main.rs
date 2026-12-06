@@ -1,0 +1,12 @@
+//! Behaviour of the single-node grain runtime (ROADMAP step 1).
+
+#[path = "../../examples/account/grain.rs"]
+mod account;
+mod accounts;
+mod deadlock;
+mod gate;
+mod idle;
+mod poison;
+mod quarantine;
+mod support;
+mod turns;

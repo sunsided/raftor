@@ -1,0 +1,217 @@
+//! What a turn sees: its grain's id, its state, and handles to other grains.
+//!
+//! The two contexts are distinct types (ADR 0005, amended): only [`ExclusiveContext`] has
+//! [`ExclusiveContext::state_mut`], so a shared turn cannot stage a change.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use raftor_codec::Message;
+use raftor_domain::CallChain;
+use raftor_domain::CallError;
+use raftor_domain::Epoch;
+use raftor_domain::Etag;
+use raftor_domain::GrainId;
+use raftor_domain::GrainKey;
+
+use crate::Grain;
+use crate::Reference;
+use crate::arena::Arena;
+
+/// A grain's state as one turn sees it: the last committed value plus staged changes.
+pub(crate) struct Staged<S> {
+    /// The current value, including changes not yet committed.
+    value: S,
+    /// The version `value` was loaded from or last committed as; `None` before the first
+    /// write.
+    etag: Option<Etag>,
+    /// Whether `value` changed since the last commit.
+    dirty: bool,
+}
+
+impl<S: Message> Staged<S> {
+    /// State loaded from storage as `value`, stored as version `etag`.
+    pub(crate) fn new(value: S, etag: Option<Etag>) -> Self {
+        Self {
+            value,
+            etag,
+            dirty: false,
+        }
+    }
+
+    /// Write `value` if it changed, conditional on the version it was loaded as.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error; the caller must then poison the activation, since the
+    /// staged value no longer matches storage.
+    pub(crate) async fn commit<G: Grain<State = S>>(
+        &mut self,
+        arena: &Arena<G>,
+        id: &GrainId,
+    ) -> Result<(), raftor_domain::StorageError> {
+        if !self.dirty {
+            return Ok(());
+        }
+
+        let etag = arena
+            .storage()
+            .write(id, self.value.encode(), self.etag, Epoch::ZERO)
+            .await?;
+        self.etag = Some(etag);
+        self.dirty = false;
+
+        Ok(())
+    }
+}
+
+/// Where a turn runs: its activation's arena, its grain, and the chain of waiting callers.
+pub(crate) struct TurnEnv<G: Grain> {
+    /// The arena of the grain's type.
+    pub(crate) arena: Arc<Arena<G>>,
+    /// The grain whose turn this is.
+    pub(crate) id: GrainId,
+    /// The grains waiting on this turn, not including this one.
+    pub(crate) chain: CallChain,
+}
+
+impl<G: Grain> TurnEnv<G> {
+    /// A reference to grain `key` of type `R::Grain`, whose calls carry this turn's chain.
+    fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
+        let chain = self.chain.extended(&self.id);
+
+        self.arena.host().get_in_chain(key.into(), chain)
+    }
+}
+
+/// The context of an exclusive turn: read and stage state, persist early, call other grains.
+pub struct ExclusiveContext<'a, G: Grain> {
+    /// The turn's surroundings.
+    env: TurnEnv<G>,
+    /// The activation's state; changes stay staged until the commit point.
+    staged: &'a mut Staged<G::State>,
+    /// Whether a commit inside the turn failed, so that the activation must be poisoned.
+    failed_commit: bool,
+}
+
+impl<'a, G: Grain> ExclusiveContext<'a, G> {
+    /// The context of an exclusive turn in `env` over `staged`.
+    pub(crate) fn new(env: TurnEnv<G>, staged: &'a mut Staged<G::State>) -> Self {
+        Self {
+            env,
+            staged,
+            failed_commit: false,
+        }
+    }
+
+    /// The grain this turn runs for.
+    #[must_use]
+    pub fn id(&self) -> &GrainId {
+        &self.env.id
+    }
+
+    /// The grain's state, with this turn's staged changes.
+    #[must_use]
+    pub fn state(&self) -> &G::State {
+        &self.staged.value
+    }
+
+    /// Change the grain's state. The change is committed at the end of the turn, or earlier
+    /// by [`ExclusiveContext::persist`].
+    pub fn state_mut(&mut self) -> &mut G::State {
+        self.staged.dirty = true;
+
+        &mut self.staged.value
+    }
+
+    /// Commit the staged state now instead of at the end of the turn, opening the output
+    /// gate for what the turn has produced so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError::Poisoned`] when the write fails. The activation is then poisoned
+    /// once the turn ends, and the turn's reply becomes `Poisoned` too.
+    pub async fn persist(&mut self) -> Result<(), CallError> {
+        let committed = self.staged.commit(&self.env.arena, &self.env.id).await;
+        if let Err(error) = committed {
+            tracing::warn!(grain = %self.env.id, %error, "commit failed");
+            self.failed_commit = true;
+            return Err(CallError::Poisoned);
+        }
+
+        Ok(())
+    }
+
+    /// A reference to grain `key` of type `R::Grain`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if that grain type is not registered with the host.
+    #[must_use]
+    pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
+        self.env.get(key)
+    }
+
+    /// Fire [`Grain::timer`] with `name` every `period`, as an exclusive turn, until the
+    /// activation is deactivated or the timer is unregistered.
+    ///
+    /// Timers do not keep the activation alive. Registering a name that is already
+    /// registered does nothing.
+    pub fn register_timer(&self, name: &'static str, period: Duration) {
+        self.env.arena.register_timer(&self.env.id, name, period);
+    }
+
+    /// Stop the timer `name`; it fires no more after the current turn.
+    pub fn unregister_timer(&self, name: &'static str) {
+        self.env.arena.unregister_timer(&self.env.id, name);
+    }
+
+    /// Commit at the end of the turn, unless a commit inside the turn already failed.
+    ///
+    /// Returns whether the turn's effects may be released.
+    pub(crate) async fn finish(&mut self) -> bool {
+        !self.failed_commit && self.persist().await.is_ok()
+    }
+}
+
+/// The context of a shared turn: read state and call other grains.
+pub struct SharedContext<'a, G: Grain> {
+    /// The turn's surroundings.
+    env: TurnEnv<G>,
+    /// The activation's committed state.
+    state: &'a G::State,
+}
+
+impl<'a, G: Grain> SharedContext<'a, G> {
+    /// The context of a shared turn in `env` reading `state`.
+    pub(crate) fn new(env: TurnEnv<G>, state: &'a G::State) -> Self {
+        Self { env, state }
+    }
+
+    /// The grain this turn runs for.
+    #[must_use]
+    pub fn id(&self) -> &GrainId {
+        &self.env.id
+    }
+
+    /// The grain's state.
+    #[must_use]
+    pub fn state(&self) -> &G::State {
+        self.state
+    }
+
+    /// A reference to grain `key` of type `R::Grain`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if that grain type is not registered with the host.
+    #[must_use]
+    pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
+        self.env.get(key)
+    }
+}
+
+/// The value of a [`Staged`] state, for code that reads it outside a turn.
+pub(crate) fn staged_value<S>(staged: &Staged<S>) -> &S {
+    &staged.value
+}

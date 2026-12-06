@@ -1,0 +1,11 @@
+error[E0599]: no method named `state_mut` found for reference `&SharedContext<'_, Counter>` in the current scope
+  --> tests/ui/shared_turn_cannot_stage_state.rs:19:13
+   |
+19 |         ctx.state_mut().count += 1;
+   |             ^^^^^^^^^
+   |
+help: there is a method `state` with a similar name
+   |
+19 -         ctx.state_mut().count += 1;
+19 +         ctx.state().count += 1;
+   |

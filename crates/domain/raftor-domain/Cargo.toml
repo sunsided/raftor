@@ -1,0 +1,11 @@
+[package]
+name = "raftor-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raftor's domain rules: ids, call errors, turn and gate rules, the storage contract"
+
+[dependencies]
+
+[lints]
+workspace = true

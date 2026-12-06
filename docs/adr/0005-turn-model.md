@@ -41,3 +41,11 @@ activation that is in a shared turn.
 - 2026-12-04: Grain timers run as exclusive turns and never overlap other turns of the
   activation (Orleans 8 made non-interleaving timers the default for the same reason). A
   timer can be declared shared explicitly.
+- 2026-12-06: Grain types must be `Sync` as well as `Send`, including default (non-parallel)
+  grains. A shared turn's future holds `&Self` across `.await`, and that future is polled by
+  the activation's task, which tokio may move between threads, so `&Self: Send` is needed,
+  which means `Self: Sync`. Interleaving on one task without `Sync` would need a `!Send`
+  local task per activation. `#[grain(parallel)]` therefore differs only in running shared
+  turns as separate tasks. Exclusion is enforced by the activation task (it starts no other
+  turn while an exclusive one runs) and by `Arc::get_mut`. The `TurnGate` in `raftor-domain`
+  also tells the deadlock check what is running.

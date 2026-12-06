@@ -1,0 +1,71 @@
+//! What a grain call can fail with (ADR 0008).
+
+use std::convert::Infallible;
+use std::fmt;
+
+/// The error of a grain call: the method's own error `E`, or a runtime failure.
+///
+/// Callers can always tell an application error ([`CallError::Application`]) from an
+/// infrastructure error (every other variant). Methods without an error type use the default
+/// `E = Infallible`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallError<E = Infallible> {
+    /// The method ran and returned `Err(E)`. This is an ordinary reply; it does not poison.
+    Application(E),
+    /// The call would wait on a turn that is itself waiting on this call (ADR 0005).
+    Deadlock,
+    /// The call's deadline passed before a reply arrived.
+    Timeout,
+    /// The caller cancelled the call.
+    Cancelled,
+    /// The grain's shard is moving or has no owner; retrying later may succeed.
+    Unavailable,
+    /// The target does not serve the interface version the call was made for.
+    VersionMismatch,
+    /// The turn panicked or its commit failed; the activation was discarded (ADR 0006).
+    Poisoned,
+    /// The grain failed to activate repeatedly and is refused until its back-off ends.
+    Quarantined,
+    /// The target refused the call because it is overloaded.
+    Overloaded,
+    /// The message could not be delivered; the text says why.
+    Transport(String),
+}
+
+impl CallError<Infallible> {
+    /// Turn an infrastructure-only error into the error of a method with error type `E`.
+    #[must_use]
+    pub fn widen<E>(self) -> CallError<E> {
+        match self {
+            Self::Application(never) => match never {},
+            Self::Deadlock => CallError::Deadlock,
+            Self::Timeout => CallError::Timeout,
+            Self::Cancelled => CallError::Cancelled,
+            Self::Unavailable => CallError::Unavailable,
+            Self::VersionMismatch => CallError::VersionMismatch,
+            Self::Poisoned => CallError::Poisoned,
+            Self::Quarantined => CallError::Quarantined,
+            Self::Overloaded => CallError::Overloaded,
+            Self::Transport(reason) => CallError::Transport(reason),
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for CallError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Application(error) => write!(f, "{error}"),
+            Self::Deadlock => f.write_str("call cycle into a busy activation"),
+            Self::Timeout => f.write_str("call deadline passed"),
+            Self::Cancelled => f.write_str("call cancelled"),
+            Self::Unavailable => f.write_str("grain unavailable"),
+            Self::VersionMismatch => f.write_str("interface version not served"),
+            Self::Poisoned => f.write_str("activation poisoned"),
+            Self::Quarantined => f.write_str("grain quarantined"),
+            Self::Overloaded => f.write_str("target overloaded"),
+            Self::Transport(reason) => write!(f, "transport: {reason}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for CallError<E> {}
