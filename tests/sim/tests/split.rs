@@ -1,6 +1,6 @@
-//! Split by admin command against the real control plane (E5.4): a shard split in place
-//! keeps its owner, both halves carry the new Epoch, and calls to grains in either half
-//! succeed while their activations keep running (AC-5).
+//! Split by admin command against the real control plane (E5.4). A shard split in place
+//! keeps its owner, and both halves get the new Epoch. Calls to grains in either half
+//! succeed, and their activations stay active (AC-5).
 
 use std::time::Duration;
 

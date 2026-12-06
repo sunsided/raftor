@@ -113,6 +113,19 @@ impl<C: ControlConfig> RaftControlNode<C> {
     }
 }
 
+/// The error for `action`, which only the leader may take, refused with `refused`: it names
+/// the leader's address when this node knows it, so the caller can retry there.
+fn not_leading(action: &str, refused: &Admission) -> io::Error {
+    match refused {
+        Admission::NotLeader {
+            leader: Some(leader),
+        } => io::Error::other(format!(
+            "not the leader, cannot {action}; the leader is at {leader}"
+        )),
+        _ => io::Error::other(format!("not the leader, cannot {action}")),
+    }
+}
+
 /// [`Admission::NotLeader`] for a write that must go to the leader; the error otherwise.
 fn not_leader<C: ControlConfig>(error: RaftError<C, ClientWriteError<C>>) -> io::Result<Admission> {
     match error.forward_to_leader() {
@@ -241,9 +254,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         Box::pin(async move {
             match self.propose(Command::Dead { node }, None).await? {
                 Ok(()) => Ok(()),
-                Err(_) => Err(io::Error::other(
-                    "lost leadership while declaring a node dead",
-                )),
+                Err(refused) => Err(not_leading("declare a node dead", &refused)),
             }
         })
     }
@@ -252,7 +263,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         Box::pin(async move {
             match self.propose(Command::Assign { shard, owner }, None).await? {
                 Ok(()) => Ok(()),
-                Err(_) => Err(io::Error::other("not the leader, cannot assign a shard")),
+                Err(refused) => Err(not_leading("assign a shard", &refused)),
             }
         })
     }
@@ -261,7 +272,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         Box::pin(async move {
             match self.propose(Command::Split { shard }, None).await? {
                 Ok(()) => Ok(()),
-                Err(_) => Err(io::Error::other("not the leader, cannot split a shard")),
+                Err(refused) => Err(not_leading("split a shard", &refused)),
             }
         })
     }
@@ -273,7 +284,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
                 .await?
             {
                 Ok(()) => Ok(()),
-                Err(_) => Err(io::Error::other("not the leader, cannot begin a Handoff")),
+                Err(refused) => Err(not_leading("begin a Handoff", &refused)),
             }
         })
     }
@@ -286,9 +297,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
                 .await?
             {
                 Ok(()) => Ok(()),
-                Err(_) => Err(io::Error::other(
-                    "not the leader, cannot complete a Handoff",
-                )),
+                Err(refused) => Err(not_leading("complete a Handoff", &refused)),
             }
         })
     }

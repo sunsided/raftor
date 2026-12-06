@@ -1,0 +1,18 @@
+[package]
+name = "raftor-balancing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's count-based shard balancing: the leader evens out shard counts, one Handoff at a time"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+raftor-domain.workspace = true
+raftor-rt.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
