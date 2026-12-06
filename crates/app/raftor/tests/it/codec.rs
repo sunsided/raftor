@@ -74,6 +74,22 @@ fn enum_fields_round_trip() {
     );
 }
 
+/// A variant whose fields all hold their default is still written, so `Some` of it does not
+/// read back as `None`.
+#[test]
+fn all_default_variant_is_not_none() {
+    let outcome = Outcome {
+        error: Some(TransferError::InsufficientFunds {
+            balance: 0,
+            needed: 0,
+        }),
+        note: String::new(),
+    };
+
+    assert_ne!(outcome.encode(), Vec::<u8>::new());
+    assert_eq!(Outcome::decode(&outcome.encode()), Ok(outcome));
+}
+
 /// A variant id the reader does not know is an error, not a silent default.
 #[test]
 fn unknown_variant_fails() {
