@@ -43,9 +43,9 @@ are not recalled; that is the caller's concern (idempotency).
 - 2026-12-06: Cancellation as built. Every call gets a deadline `Config::call_timeout`
   (default 30 s, as Orleans' response timeout) after it is made, and a `CancellationToken`
   that fires at the deadline or when the caller drops the call's future. The caller then
-  gets `CallError::Timeout`. A call that ends before its turn starts is dropped from the queue; it neither
-  runs nor activates the grain.
-  Shared turns are dropped when the token fires. Exclusive turns see the token through
+  gets `CallError::Timeout`. A call that ends before its turn starts is dropped from the
+  queue; it neither runs nor activates the grain. Shared turns are dropped when the token
+  fires. Exclusive turns see the token through
   `ctx.cancellation()` and are dropped and poisoned `Config::cancel_grace` (default 5 s)
   later. The grace period is per host, not yet per grain type. The commit at the end of a
   turn is never dropped. Timer turns and the activation hook have no deadline.
