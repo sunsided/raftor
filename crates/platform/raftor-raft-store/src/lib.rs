@@ -9,6 +9,10 @@
 //! [`FjallLogStore`] keeps Raft log entries in the `logs` keyspace of a [`fjall::Database`],
 //! keyed by the big-endian log index, and the vote, the committed log id and the last purged
 //! log id in the `meta` keyspace.
+//!
+//! Every stored value is one [`FORMAT_VERSION`] byte followed by its postcard encoding
+//! (ADR 0008). The byte makes a value in another encoding, such as JSON from an earlier
+//! build, or a corrupt value, fail with `InvalidData` instead of decoding into the wrong data.
 
 #![forbid(unsafe_code)]
 #![deny(unused_crate_dependencies)]
@@ -394,6 +398,13 @@ mod meta {
     }
 }
 
+/// The first byte of every stored value: the version of the encoding that follows it.
+///
+/// Version 1 is postcard. If the encoding of a stored value ever changes: raise this, keep a
+/// decoder for every older version that a deployed node may have written, and amend ADR 0008.
+/// Today only version 1 decodes.
+pub const FORMAT_VERSION: u8 = 1;
+
 /// Encode a log index as a key: big-endian, so that the key order is the index order.
 fn index_key(index: u64) -> [u8; 8] {
     index.to_be_bytes()
@@ -407,20 +418,42 @@ fn key_index(key: &[u8]) -> Result<u64, io::Error> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-/// Encode `value` for storage.
+/// Encode `value` for storage: [`FORMAT_VERSION`], then its postcard encoding.
 fn serialize<T>(value: &T) -> Result<Vec<u8>, io::Error>
 where
     T: Serialize,
 {
-    serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    postcard::to_extend(value, vec![FORMAT_VERSION])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Decode a value written by [`serialize`].
+///
+/// Fails with `InvalidData` if the value is empty, if its version is not [`FORMAT_VERSION`],
+/// if the body is not a valid postcard value, or if bytes follow that value.
 fn deserialize<T>(bytes: &[u8]) -> Result<T, io::Error>
 where
     T: DeserializeOwned,
 {
-    serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let Some((&version, body)) = bytes.split_first() else {
+        return Err(invalid_data("empty stored value".to_owned()));
+    };
+    if version != FORMAT_VERSION {
+        return Err(invalid_data(format!(
+            "stored value has format version {version}, expected {FORMAT_VERSION}"
+        )));
+    }
+
+    let (value, rest) = postcard::take_from_bytes(body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !rest.is_empty() {
+        return Err(invalid_data(format!(
+            "{} unexpected bytes after the postcard value of a stored value",
+            rest.len()
+        )));
+    }
+
+    Ok(value)
 }
 
 /// An [`io::Error`] for stored data that does not decode or breaks an invariant.

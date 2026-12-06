@@ -13,8 +13,8 @@ publish = false
 openraft = { workspace = true, features = ["serde", "type-alias"] }
 fjall = "3.1.13"
 serde = "1.0.114"
-serde_json = "1.0.57"
 tracing = "0.1.40"
+postcard.workspace = true
 
 [dev-dependencies]
 openraft-memstore = "0.10.2"

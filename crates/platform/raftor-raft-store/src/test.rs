@@ -8,6 +8,7 @@ use std::sync::Arc;
 use openraft::RaftLogReader;
 use openraft::StorageError;
 use openraft::Vote;
+use openraft::alias::LogIdOf;
 use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::storage::RaftLogStorage;
@@ -111,4 +112,39 @@ fn test_reopen_reads_back_vote_and_logs() {
             );
         }
     });
+}
+
+#[test]
+fn stored_values_carry_the_format_version() {
+    let log_id = log_id::<TypeConfig>(3, 1, 7);
+
+    let bytes = crate::serialize(&log_id).unwrap();
+    assert_eq!(bytes.first(), Some(&crate::FORMAT_VERSION));
+    assert_eq!(
+        crate::deserialize::<LogIdOf<TypeConfig>>(&bytes).unwrap(),
+        log_id
+    );
+
+    let mut other_version = bytes.clone();
+    other_version[0] = crate::FORMAT_VERSION.wrapping_add(1);
+    let err = crate::deserialize::<LogIdOf<TypeConfig>>(&other_version).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let mut trailing = bytes;
+    trailing.push(0);
+    let err = crate::deserialize::<LogIdOf<TypeConfig>>(&trailing).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let err = crate::deserialize::<LogIdOf<TypeConfig>>(&[]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // The right version byte in front of a body that is not postcard, such as JSON.
+    let mut json = vec![crate::FORMAT_VERSION];
+    json.extend_from_slice(br#"{"leader_id":{"term":3,"node_id":1},"index":7}"#);
+    let err = crate::deserialize::<LogIdOf<TypeConfig>>(&json).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let err =
+        crate::deserialize::<LogIdOf<TypeConfig>>(&[crate::FORMAT_VERSION, 0xFF]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }

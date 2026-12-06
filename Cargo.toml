@@ -30,6 +30,7 @@ repository = "https://github.com/sunsided/raftor"
 [workspace.dependencies]
 openraft = "0.10.2"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 proptest = "1.9"
 tokio = { version = "1.47", default-features = false }
 tracing = "0.1.40"
