@@ -81,11 +81,12 @@ _Avoid_: Ungated grain
 A grain whose calls never leave the node, so its arguments are never encoded.
 
 **Timer**:
-A recurring call that an activation makes to itself. It ends with the activation.
+A call that an activation makes to itself at a fixed interval. It ends with the activation.
 _Avoid_: Reminder
 
 **Reminder** _(planned)_:
-A durable, recurring call to a grain. It survives Deactivation, node restarts and Handoffs,
+A durable call to a grain that repeats at a fixed interval. It survives Deactivation, node
+restarts and Handoffs,
 and fires at least once.
 _Avoid_: Timer, scheduled job
 
@@ -319,8 +320,8 @@ _Avoid_: Rebalance (for a single move)
 ### Network
 
 **Transport**:
-The way nodes exchange calls and Control Plane messages. Today it is in-memory; TCP is
-_(planned)_.
+The way nodes exchange calls and Control Plane messages. Today it is in-memory. A TCP
+transport comes with ROADMAP step 6.
 
 **Traffic Kind** _(planned)_:
 The class of a connection: Control Plane traffic or grain traffic. Each kind uses its own
