@@ -100,6 +100,8 @@ mod routing {
             let router = router.clone();
             async move { router.refresh(&grain(), 3).await }
         });
+        // The paused clock advances only once every task is idle, so the refresh has run up
+        // to its wait by the time this sleep returns.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             !refreshed.is_finished(),
