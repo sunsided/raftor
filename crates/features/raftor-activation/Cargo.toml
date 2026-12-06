@@ -22,7 +22,7 @@ tracing.workspace = true
 # interleavings. A cfg rather than a feature, so `--all-features` builds stay untouched.
 # Test-only: never set it in a build that serves traffic.
 [target.'cfg(shuttle)'.dependencies]
-shuttle = "0.8.1"
+shuttle = "0.9.10"
 
 [lints]
 workspace = true
