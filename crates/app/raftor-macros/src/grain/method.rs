@@ -266,12 +266,15 @@ fn result_arguments(ty: &Type) -> Option<(&Type, &Type)> {
     let PathArguments::AngleBracketed(args) = &last.arguments else {
         return None;
     };
-    if last.ident != "Result" || args.args.len() != 2 {
+    if last.ident != "Result" {
         return None;
     }
 
-    match (&args.args[0], &args.args[1]) {
-        (GenericArgument::Type(ok), GenericArgument::Type(err)) => Some((ok, err)),
+    let mut generics = args.args.iter();
+    match (generics.next(), generics.next(), generics.next()) {
+        (Some(GenericArgument::Type(ok)), Some(GenericArgument::Type(err)), None) => {
+            Some((ok, err))
+        }
         _ => None,
     }
 }

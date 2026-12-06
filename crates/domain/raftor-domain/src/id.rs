@@ -41,7 +41,7 @@ impl GrainKey {
         reason = "infallible; FromStr would force an error type"
     )]
     pub fn from_str(key: &str) -> Self {
-        let mut bytes = Vec::with_capacity(1 + key.len());
+        let mut bytes = Vec::with_capacity(key.len().saturating_add(1));
         bytes.push(TAG_STR);
         bytes.extend_from_slice(key.as_bytes());
 
@@ -76,10 +76,10 @@ impl fmt::Debug for GrainKey {
 impl fmt::Display for GrainKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.split_first() {
-            Some((&TAG_U64, rest)) if rest.len() == 8 => {
-                let bytes: [u8; 8] = rest.try_into().expect("length checked");
-                write!(f, "{}", u64::from_be_bytes(bytes))
-            }
+            Some((&TAG_U64, rest)) => match <[u8; 8]>::try_from(rest) {
+                Ok(bytes) => write!(f, "{}", u64::from_be_bytes(bytes)),
+                Err(_) => write!(f, "{:02x?}", self.0),
+            },
             Some((&TAG_STR, rest)) => write!(f, "{:?}", String::from_utf8_lossy(rest)),
             _ => write!(f, "{:02x?}", self.0),
         }

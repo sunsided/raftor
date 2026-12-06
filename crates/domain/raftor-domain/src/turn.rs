@@ -45,10 +45,19 @@ impl TurnGate {
     ///
     /// Returns whether it started. A shared turn starts unless an exclusive turn runs; an
     /// exclusive turn starts only when nothing runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `usize::MAX` shared turns already run, which memory rules out.
     pub fn try_start(&mut self, head: TurnKind) -> bool {
         match head {
             TurnKind::Exclusive if self.is_idle() => self.exclusive = true,
-            TurnKind::Shared if !self.exclusive => self.shared += 1,
+            TurnKind::Shared if !self.exclusive => {
+                self.shared = self
+                    .shared
+                    .checked_add(1)
+                    .expect("fewer than usize::MAX shared turns run at once");
+            }
             _ => return false,
         }
 
@@ -67,8 +76,10 @@ impl TurnGate {
                 self.exclusive = false;
             }
             TurnKind::Shared => {
-                assert!(self.shared > 0, "finished a shared turn that never ran");
-                self.shared -= 1;
+                self.shared = self
+                    .shared
+                    .checked_sub(1)
+                    .expect("finished a shared turn that never ran");
             }
         }
     }

@@ -124,7 +124,9 @@ pub fn check_write(
 
     Ok(Etag {
         epoch,
-        version: stored.map_or(1, |etag| etag.version + 1),
+        // A version counts the writes of one grain; 2^64 writes do not happen, and a wrap
+        // would still differ from the stored version, so the write stays fenced.
+        version: stored.map_or(1, |etag| etag.version.wrapping_add(1)),
     })
 }
 

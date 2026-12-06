@@ -76,7 +76,7 @@ macro_rules! signed {
 
             fn decode_value(input: &mut &[u8]) -> Result<Self, DecodeError> {
                 let raw = varint::read(input)?;
-                let wide = (raw >> 1).cast_signed() ^ -((raw & 1).cast_signed());
+                let wide = (raw >> 1).cast_signed() ^ (raw & 1).cast_signed().wrapping_neg();
 
                 Self::try_from(wide).map_err(|_| DecodeError::OutOfRange)
             }

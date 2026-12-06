@@ -64,9 +64,11 @@ fn check_impl(item: &ItemImpl) -> syn::Result<()> {
 /// The grain type's name, from `impl Name`.
 fn grain_name(item: &ItemImpl) -> syn::Result<syn::Ident> {
     match &*item.self_ty {
-        syn::Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
-            Ok(path.path.segments[0].ident.clone())
-        }
+        syn::Type::Path(path) if path.qself.is_none() => path
+            .path
+            .get_ident()
+            .cloned()
+            .ok_or_else(|| syn::Error::new(path.span(), "expected `impl GrainName`")),
         other => Err(syn::Error::new(other.span(), "expected `impl GrainName`")),
     }
 }

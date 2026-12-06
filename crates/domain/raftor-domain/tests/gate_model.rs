@@ -65,10 +65,11 @@ fn apply(gate: &mut TurnGate, model: &mut Model, step: Step) -> Result<(), TestC
                 model.running.push(kind);
             }
         }
-        Step::Finish(_) if model.running.is_empty() => {}
         Step::Finish(position) => {
-            let kind = model.running.remove(position % model.running.len());
-            gate.finish(kind);
+            // `None` when nothing runs: then there is nothing to finish.
+            if let Some(index) = position.checked_rem(model.running.len()) {
+                gate.finish(model.running.remove(index));
+            }
         }
     }
 

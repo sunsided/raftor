@@ -120,7 +120,7 @@ proptest! {
     /// Arbitrary bytes never panic the decoder.
     #[test]
     fn garbage_does_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
-        let _ = Everything::decode(&bytes);
+        drop(Everything::decode(&bytes));
     }
 }
 

@@ -173,6 +173,10 @@ impl Host {
     }
 
     /// A reference to grain `key` whose calls carry `chain`.
+    #[expect(
+        clippy::panic,
+        reason = "an unregistered grain type is a caller bug; `Node::get` documents the panic"
+    )]
     pub(crate) fn get_in_chain<R: Reference>(&self, key: GrainKey, chain: CallChain) -> R {
         let arena = self
             .arenas
