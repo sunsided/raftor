@@ -161,9 +161,10 @@ mod tests {
     fn wrong_wire_type_is_malformed() {
         // Field 1 as length-delimited, for a varint result.
         assert!(is_transport::<u64, Infallible>(&[0x0a, 0x01, 0x05]));
-        // Field 1 as varint, for a string and for the empty result.
+        // Field 1 as varint, for a string.
         assert!(is_transport::<String, Infallible>(&[0x08, 0x05]));
-        assert!(is_transport::<(), Infallible>(&[0x08, 0x05]));
+        // Field 1 holding a truncated key, for the empty result.
+        assert!(is_transport::<(), Infallible>(&[0x0a, 0x01, 0x80]));
         // Field 2 as varint, for the error.
         assert!(is_transport::<(), Infallible>(&[0x10, 0x05]));
     }
