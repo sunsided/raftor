@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Time, spawning and randomness behind one interface, for tokio and for simulation"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
 
 [dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }

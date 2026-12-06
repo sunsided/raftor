@@ -3,6 +3,8 @@ name = "raftor-memstore"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
 
 [features]
 default = ["serde"]

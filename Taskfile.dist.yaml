@@ -161,6 +161,14 @@ tasks:
       - cmd: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info {{.CLI_ARGS}}
         if: '[ "{{.NEXTEST}}" = "no" ]'
 
+  deny:
+    desc: Check advisories, licenses, bans and sources
+    preconditions:
+      - sh: cargo deny --version
+        msg: "cargo-deny not found - cargo install --locked cargo-deny"
+    cmds:
+      - cargo deny --all-features check
+
   bench:
     desc: "Run benchmarks (criterion flags after --: task bench -- --quick)"
     cmds:
@@ -175,6 +183,7 @@ tasks:
       - task: lint
       - task: doc
       - task: test
+      - task: deny
 
   clean:
     desc: Remove build output
