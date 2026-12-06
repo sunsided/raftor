@@ -97,5 +97,9 @@ async fn method_error_does_not_poison() {
         Err(CallError::Application("refused".to_owned()))
     );
 
-    assert_eq!(grain.bump().await, Ok((3, 2)), "activation was reloaded");
+    assert_eq!(
+        grain.bump().await,
+        Ok((3, 2)),
+        "activation survived with its in-memory fields"
+    );
 }
