@@ -14,7 +14,8 @@
 //!     voters --> tick
 //! ```
 //!
-//! A member silent for [`DEAD_AFTER`] is declared dead and loses its vote. The voters are
+//! A member silent for [`DEAD_AFTER`] is declared dead and loses its vote. A leaving member
+//! loses its vote at once, and is removed once it holds no shard. The voters are
 //! the leader, then the other responsive voters, then responsive learners by id, up to the
 //! configured count and always odd.
 
@@ -42,6 +43,8 @@ pub struct Plan {
     pub dead: Vec<NodeId>,
     /// The new voter set; `None` when the current one stays.
     pub voters: Option<BTreeSet<NodeId>>,
+    /// Leaving members to remove, by id: they hold no shard and no vote.
+    pub removed: Vec<NodeId>,
 }
 
 /// Keep the voter count and declare silent nodes dead, forever, while this node leads.
@@ -97,6 +100,13 @@ async fn carry_out(local: &dyn ControlNode, plan: Plan) {
     {
         tracing::debug!(%error, "changing the voters failed");
     }
+
+    for node in plan.removed {
+        match local.remove(node).await {
+            Ok(()) => tracing::info!(node = node.0, "leaving node removed"),
+            Err(error) => tracing::debug!(%error, node = node.0, "removing a node failed"),
+        }
+    }
 }
 
 /// What the leader of `view` changes, given the committed `state` and how long each other
@@ -111,9 +121,10 @@ pub fn plan(view: &LeaderView, state: &ControlState, silent: &BTreeMap<NodeId, D
         *node == view.leader || silent.get(node).is_some_and(|age| *age < DEAD_AFTER)
     };
     let active = |node: &NodeId| state.status(*node) == Some(Status::Active);
+    let alive = |node: &NodeId| state.status(*node).is_some_and(Status::is_alive);
     let dead = silent
         .keys()
-        .filter(|node| active(node) && !responsive(node))
+        .filter(|node| alive(node) && !responsive(node))
         .copied()
         .collect();
 
@@ -128,12 +139,27 @@ pub fn plan(view: &LeaderView, state: &ControlState, silent: &BTreeMap<NodeId, D
     let chosen: BTreeSet<NodeId> = chosen.into_iter().collect();
 
     // A leader the control state does not list as active chooses nobody; never empty the
-    // voter set on its word.
-    let keeps_leader = chosen.contains(&view.leader);
+    // voter set on its word. A leaving leader hands its vote to the others and steps down.
+    let leader_leaving = state.status(view.leader) == Some(Status::Leaving);
+    let keeps_leader = chosen.contains(&view.leader) || (leader_leaving && !chosen.is_empty());
     Plan {
         dead,
         voters: (keeps_leader && chosen != view.voters).then_some(chosen),
+        removed: removable(view, state),
     }
+}
+
+/// The leaving members that hold no shard and no vote, and so can go.
+fn removable(view: &LeaderView, state: &ControlState) -> Vec<NodeId> {
+    state
+        .members()
+        .filter(|(node, status)| {
+            *status == Status::Leaving
+                && !view.voters.contains(node)
+                && !state.shards().any(|shard| shard.involves(*node))
+        })
+        .map(|(node, _)| node)
+        .collect()
 }
 
 /// The largest odd number not above `n`, and at least one.

@@ -51,6 +51,23 @@ pub trait ControlNode: ControlView {
     /// Fails when Raft fails or rejects the join for a reason other than a repeat.
     fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>>;
 
+    /// Commit that `node` is leaving (ADR 0010): from then on it receives no shards and
+    /// holds no vote, and the leader hands its shards off. Only the leader commits; others
+    /// answer [`Admission::NotLeader`]. Draining a node again succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when Raft fails or rejects the command, such as when `node` is dead.
+    fn drain(&self, node: NodeId) -> BoxFuture<'_, io::Result<Admission>>;
+
+    /// Remove `node`, a leaving node that holds no shard and no vote: commit that it left,
+    /// then take it out of the Raft group. Removing a node again succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or Raft rejects the change.
+    fn remove(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>>;
+
     /// What this node sees of the Raft group while it leads; `None` when it does not, while a
     /// membership change is in progress, or before replication reports any acknowledgement.
     fn leader_view(&self) -> Option<LeaderView>;
@@ -121,7 +138,7 @@ pub struct LeaderView {
     pub acks: BTreeMap<NodeId, Option<Duration>>,
 }
 
-/// The answer to a join request.
+/// The answer to a join or drain request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Admission {
     /// The node is a learner and a member.

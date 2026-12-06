@@ -141,3 +141,14 @@ runs out are reassigned through the crash path.
     together with `pace` the rate limit.
   - It stops once the counts differ by at most one. Ties go to the lower node id.
   - It moves nothing while a dead node still owns shards: the crash path goes first.
+- 2026-12-06: Graceful leave as built (`raftor_membership::leave`).
+  - The leaving node asks the leader, through itself or the leader it names, to commit
+    `Drain`. The node is then `Leaving`: it serves what it owns, but receives no shards
+    and holds no vote.
+  - The leader begins a Handoff of each of its shards at once, each to the active node
+    owning the fewest (`raftor-handoff`). Balancing waits meanwhile.
+  - `maintain` drops its vote at once. A leaving leader hands its vote on and steps down.
+  - The node exits once its own table shows no shard it owns or receives. The leader then
+    commits `Leave` and removes it from the Raft group.
+  - A node that does not finish within its limit exits anyway. It falls silent, is
+    declared dead, and the crash path takes what it still holds.

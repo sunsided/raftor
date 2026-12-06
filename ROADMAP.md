@@ -13,9 +13,9 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features; `RaftLease`, the node Lease renewed by contact with the leader |
-| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
+| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `leave` before exit; `maintain` on the leader: voter count, dead nodes, removing nodes that left |
 | `raftor-balancing` | `run`: the leader evens out shard counts, one Handoff at a time, from the fullest node to the emptiest |
-| `raftor-handoff` | `run`: the leader ends each Handoff once its shard has been moving for the drain period, and gives a dead node's shards to live nodes under new Epochs |
+| `raftor-handoff` | `run`: the leader ends each Handoff once its shard has been moving for the drain period, gives a dead node's shards to live nodes under new Epochs, and hands off a leaving node's shards |
 | `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner, retries a stale route once and waits out a Handoff; `Inbound` admits only requests routed by the current table and answers "moving" during a Handoff |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
@@ -111,7 +111,8 @@ iceoryx2 is deferred (ADR 0014).
    reassigns a dead node's shards; `tests/sim/tests/crash.rs`), ~~split by admin command~~
    (done: `ControlNode::split`; `tests/sim/tests/split.rs`),
    ~~count-based balancing~~ (done: `raftor-balancing`; `tests/sim/tests/balancing.rs`),
-   drain on SIGTERM.
+   ~~graceful leave~~ (done: `raftor_membership::leave`; `tests/sim/tests/leave.rs`; the
+   binary calls it on SIGTERM once it serves, with step 6).
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
    `tls`/`mesh`/`insecure_dev` modes and optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,

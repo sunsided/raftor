@@ -210,6 +210,35 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         })
     }
 
+    fn drain(&self, node: NodeId) -> BoxFuture<'_, io::Result<Admission>> {
+        Box::pin(async move {
+            match self.propose(Command::Drain { node }, None).await? {
+                Ok(()) => Ok(Admission::Admitted),
+                Err(not_leader) => Ok(not_leader),
+            }
+        })
+    }
+
+    fn remove(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let leave = Command::Leave { node };
+            if let Err(refused) = self
+                .propose(leave, Some(&Rejection::UnknownNode(node)))
+                .await?
+            {
+                return Err(not_leading("remove a node", &refused));
+            }
+
+            let gone = BTreeSet::from([node.0]);
+            self.raft
+                .change_membership(ChangeMembers::RemoveNodes(gone), true)
+                .await
+                .map_err(io::Error::other)?;
+
+            Ok(())
+        })
+    }
+
     fn leader_view(&self) -> Option<LeaderView> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {

@@ -10,34 +10,30 @@ use tracing::Instrument as _;
 
 /// The shards of `state` that need a new owner, each with the node to give it to:
 ///
-/// - a shard whose owner is dead goes to its Handoff's target if that one is active, else
+/// - a shard whose owner is dead goes to its Handoff's target if that one is alive, else
 ///   to the active node owning the fewest shards (the lowest id on a tie);
-/// - a shard moving to a dead target goes back to its owner, ending the Handoff.
+/// - a shard moving to a dead target goes back to its owner, ending the Handoff, or, if the
+///   owner is leaving, to the active node owning the fewest shards.
+///
+/// A leaving node is alive: its shards stay until its own Handoffs move them.
 ///
 /// Empty when no node is active.
 pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
-    let mut load: BTreeMap<NodeId, usize> = state
-        .members()
-        .filter(|(_, status)| *status == Status::Active)
-        .map(|(node, _)| (node, 0))
-        .collect();
+    let mut load = active_load(state);
     if load.is_empty() {
         return Vec::new();
     }
 
-    for shard in state.shards() {
-        if let Some(count) = load.get_mut(&shard.owner) {
-            *count = count.saturating_add(1);
-        }
-    }
-
     let mut plan = Vec::new();
+    let alive = |node: NodeId| state.status(node).is_some_and(Status::is_alive);
     for shard in state.shards() {
-        let owner_alive = load.contains_key(&shard.owner);
+        let owner_alive = alive(shard.owner);
         let target = shard.moving_to;
-        let target_alive = target.is_some_and(|to| load.contains_key(&to));
+        let target_alive = target.is_some_and(alive);
         let new_owner = match (owner_alive, target) {
-            (true, Some(_)) if !target_alive => Some(shard.owner),
+            (true, Some(_)) if !target_alive => Some(shard.owner)
+                .filter(|owner| load.contains_key(owner))
+                .or_else(|| least_loaded(&load)),
             (false, Some(to)) if target_alive => Some(to),
             (false, _) => least_loaded(&load),
             (true, _) => None,
@@ -56,8 +52,24 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
     plan
 }
 
+/// How many shards each active node owns; the nodes that may receive a shard.
+pub(crate) fn active_load(state: &ControlState) -> BTreeMap<NodeId, usize> {
+    let mut load: BTreeMap<NodeId, usize> = state
+        .members()
+        .filter(|(_, status)| *status == Status::Active)
+        .map(|(node, _)| (node, 0))
+        .collect();
+    for shard in state.shards() {
+        if let Some(count) = load.get_mut(&shard.owner) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    load
+}
+
 /// The active node owning the fewest shards, the lowest id on a tie.
-fn least_loaded(load: &BTreeMap<NodeId, usize>) -> Option<NodeId> {
+pub(crate) fn least_loaded(load: &BTreeMap<NodeId, usize>) -> Option<NodeId> {
     load.iter()
         .min_by_key(|&(node, count)| (*count, *node))
         .map(|(node, _)| *node)
@@ -164,6 +176,24 @@ mod tests {
             reassignments(&state),
             [(first, NodeId(1)), (second, NodeId(1))]
         );
+    }
+
+    /// A leaving owner keeps its shards; a shard it hands to a target that dies goes to an
+    /// active node instead, since a leaving node takes nothing back.
+    #[test]
+    fn leaving_owners_are_alive() {
+        let mut state = three();
+        let first = firsts(&state)[0];
+        state.apply(4, Command::Drain { node: NodeId(1) }).unwrap();
+        assert_eq!(reassignments(&state), []);
+
+        let handoff = Command::BeginHandoff {
+            shard: first,
+            to: NodeId(3),
+        };
+        state.apply(5, handoff).unwrap();
+        state.apply(6, Command::Dead { node: NodeId(3) }).unwrap();
+        assert_eq!(reassignments(&state), [(first, NodeId(2))]);
     }
 
     /// With no active node left, nothing can be planned.
