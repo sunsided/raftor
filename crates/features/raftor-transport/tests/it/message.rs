@@ -9,6 +9,7 @@ use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::RemoteCall;
@@ -28,18 +29,22 @@ fn grain() -> impl Strategy<Value = GrainId> {
 fn request() -> impl Strategy<Value = Request> {
     let call = (
         grain(),
-        any::<u16>(),
+        any::<(u32, u16, u16)>(),
         prop::collection::vec(any::<u8>(), 0..256),
         prop::collection::vec(grain(), 0..4),
         prop::option::of(any::<u64>()),
     )
-        .prop_map(|(grain, method, args, chain, micros)| RemoteCall {
-            grain,
-            method: MethodId(method),
-            args,
-            chain: chain.into_iter().collect::<CallChain>(),
-            timeout: micros.map(Duration::from_micros),
-        });
+        .prop_map(
+            |(grain, (interface, version, method), args, chain, micros)| RemoteCall {
+                grain,
+                interface: InterfaceId(interface),
+                version,
+                method: MethodId(method),
+                args,
+                chain: chain.into_iter().collect::<CallChain>(),
+                timeout: micros.map(Duration::from_micros),
+            },
+        );
 
     (call, any::<u64>(), any::<u64>(), any::<u64>()).prop_map(
         |(call, shard, epoch, table_version)| Request {
@@ -113,6 +118,8 @@ fn an_impossible_chain_count_is_refused() {
     let request = Request {
         call: RemoteCall {
             grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(Vec::new())),
+            interface: InterfaceId(1),
+            version: 1,
             method: MethodId(1),
             args: Vec::new(),
             chain: CallChain::root(),
@@ -147,6 +154,8 @@ fn a_chain_count_at_the_bound() {
     let request = Request {
         call: RemoteCall {
             grain: empty.clone(),
+            interface: InterfaceId(1),
+            version: 1,
             method: MethodId(1),
             args: Vec::new(),
             chain: [empty.clone(), empty.clone()]

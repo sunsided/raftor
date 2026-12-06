@@ -116,8 +116,21 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     /// The call runs under the shorter of the caller's remaining time and this host's call
     /// timeout. Its reference has no [`Remote`], so the call is never sent on to a third
-    /// node.
+    /// node. A call for another interface or version than this type serves answers
+    /// [`CallError::VersionMismatch`] without running.
     fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
+        if (call.interface, call.version) != (G::INTERFACE_ID, G::VERSION) {
+            tracing::debug!(
+                grain_type = G::TYPE_ID.0,
+                interface = call.interface.0,
+                version = call.version,
+                "a call for another interface version"
+            );
+            return Box::pin(std::future::ready(crate::wire::encode_failure(
+                CallError::VersionMismatch,
+            )));
+        }
+
         let own = self.config().call_timeout;
         let target = GrainRef {
             id: call.grain,
@@ -492,6 +505,8 @@ impl<G: Grain> GrainRef<G> {
             .map(|deadline| deadline.saturating_duration_since(runtime.read()));
         let reply = remote.call(RemoteCall {
             grain: self.id.clone(),
+            interface: G::INTERFACE_ID,
+            version: G::VERSION,
             method: encoded.method,
             args: encoded.args,
             chain,

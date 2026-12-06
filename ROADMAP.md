@@ -123,7 +123,9 @@ iceoryx2 is deferred (ADR 0014).
    from PEM files, ring provider), ~~the handshake~~
    (done: `initiate`/`accept` refuse other protocols, clusters and grain types), ~~the
    `tls`/`mesh`/`insecure_dev` modes~~ (done: `security::resolve`; the binary checks them
-   at startup once it serves) and optional split ports.
+   at startup once it serves), ~~interface version checks~~ (done: `Message` format 2
+   carries the interface id and version; a mismatch answers `VersionMismatch`) and
+   optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
    `raftor-reminders`.
 8. **Later:** per-shard directory and placement policies, Migration, load-aware balancing and

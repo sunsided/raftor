@@ -9,6 +9,7 @@ use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::RemoteCall;
@@ -29,6 +30,8 @@ const CALLS: u8 = 16;
 fn request(n: u8) -> Request {
     let call = RemoteCall {
         grain: GrainId::new(GrainTypeId(1), GrainKey::from_u64(u64::from(n))),
+        interface: InterfaceId(1),
+        version: 1,
         method: MethodId(1),
         args: vec![n],
         chain: CallChain::root(),

@@ -291,6 +291,8 @@ async fn moved_grain_is_not_activated() {
     encode_arg(&5_u64, 0, &mut args);
     let call = RemoteCall {
         grain: account.clone(),
+        interface: Account::INTERFACE_ID,
+        version: Account::VERSION,
         method: MethodId(1),
         args,
         chain: CallChain::root(),

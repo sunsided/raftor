@@ -10,6 +10,7 @@
 //! | shard | `u64`, the first hash of the shard the sender routed by |
 //! | Epoch | `u64` |
 //! | table version | `u64` |
+//! | interface | id `u32`, version `u16` |
 //! | method | `u16` |
 //! | flags | `u8`: bit 0 a deadline follows, bit 1 a trace context follows |
 //! | deadline | `u64` microseconds the caller still waits, if flagged |
@@ -28,14 +29,16 @@ use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 
-/// The layout version of [`Message`]; a peer that sends another one is refused.
-pub const FORMAT: u8 = 1;
+/// The layout version of [`Message`]; a peer that sends another one is refused. Format 2
+/// added the interface id and version to the call header.
+pub const FORMAT: u8 = 2;
 
 /// The kind byte of a call.
 const CALL: u8 = 1;
@@ -184,6 +187,8 @@ fn encode_call(
     out.extend_from_slice(&request.shard.to_be_bytes());
     out.extend_from_slice(&request.epoch.0.to_be_bytes());
     out.extend_from_slice(&request.table_version.to_be_bytes());
+    out.extend_from_slice(&call.interface.0.to_be_bytes());
+    out.extend_from_slice(&call.version.to_be_bytes());
     out.extend_from_slice(&call.method.0.to_be_bytes());
 
     let deadline = call
@@ -224,6 +229,8 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
     let shard = input.u64()?;
     let epoch = Epoch(input.u64()?);
     let table_version = input.u64()?;
+    let interface = InterfaceId(input.u32()?);
+    let version = input.u16()?;
     let method = MethodId(input.u16()?);
     let flags = input.u8()?;
     let timeout = if flags & HAS_DEADLINE == 0 {
@@ -254,6 +261,8 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
 
     let call = RemoteCall {
         grain,
+        interface,
+        version,
         method,
         args: input.rest(),
         chain,
