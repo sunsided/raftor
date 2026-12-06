@@ -1,0 +1,5 @@
+error: Message needs named fields, each with #[id(n)]
+ --> tests/ui/enum_tuple_variant.rs:6:9
+  |
+6 |     Code(u32),
+  |         ^^^^^

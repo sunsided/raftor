@@ -17,16 +17,21 @@
 //! [`Vec`] writes one field per element (a repeated field).
 //!
 //! Grain code derives [`Message`] through `#[derive(raftor::Message)]` with `#[id(n)]` on every
-//! field, so the encoder behind it can change without touching grain code.
+//! field, so the encoder behind it can change without touching grain code. On an enum, the
+//! derive implements [`Value`] instead: `#[id(n)]` on every variant and on every field of a
+//! struct variant, encoded as in [`encode_variant`].
 
 #![forbid(unsafe_code)]
 
 mod value;
+mod variant;
 mod varint;
 
 use std::fmt;
 
 pub use crate::value::Value;
+pub use crate::variant::decode_variant;
+pub use crate::variant::encode_variant;
 
 /// How a field's value is laid out after its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub enum DecodeError {
     OutOfRange,
     /// A string field held bytes that are not UTF-8.
     InvalidUtf8,
+    /// An enum value named a variant id the reader does not know.
+    UnknownVariant(u32),
 }
 
 impl fmt::Display for DecodeError {
@@ -76,6 +83,7 @@ impl fmt::Display for DecodeError {
             Self::WireMismatch { id } => write!(f, "field {id} has the wrong wire type"),
             Self::OutOfRange => f.write_str("value out of range for its field"),
             Self::InvalidUtf8 => f.write_str("string field is not UTF-8"),
+            Self::UnknownVariant(id) => write!(f, "unknown enum variant {id}"),
         }
     }
 }

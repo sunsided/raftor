@@ -1,0 +1,5 @@
+error: variant id 1 used twice
+ --> tests/ui/enum_duplicate_variant_id.rs:7:5
+  |
+7 |     #[id(1)]
+  |     ^

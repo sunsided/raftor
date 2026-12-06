@@ -8,10 +8,14 @@ mod message;
 
 use proc_macro::TokenStream;
 
-/// Derive `raftor::Message` for a struct whose fields each carry `#[id(n)]`.
+/// Derive `raftor::Message` for a struct whose fields each carry `#[id(n)]`, or the codec's
+/// `Value` for an enum whose variants each carry `#[id(n)]`, as do the fields of its struct
+/// variants.
 ///
-/// Ids are stable field numbers, at least 1 and unique within the struct. They decide the
-/// encoding; field names and order do not.
+/// Ids are stable numbers, at least 1 and unique within the struct, the enum or one variant.
+/// They decide the encoding; names and order do not. Enum variants are unit or have named
+/// fields, and every field type of a struct variant implements `Default`, which a missing
+/// field decodes as. A reader fails on a variant id it does not know.
 #[proc_macro_derive(Message, attributes(id))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
     message::expand(&syn::parse_macro_input!(input)).into()
