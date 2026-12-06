@@ -98,6 +98,13 @@ impl GrainKey {
         Self(bytes.into())
     }
 
+    /// The key whose canonical bytes, tag byte included, are `bytes`: the inverse of
+    /// [`GrainKey::as_bytes`], for keys that crossed the wire.
+    #[must_use]
+    pub fn from_canonical(bytes: Vec<u8>) -> Self {
+        Self(bytes.into_boxed_slice())
+    }
+
     /// The canonical bytes, tag byte included.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

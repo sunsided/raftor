@@ -79,3 +79,11 @@ application error from an infrastructure error.
   as an enum (variant ids in declaration order from 1). Unknown method ids answer
   `VersionMismatch`, malformed arguments `Transport`. `#[grain(local)]` skips the encoding,
   for grains whose arguments only exist in one process; their calls never leave the node.
+- 2026-12-06: The message layout as built (`raftor_transport::Message`, format 1).
+  - Frames are a big-endian `u32` length and at most 16 MiB of payload.
+  - A message starts with a format byte, a kind byte (call, reply, stale, moving) and a
+    `u64` correlation id. A call carries the grain, shard, Epoch, table version, method,
+    flags, an optional deadline in microseconds, the call chain and an optional W3C trace
+    context. The encoded arguments take the rest of the frame.
+  - The interface id and version join the header with the version checks (E6.6), as
+    format 2.

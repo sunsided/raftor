@@ -1,0 +1,341 @@
+//! [`Message`]: what one frame carries, in a fixed binary layout (ADR 0008).
+//!
+//! Every message starts with a format byte and a kind byte, then the correlation id that
+//! pairs an answer with its call. All integers are big-endian. A call continues with its
+//! header and ends with the encoded arguments, which take the rest of the frame:
+//!
+//! | Field | Layout |
+//! |---|---|
+//! | grain | type id `u32`, key length `u16`, key bytes |
+//! | shard | `u64`, the first hash of the shard the sender routed by |
+//! | Epoch | `u64` |
+//! | table version | `u64` |
+//! | method | `u16` |
+//! | flags | `u8`: bit 0 a deadline follows, bit 1 a trace context follows |
+//! | deadline | `u64` microseconds the caller still waits, if flagged |
+//! | call chain | count `u16`, then each grain as above |
+//! | trace context | trace id 16 bytes, span id 8 bytes, trace flags `u8`, if flagged |
+//! | arguments | the rest |
+//!
+//! An answer continues with its [`Response`]: a reply's bytes take the rest of the frame,
+//! a stale answer carries the receiver's table version, a moving answer the receiving node.
+
+use std::fmt;
+use std::time::Duration;
+
+use raftor_domain::CallChain;
+use raftor_domain::Epoch;
+use raftor_domain::GrainId;
+use raftor_domain::GrainKey;
+use raftor_domain::GrainTypeId;
+use raftor_domain::MethodId;
+use raftor_domain::control::NodeId;
+use raftor_domain::remote::RemoteCall;
+use raftor_domain::remote::Request;
+use raftor_domain::remote::Response;
+
+/// The layout version of [`Message`]; a peer that sends another one is refused.
+pub const FORMAT: u8 = 1;
+
+/// The kind byte of a call.
+const CALL: u8 = 1;
+/// The kind byte of a [`Response::Reply`].
+const REPLY: u8 = 2;
+/// The kind byte of a [`Response::Stale`].
+const STALE: u8 = 3;
+/// The kind byte of a [`Response::Moving`].
+const MOVING: u8 = 4;
+
+/// The flag bit for a deadline.
+const HAS_DEADLINE: u8 = 1;
+/// The flag bit for a trace context.
+const HAS_TRACE: u8 = 2;
+
+/// The W3C trace context of the span a call was made in, so the receiver's spans join the
+/// caller's trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceContext {
+    /// The trace's id.
+    pub trace_id: [u8; 16],
+    /// The calling span's id.
+    pub span_id: [u8; 8],
+    /// The W3C trace flags, such as "sampled".
+    pub flags: u8,
+}
+
+/// One frame's content: a call, or the answer to one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// A request for the receiver to run.
+    Call {
+        /// Pairs the answer with this call; unique among the calls in flight on a
+        /// connection.
+        id: u64,
+        /// The call and its route.
+        request: Request,
+        /// The caller's trace context, if it traces.
+        trace: Option<TraceContext>,
+    },
+    /// The answer to the call with the same id.
+    Answer {
+        /// The call's id.
+        id: u64,
+        /// The answer.
+        response: Response,
+    },
+}
+
+/// Why bytes are not a [`Message`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The message ends before a field does.
+    Truncated,
+    /// The message uses another layout version.
+    Format(u8),
+    /// The kind byte names no message kind.
+    Kind(u8),
+    /// A field is too long for its length prefix, when encoding.
+    TooLong,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("the message ends early"),
+            Self::Format(format) => write!(f, "message format {format}, expected {FORMAT}"),
+            Self::Kind(kind) => write!(f, "unknown message kind {kind}"),
+            Self::TooLong => f.write_str("a field is too long to encode"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl Message {
+    /// The message's bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::TooLong`] when a grain key exceeds 65,535 bytes or the call chain
+    /// 65,535 grains.
+    pub fn encode(&self) -> Result<Vec<u8>, DecodeError> {
+        let mut out = vec![FORMAT];
+        match self {
+            Self::Call { id, request, trace } => {
+                out.push(CALL);
+                out.extend_from_slice(&id.to_be_bytes());
+                encode_call(request, *trace, &mut out)?;
+            }
+            Self::Answer { id, response } => encode_answer(*id, response, &mut out),
+        }
+
+        Ok(out)
+    }
+
+    /// The message in `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// A [`DecodeError`] when `bytes` hold no complete message of this format.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut input = Reader(bytes);
+        let format = input.u8()?;
+        if format != FORMAT {
+            return Err(DecodeError::Format(format));
+        }
+
+        let kind = input.u8()?;
+        let id = input.u64()?;
+        match kind {
+            CALL => {
+                let (request, trace) = decode_call(&mut input)?;
+                Ok(Self::Call { id, request, trace })
+            }
+            REPLY => Ok(Self::answer(id, Response::Reply(input.rest()))),
+            STALE => {
+                let table_version = input.u64()?;
+                Ok(Self::answer(id, Response::Stale { table_version }))
+            }
+            MOVING => {
+                let to = NodeId(input.u64()?);
+                Ok(Self::answer(id, Response::Moving { to }))
+            }
+            other => Err(DecodeError::Kind(other)),
+        }
+    }
+
+    /// The answer `response` to call `id`.
+    fn answer(id: u64, response: Response) -> Self {
+        Self::Answer { id, response }
+    }
+}
+
+/// Append the header and arguments of `request` and its `trace` to `out`.
+fn encode_call(
+    request: &Request,
+    trace: Option<TraceContext>,
+    out: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    let call = &request.call;
+    encode_grain(&call.grain, out)?;
+    out.extend_from_slice(&request.shard.to_be_bytes());
+    out.extend_from_slice(&request.epoch.0.to_be_bytes());
+    out.extend_from_slice(&request.table_version.to_be_bytes());
+    out.extend_from_slice(&call.method.0.to_be_bytes());
+
+    let deadline = call
+        .timeout
+        .map(|timeout| u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX));
+    let mut flags = 0;
+    if deadline.is_some() {
+        flags |= HAS_DEADLINE;
+    }
+    if trace.is_some() {
+        flags |= HAS_TRACE;
+    }
+    out.push(flags);
+    if let Some(micros) = deadline {
+        out.extend_from_slice(&micros.to_be_bytes());
+    }
+
+    let grains = call.chain.grains();
+    let count = u16::try_from(grains.len()).map_err(|_| DecodeError::TooLong)?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for grain in grains {
+        encode_grain(grain, out)?;
+    }
+
+    if let Some(trace) = trace {
+        out.extend_from_slice(&trace.trace_id);
+        out.extend_from_slice(&trace.span_id);
+        out.push(trace.flags);
+    }
+    out.extend_from_slice(&call.args);
+
+    Ok(())
+}
+
+/// Read the header and arguments of a call.
+fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>), DecodeError> {
+    let grain = decode_grain(input)?;
+    let shard = input.u64()?;
+    let epoch = Epoch(input.u64()?);
+    let table_version = input.u64()?;
+    let method = MethodId(input.u16()?);
+    let flags = input.u8()?;
+    let timeout = if flags & HAS_DEADLINE == 0 {
+        None
+    } else {
+        Some(Duration::from_micros(input.u64()?))
+    };
+
+    let count = input.u16()?;
+    let chain = (0..count)
+        .map(|_| decode_grain(input))
+        .collect::<Result<CallChain, _>>()?;
+
+    let trace = if flags & HAS_TRACE == 0 {
+        None
+    } else {
+        Some(TraceContext {
+            trace_id: input.array()?,
+            span_id: input.array()?,
+            flags: input.u8()?,
+        })
+    };
+
+    let call = RemoteCall {
+        grain,
+        method,
+        args: input.rest(),
+        chain,
+        timeout,
+    };
+    let request = Request {
+        call,
+        shard,
+        epoch,
+        table_version,
+    };
+
+    Ok((request, trace))
+}
+
+/// Append the answer `response` to call `id` to `out`.
+fn encode_answer(id: u64, response: &Response, out: &mut Vec<u8>) {
+    let (kind, body) = match response {
+        Response::Reply(bytes) => (REPLY, bytes.clone()),
+        Response::Stale { table_version } => (STALE, table_version.to_be_bytes().to_vec()),
+        Response::Moving { to } => (MOVING, to.0.to_be_bytes().to_vec()),
+    };
+    out.push(kind);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&body);
+}
+
+/// Append `grain` to `out`: type id, key length, key.
+fn encode_grain(grain: &GrainId, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+    let key = grain.key.as_bytes();
+    let len = u16::try_from(key.len()).map_err(|_| DecodeError::TooLong)?;
+    out.extend_from_slice(&grain.type_id.0.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(key);
+
+    Ok(())
+}
+
+/// Read a grain written by [`encode_grain`].
+fn decode_grain(input: &mut Reader<'_>) -> Result<GrainId, DecodeError> {
+    let type_id = GrainTypeId(input.u32()?);
+    let len = usize::from(input.u16()?);
+    let key = GrainKey::from_canonical(input.take(len)?.to_vec());
+
+    Ok(GrainId::new(type_id, key))
+}
+
+/// The unread part of a message.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    /// The next `len` bytes.
+    fn take(&mut self, len: usize) -> Result<&[u8], DecodeError> {
+        let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::Truncated)?;
+        self.0 = tail;
+        Ok(head)
+    }
+
+    /// The next `N` bytes as an array.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let (head, tail) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(DecodeError::Truncated)?;
+        self.0 = tail;
+        Ok(*head)
+    }
+
+    /// The next byte.
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        self.array::<1>().map(|[byte]| byte)
+    }
+
+    /// The next big-endian `u16`.
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    /// The next big-endian `u32`.
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        self.array().map(u32::from_be_bytes)
+    }
+
+    /// The next big-endian `u64`.
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    /// Everything left.
+    fn rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0).to_vec()
+    }
+}
