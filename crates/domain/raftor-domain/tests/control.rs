@@ -1,0 +1,401 @@
+//! Property tests for the control-plane state machine (ADRs 0003 and 0010): epochs only
+//! increase, the shards tile the hash space, split halves cover their parent exactly, and a
+//! snapshot restores the same state.
+
+#[cfg(test)]
+mod control {
+    //! The strategies and properties. A `cfg(test)` module, so the helpers may unwrap.
+
+    use proptest::prelude::*;
+    use raftor_domain::Epoch;
+    use raftor_domain::GrainId;
+    use raftor_domain::GrainKey;
+    use raftor_domain::GrainTypeId;
+    use raftor_domain::Uuid;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::ControlState;
+    use raftor_domain::control::INITIAL_SHARDS;
+    use raftor_domain::control::NodeId;
+    use raftor_domain::control::Rejection;
+    use raftor_domain::control::Settings;
+    use raftor_domain::control::Status;
+
+    /// The bootstrap node.
+    const FOUNDER: NodeId = NodeId(1);
+
+    /// A command whose shard and node are picked from the state it is applied to, so that
+    /// most commands hit existing shards and members. Selectors wrap around.
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// Join the next unused node id.
+        Join,
+        /// Remove a member.
+        Leave(usize),
+        /// Declare a member dead.
+        Dead(usize),
+        /// Assign a shard to a member.
+        Assign(usize, usize),
+        /// Split a shard.
+        Split(usize),
+        /// Hand a shard off to a member.
+        Begin(usize, usize),
+        /// Complete a shard's Handoff.
+        Complete(usize),
+    }
+
+    /// Any [`Op`], splits weighted up so that tables get deep.
+    fn op() -> impl Strategy<Value = Op> {
+        let pick = || any::<usize>();
+        prop_oneof![
+            1 => Just(Op::Join),
+            1 => pick().prop_map(Op::Leave),
+            1 => pick().prop_map(Op::Dead),
+            2 => (pick(), pick()).prop_map(|(s, n)| Op::Assign(s, n)),
+            4 => pick().prop_map(Op::Split),
+            2 => (pick(), pick()).prop_map(|(s, n)| Op::Begin(s, n)),
+            2 => pick().prop_map(Op::Complete),
+        ]
+    }
+
+    /// The `n`th member, wrapping around.
+    fn member(state: &ControlState, n: usize) -> NodeId {
+        let members: Vec<_> = state.members().map(|(node, _)| node).collect();
+        n.checked_rem(members.len())
+            .and_then(|i| members.get(i).copied())
+            .unwrap_or(FOUNDER)
+    }
+
+    /// The first hash of the `n`th shard, wrapping around.
+    fn shard(state: &ControlState, n: usize) -> u64 {
+        let count = state.shards().count();
+        state
+            .shards()
+            .nth(n.checked_rem(count).unwrap())
+            .unwrap()
+            .first
+    }
+
+    /// The command `op` stands for in `state`; `next_node` is the id the next join uses.
+    fn command(state: &ControlState, op: &Op, next_node: &mut u64) -> Command {
+        match *op {
+            Op::Join => {
+                *next_node = next_node.checked_add(1).unwrap();
+                Command::Join {
+                    node: NodeId(*next_node),
+                }
+            }
+            Op::Leave(n) => Command::Leave {
+                node: member(state, n),
+            },
+            Op::Dead(n) => Command::Dead {
+                node: member(state, n),
+            },
+            Op::Assign(s, n) => Command::Assign {
+                shard: shard(state, s),
+                owner: member(state, n),
+            },
+            Op::Split(s) => Command::Split {
+                shard: shard(state, s),
+            },
+            Op::Begin(s, n) => Command::BeginHandoff {
+                shard: shard(state, s),
+                to: member(state, n),
+            },
+            Op::Complete(s) => Command::CompleteHandoff {
+                shard: shard(state, s),
+            },
+        }
+    }
+
+    /// A cluster bootstrapped by [`FOUNDER`] at log index 1.
+    fn bootstrapped() -> ControlState {
+        let mut state = ControlState::default();
+        state
+            .apply(
+                1,
+                Command::Bootstrap {
+                    cluster_id: Uuid::from_u128(7),
+                    node: FOUNDER,
+                    settings: Settings { voters: 3 },
+                },
+            )
+            .unwrap();
+        state
+    }
+
+    /// The epoch of the shard covering `hash`.
+    fn epoch_at(state: &ControlState, hash: u64) -> Epoch {
+        state.shard_of_hash(hash).unwrap().epoch
+    }
+
+    /// The shards cover `0..=u64::MAX` in order, without gaps or overlaps.
+    fn assert_tiles(state: &ControlState) {
+        let mut next = Some(0_u64);
+        for shard in state.shards() {
+            assert_eq!(Some(shard.first), next, "gap or overlap before {shard:?}");
+            assert!(shard.first <= shard.last, "empty range {shard:?}");
+            next = shard.last.checked_add(1);
+        }
+        assert_eq!(next, None, "the last shard ends before u64::MAX");
+    }
+
+    /// Owners and Handoff targets are members. Either may be dead, waiting for `Assign`.
+    fn assert_referential(state: &ControlState) {
+        for shard in state.shards() {
+            assert!(state.status(shard.owner).is_some(), "owner gone: {shard:?}");
+            if let Some(to) = shard.moving_to {
+                assert!(state.status(to).is_some(), "target gone: {shard:?}");
+            }
+        }
+    }
+
+    proptest! {
+        /// Under any command sequence, the epoch of any hash's shard never decreases, every
+        /// change of it is to the applying index, and the shards keep tiling the space.
+        #[test]
+        fn epochs_only_increase(
+            ops in proptest::collection::vec(op(), 0..200),
+            probes in proptest::collection::vec(any::<u64>(), 16),
+        ) {
+            let mut state = bootstrapped();
+            let mut next_node = FOUNDER.0;
+            for (index, op) in (2_u64..).zip(&ops) {
+                let before: Vec<_> = probes.iter().map(|&h| epoch_at(&state, h)).collect();
+                let command = command(&state, op, &mut next_node);
+                let unchanged = state.clone();
+                let accepted = state.apply(index, command).is_ok();
+
+                for (&hash, &old) in probes.iter().zip(&before) {
+                    let new = epoch_at(&state, hash);
+                    prop_assert!(new == old || new == Epoch(index), "{command:?} at {index}");
+                }
+                prop_assert_eq!(state.last_applied(), index);
+                if !accepted {
+                    prop_assert!(state.shards().eq(unchanged.shards()), "{command:?}");
+                    prop_assert!(state.members().eq(unchanged.members()), "{command:?}");
+                }
+                assert_tiles(&state);
+                assert_referential(&state);
+            }
+        }
+
+        /// The two halves of a split cover the parent's range exactly, keep its owner and
+        /// carry the splitting index as epoch.
+        #[test]
+        fn split_halves_cover_parent(splits in proptest::collection::vec(any::<usize>(), 1..64)) {
+            let mut state = bootstrapped();
+            for (index, n) in (2_u64..).zip(splits) {
+                let first = shard(&state, n);
+                let parent = state.shard(first).unwrap().clone();
+                match state.apply(index, Command::Split { shard: first }) {
+                    Ok(()) => {
+                        let lower = state.shard(first).unwrap();
+                        let upper_first = lower.last.checked_add(1).unwrap();
+                        let upper = state.shard(upper_first).unwrap();
+                        prop_assert_eq!(lower.first, parent.first);
+                        prop_assert_eq!(upper.last, parent.last);
+                        prop_assert_eq!(upper_first, upper.first);
+                        prop_assert_eq!((lower.owner, upper.owner), (parent.owner, parent.owner));
+                        prop_assert_eq!((lower.epoch, upper.epoch), (Epoch(index), Epoch(index)));
+                    }
+                    Err(rejection) => prop_assert_eq!(rejection, Rejection::TooSmall(first)),
+                }
+            }
+        }
+
+        /// Every hash maps to exactly one shard, and that shard contains it.
+        #[test]
+        fn every_hash_has_one_shard(
+            splits in proptest::collection::vec(any::<usize>(), 0..64),
+            hashes in proptest::collection::vec(any::<u64>(), 32),
+        ) {
+            let mut state = bootstrapped();
+            for (index, n) in (2_u64..).zip(splits) {
+                let first = shard(&state, n);
+                let split = state.apply(index, Command::Split { shard: first });
+                prop_assert!(matches!(split, Ok(()) | Err(Rejection::TooSmall(_))));
+            }
+
+            for hash in hashes {
+                let holders = state.shards().filter(|s| s.contains(hash)).count();
+                prop_assert_eq!(holders, 1);
+                prop_assert!(state.shard_of_hash(hash).unwrap().contains(hash));
+            }
+        }
+
+        /// A snapshot (the state, serialized) restores an equal state.
+        #[test]
+        fn snapshot_round_trips(ops in proptest::collection::vec(op(), 0..50)) {
+            let mut state = bootstrapped();
+            let mut next_node = FOUNDER.0;
+            for (index, op) in (2_u64..).zip(&ops) {
+                let command = command(&state, op, &mut next_node);
+                // Rejected commands still advance the applied index.
+                let _accepted = state.apply(index, command).is_ok();
+            }
+
+            let bytes = postcard::to_allocvec(&state).unwrap();
+            let restored: ControlState = postcard::from_bytes(&bytes).unwrap();
+            prop_assert_eq!(restored, state);
+        }
+    }
+
+    /// A new cluster has its id, 256 equal shards owned by the founder, and the founder as
+    /// its only, active member.
+    #[test]
+    fn bootstrap_creates_256_shards() {
+        let state = bootstrapped();
+
+        assert_eq!(state.cluster_id(), Some(Uuid::from_u128(7)));
+        assert_eq!(state.settings(), Some(Settings { voters: 3 }));
+        assert_eq!(
+            state.members().collect::<Vec<_>>(),
+            [(FOUNDER, Status::Active)]
+        );
+        assert_eq!(state.shards().count(), INITIAL_SHARDS);
+        assert!(
+            state
+                .shards()
+                .all(|s| s.owner == FOUNDER && s.epoch == Epoch(1))
+        );
+        assert!(state.shards().all(|s| s.last - s.first == u64::MAX >> 8));
+        assert_tiles(&state);
+    }
+
+    /// A grain id finds the shard its stable hash falls in.
+    #[test]
+    fn grain_finds_its_shard() {
+        let state = bootstrapped();
+        let id = GrainId::new(GrainTypeId(1), GrainKey::from_u64(42));
+
+        let shard = state.shard_of(&id).unwrap();
+
+        assert!(shard.contains(id.shard_hash()));
+        assert_eq!(
+            ControlState::default().shard_of(&id),
+            None,
+            "no shards before bootstrap"
+        );
+    }
+
+    /// A Handoff moves ownership only when it completes, under the completing index.
+    #[test]
+    fn handoff_moves_owner_at_completion() {
+        let mut state = bootstrapped();
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+
+        state
+            .apply(
+                3,
+                Command::BeginHandoff {
+                    shard: 0,
+                    to: NodeId(2),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.shard(0).unwrap().owner, FOUNDER);
+        assert_eq!(
+            state.apply(4, Command::Leave { node: NodeId(2) }),
+            Err(Rejection::HoldsShard {
+                node: NodeId(2),
+                shard: 0
+            }),
+            "a receiving node cannot leave"
+        );
+
+        state
+            .apply(5, Command::CompleteHandoff { shard: 0 })
+            .unwrap();
+        let shard = state.shard(0).unwrap();
+        assert_eq!(
+            (shard.owner, shard.epoch, shard.moving_to),
+            (NodeId(2), Epoch(5), None)
+        );
+    }
+
+    /// Commands that do not fit the state are rejected the same way on every node.
+    #[test]
+    fn misfit_commands_are_rejected() {
+        let mut state = ControlState::default();
+        assert_eq!(
+            state.apply(1, Command::Join { node: NodeId(2) }),
+            Err(Rejection::NotBootstrapped)
+        );
+
+        let mut state = bootstrapped();
+        let settings = Settings { voters: 3 };
+        let again = Command::Bootstrap {
+            cluster_id: Uuid::nil(),
+            node: NodeId(9),
+            settings,
+        };
+        assert_eq!(state.apply(2, again), Err(Rejection::AlreadyBootstrapped));
+        assert_eq!(
+            state.apply(2, Command::Join { node: NodeId(2) }),
+            Err(Rejection::IndexNotIncreasing {
+                index: 2,
+                last_applied: 2
+            })
+        );
+        state.apply(3, Command::Join { node: NodeId(2) }).unwrap();
+        state.apply(4, Command::Dead { node: NodeId(2) }).unwrap();
+        assert_eq!(
+            state.apply(
+                5,
+                Command::Assign {
+                    shard: 0,
+                    owner: NodeId(2)
+                }
+            ),
+            Err(Rejection::DeadNode(NodeId(2)))
+        );
+        assert_eq!(
+            state.apply(6, Command::Split { shard: 1 }),
+            Err(Rejection::UnknownShard(1))
+        );
+        assert_eq!(
+            state.apply(7, Command::Leave { node: FOUNDER }),
+            Err(Rejection::HoldsShard {
+                node: FOUNDER,
+                shard: 0
+            })
+        );
+        let even = Command::Bootstrap {
+            cluster_id: Uuid::nil(),
+            node: FOUNDER,
+            settings: Settings { voters: 4 },
+        };
+        assert_eq!(
+            ControlState::default().apply(1, even),
+            Err(Rejection::EvenVoterCount(4))
+        );
+    }
+
+    /// A Handoff target that died before completion cannot take over; `Assign` resolves it.
+    #[test]
+    fn dead_target_cannot_complete_handoff() {
+        let mut state = bootstrapped();
+        state.apply(2, Command::Join { node: NodeId(3) }).unwrap();
+        let begin = Command::BeginHandoff {
+            shard: 0,
+            to: NodeId(3),
+        };
+        state.apply(3, begin).unwrap();
+        state.apply(4, Command::Dead { node: NodeId(3) }).unwrap();
+        assert_eq!(
+            state.apply(5, Command::CompleteHandoff { shard: 0 }),
+            Err(Rejection::DeadNode(NodeId(3))),
+            "a target that died mid-Handoff cannot take over"
+        );
+        let assign = Command::Assign {
+            shard: 0,
+            owner: FOUNDER,
+        };
+        state.apply(6, assign).unwrap();
+        assert_eq!(
+            state.shard(0).unwrap().moving_to,
+            None,
+            "Assign ends the Handoff"
+        );
+    }
+}

@@ -1271,7 +1271,9 @@ dependencies = [
 name = "raftor-domain"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "proptest",
+ "serde",
  "uuid",
  "xxhash-rust",
 ]
@@ -2062,6 +2064,9 @@ name = "uuid"
 version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "validit"

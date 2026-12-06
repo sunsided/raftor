@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control;
 pub mod error;
 pub mod id;
 pub mod quarantine;
