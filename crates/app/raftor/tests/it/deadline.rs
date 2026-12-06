@@ -1,6 +1,8 @@
 //! Call deadlines and cancellation (ADR 0006): shared turns are dropped at the deadline,
 //! exclusive turns get a cooperative token and are dropped and poisoned after a grace period.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use raftor::CallError;
@@ -10,6 +12,12 @@ use raftor::SharedContext;
 use crate::support::Log;
 use crate::support::node;
 use crate::support::settle;
+
+/// How often a [`Slow`] grain with key [`COUNTED_KEY`] was activated.
+static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The key whose activations [`ACTIVATIONS`] counts; no other test uses it.
+const COUNTED_KEY: u64 = 77;
 
 /// The persisted part of a [`Slow`] grain.
 #[derive(Default, raftor::Message)]
@@ -56,6 +64,16 @@ impl Slow {
         self.touches = self.touches.saturating_add(1);
         ctx.state_mut().count = self.touches;
         self.touches
+    }
+
+    /// Count activations of the grain with key [`COUNTED_KEY`].
+    #[activate]
+    fn on_activate(&mut self, ctx: &mut ExclusiveContext<'_, Self>) -> Result<(), String> {
+        if ctx.id().key == raftor::GrainKey::from_u64(COUNTED_KEY) {
+            ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        Ok(())
     }
 
     /// The committed counter.
@@ -173,5 +191,38 @@ async fn call_timeout_is_configurable() {
         started.elapsed(),
         Duration::from_secs(2),
         "deadline not applied"
+    );
+}
+
+/// A call dropped while it waits in the queue never runs.
+#[tokio::test(start_paused = true)]
+async fn dropped_queued_call_never_runs() {
+    let node = node().grain::<Slow>().build();
+    let grain: SlowRef = node.get(1);
+
+    let blocker = tokio::spawn(grain.polite());
+    settle().await;
+    let queued = tokio::spawn(grain.touch());
+    settle().await;
+    queued.abort();
+    settle().await;
+    blocker.abort();
+
+    assert_eq!(grain.touch().await, Ok(2), "the dropped call ran");
+}
+
+/// A call dropped before its turn starts does not activate the grain.
+#[tokio::test(start_paused = true)]
+async fn dropped_call_does_not_activate() {
+    let node = node().grain::<Slow>().build();
+    let grain: SlowRef = node.get(COUNTED_KEY);
+
+    drop(grain.touch());
+    settle().await;
+
+    assert_eq!(
+        ACTIVATIONS.load(Ordering::SeqCst),
+        0,
+        "the dropped call activated the grain"
     );
 }

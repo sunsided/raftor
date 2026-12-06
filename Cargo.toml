@@ -32,6 +32,7 @@ openraft = "0.10.2"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 proptest = "1.9"
 tokio = { version = "1.47", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.40"
 turmoil = "0.7.2"
 

@@ -66,6 +66,15 @@ pub(crate) enum Envelope<G: Grain> {
 }
 
 impl<G: Grain> Envelope<G> {
+    /// Whether this is a call that was cancelled or passed its deadline at `now`, so that
+    /// nobody waits for its turn.
+    fn has_ended(&self, now: Instant) -> bool {
+        match self {
+            Self::Call { control, .. } => control.is_over(now),
+            Self::Timer(_) => false,
+        }
+    }
+
     /// The kind of turn this envelope runs as.
     fn kind(&self) -> TurnKind {
         match self {
@@ -196,6 +205,9 @@ impl<G: Grain> Arena<G> {
     ///
     /// [`CallError::Quarantined`] while the grain is quarantined; [`CallError::Deadlock`]
     /// when `chain` re-enters the grain in a way that would wait on itself.
+    ///
+    /// A call that is already cancelled or past its deadline is dropped here, so that it
+    /// neither activates the grain nor keeps it alive.
     pub(crate) fn send(
         self: &Arc<Self>,
         id: GrainId,
@@ -204,6 +216,10 @@ impl<G: Grain> Arena<G> {
         control: CallControl,
     ) -> Result<(), CallError> {
         let now = self.runtime.now();
+        if control.is_over(now) {
+            return Ok(());
+        }
+
         let mut inner = lock(&self.inner);
         if inner
             .failures
@@ -369,11 +385,13 @@ impl<G: Grain> Arena<G> {
 
     /// Admit the next turns of `id`, or park: return `body` to the arena and unschedule.
     pub(crate) fn next(&self, id: &GrainId, body: &mut Option<Arc<Body<G>>>) -> Next<G> {
+        let now = self.runtime.now();
         let mut inner = lock(&self.inner);
         let entry = inner
             .entries
             .get_mut(id)
             .expect("a task runs only for an entry");
+        drop_ended_calls(entry, now);
         let Some(head) = entry.queue.front() else {
             entry.body = body.take();
             entry.scheduled = false;
@@ -388,7 +406,7 @@ impl<G: Grain> Arena<G> {
         }
 
         let mut shared = vec![first];
-        shared.extend(admit_shared(entry));
+        shared.extend(admit_shared(entry, now));
 
         Next::Shared(shared)
     }
@@ -396,6 +414,7 @@ impl<G: Grain> Arena<G> {
     /// Record that `finished` shared turns of `id` ended, and admit the shared turns now at
     /// the head of its queue.
     pub(crate) fn finish_shared(&self, id: &GrainId, finished: usize) -> Vec<Envelope<G>> {
+        let now = self.runtime.now();
         let mut inner = lock(&self.inner);
         let entry = inner
             .entries
@@ -405,7 +424,7 @@ impl<G: Grain> Arena<G> {
             entry.gate.finish(TurnKind::Shared);
         }
 
-        admit_shared(entry)
+        admit_shared(entry, now)
     }
 
     /// Record that the exclusive turn of `id` ended.
@@ -439,9 +458,20 @@ impl<G: Grain> Arena<G> {
     }
 }
 
-/// Start the shared turns at the head of `entry`'s queue, up to the first exclusive one.
-fn admit_shared<G: Grain>(entry: &mut Entry<G>) -> Vec<Envelope<G>> {
+/// Drop the calls at the head of `entry`'s queue that ended by `now`, so that they neither
+/// load the grain nor hold up the turns behind them. Dropping a call drops its reply channel;
+/// its caller has already given up.
+fn drop_ended_calls<G: Grain>(entry: &mut Entry<G>, now: Instant) {
+    while entry.queue.front().is_some_and(|head| head.has_ended(now)) {
+        entry.queue.pop_front();
+    }
+}
+
+/// Start the shared turns at the head of `entry`'s queue, up to the first exclusive one,
+/// dropping calls that ended by `now`.
+fn admit_shared<G: Grain>(entry: &mut Entry<G>, now: Instant) -> Vec<Envelope<G>> {
     let mut admitted = Vec::new();
+    drop_ended_calls(entry, now);
     while entry
         .queue
         .front()
@@ -449,6 +479,7 @@ fn admit_shared<G: Grain>(entry: &mut Entry<G>) -> Vec<Envelope<G>> {
         && entry.gate.try_start(TurnKind::Shared)
     {
         admitted.push(entry.queue.pop_front().expect("head exists"));
+        drop_ended_calls(entry, now);
     }
 
     admitted
