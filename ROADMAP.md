@@ -97,7 +97,8 @@ iceoryx2 is deferred (ADR 0014).
 
 ## Known gaps in existing code
 
-- `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
+- `RAFT_LOGSTORAGE.md` describes the removed RocksDB store and memstore. It is kept for
+  background only.
 - Release automation (crates.io, changelogs) is not set up; every crate has
   `publish = false` until an API is ready to publish.
 - Not built in step 1, to be placed in later steps:
