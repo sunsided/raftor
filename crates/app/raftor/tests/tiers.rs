@@ -6,8 +6,11 @@
 //!
 //! App crates may depend on anything. Crates outside `crates/<tier>/` are not checked.
 //!
-//! The same scan enforces ADR 0012: only `raftor-rt` reads the clock, sleeps, spawns tasks,
-//! opens sockets or draws random numbers directly; everything else goes through `Runtime`.
+//! The same scan enforces ADR 0012: outside `raftor-rt`, no `src` file may name one of the
+//! paths in `RUNTIME_BYPASSES` (tokio time, spawn and network APIs, clock reads, `rand`).
+//! It is a text scan, not a parser: it sees paths as written, so an alias such as
+//! `use tokio::time as clock;` is caught at the `use` but not where `clock` is used, and a
+//! `rand` re-export under another name is not caught at all.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -129,7 +132,19 @@ const RUNTIME_BYPASSES: [&str; 9] = [
     "timebridge_clock",
 ];
 
-/// Every line of code under `dir`, with its file, comments cut off.
+/// Every line under `dir`, with its file, cut at the first `//` outside a string literal.
+///
+/// A line scan, not a tokenizer, so some lines are misread:
+///
+/// - a path in a block comment, or in a string literal, counts as code, which can report a
+///   false violation;
+/// - a `"` in a char literal, or an odd number of `"` in a raw string, inverts the string
+///   tracking for the rest of the line. A `//` comment after it then counts as code, which
+///   can report a false violation; a `//` inside a later string, such as a URL, is taken
+///   for a comment and hides the rest of the line, which can miss a bypass.
+///
+/// A false violation is fixed by rewording the comment or literal. A miss needs both shapes
+/// on one line, which rustfmt-formatted code in this workspace does not contain today.
 fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut lines = Vec::new();
     for entry in std::fs::read_dir(dir).expect("readable src dir") {
@@ -144,13 +159,27 @@ fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
 
         let text = std::fs::read_to_string(&path).expect("readable source");
         // Comments may name anything; only code counts.
-        let code = text
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or_default().to_owned());
+        let code = text.lines().map(|line| without_comment(line).to_owned());
         lines.extend(code.map(|line| (path.clone(), line)));
     }
 
     lines
+}
+
+/// `line` up to its first `//` that is not inside a string literal, such as a URL.
+fn without_comment(line: &str) -> &str {
+    let (mut in_string, mut escaped) = (false, false);
+    for (at, c) in line.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '/' if !in_string && line[at..].starts_with("//") => return &line[..at],
+            _ => {}
+        }
+    }
+
+    line
 }
 
 /// Every `raftor_<name>` identifier outside comments in the Rust files under `dir`, as
@@ -230,6 +259,28 @@ fn only_the_runtime_crate_touches_the_runtime() {
         violations.is_empty(),
         "direct runtime use outside {RUNTIME_CRATE}:\n{}",
         violations.join("\n")
+    );
+}
+
+/// Comments are cut, but a `//` inside a string literal is code.
+#[test]
+fn comments_are_cut_outside_strings() {
+    assert_eq!(without_comment("let a = 1; // tokio::spawn"), "let a = 1; ");
+    assert_eq!(
+        without_comment(r#"f("http://x"); tokio::spawn(g)"#),
+        r#"f("http://x"); tokio::spawn(g)"#
+    );
+    assert_eq!(without_comment(r#"f("a\"//"); // c"#), r#"f("a\"//"); "#);
+    assert_eq!(without_comment("/// doc"), "");
+    // Documented limits: a raw string is tracked like a plain one, and a char literal `'"'`
+    // starts a string, so the comment after it is kept.
+    assert_eq!(
+        without_comment(r##"r#"http://x"#; // c"##),
+        r##"r#"http://x"#; "##
+    );
+    assert_eq!(
+        without_comment(r#"let q = '"'; // c"#),
+        r#"let q = '"'; // c"#
     );
 }
 
