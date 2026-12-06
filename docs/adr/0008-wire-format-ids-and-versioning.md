@@ -62,3 +62,10 @@ application error from an infrastructure error.
   old-to-new and new-to-old decoding are tested.
 - 2026-12-06: `CallError::Quarantined` added for calls refused during a quarantine
   (ADR 0006).
+- 2026-12-06: Enums. `#[derive(raftor::Message)]` on an enum implements the codec's `Value`:
+  `#[id(n)]` on every variant and on every field of a struct variant. A value is
+  length-delimited and holds exactly one field, keyed by the variant's id, whose value is the
+  variant's fields encoded like a message (empty for a unit variant), as a protobuf `oneof`.
+  Variants can be added; a reader fails with `DecodeError::UnknownVariant` on one it does not
+  know, because no default variant exists to fall back to. Grain method errors, usually
+  enums, need this once calls are serialized (ROADMAP step 4).
