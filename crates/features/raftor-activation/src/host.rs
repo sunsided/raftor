@@ -360,7 +360,8 @@ impl Host {
     /// runs as one made here would, under the shorter of the caller's remaining time and
     /// this host's call timeout, and carries the caller's call chain, so a cycle across
     /// nodes fails with [`CallError::Deadlock`]. A grain type not registered here answers
-    /// [`CallError::Unavailable`].
+    /// [`CallError::Unavailable`], and a call for another interface or version than the
+    /// registered type serves answers [`CallError::VersionMismatch`] without running.
     ///
     /// The call is queued before the returned future is first polled, as with
     /// [`GrainRef::invoke`]: dropping the future unpolled cancels the call, but the turn may

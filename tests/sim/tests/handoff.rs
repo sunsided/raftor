@@ -9,7 +9,6 @@ use raftor::__private::Grain as _;
 use raftor::CallError;
 use raftor::GrainId;
 use raftor::GrainKey;
-use raftor::InterfaceId;
 use raftor::MethodId;
 use raftor::RemoteCall;
 use raftor_domain::CallChain;
@@ -77,8 +76,8 @@ fn ask_owner(
     let request = Request {
         call: RemoteCall {
             grain: grain(),
-            interface: InterfaceId(1),
-            version: 1,
+            interface: Counter::INTERFACE_ID,
+            version: Counter::VERSION,
             method: MethodId(1),
             args: Vec::new(),
             chain: CallChain::root(),
