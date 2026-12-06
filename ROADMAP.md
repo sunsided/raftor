@@ -8,7 +8,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | Part | State |
 |---|---|
 | `bins/raftor` (package `raftor-bin`) | Stub that installs telemetry |
-| `raftor-memstore` | Raft log storage only; no state machine, no tests |
+| `raftor-memstore` | Raft log storage only, no state machine; passes openraft's log-storage suite |
 | `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
@@ -100,8 +100,7 @@ iceoryx2 is deferred (ADR 0014).
 
 - `raftor-raft-store` encodes entries and metadata as JSON (from the upstream example);
   ADR 0008 asks for postcard with a format-version byte in the Raft log.
-- `raftor-memstore` has no state machine and does not run openraft's test suite; step 3
-  retires it.
+- `raftor-memstore` has no state machine; step 3 retires it.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
 - Release automation (crates.io, changelogs) is not set up; every crate has
   `publish = false` until an API is ready to publish.
