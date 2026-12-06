@@ -112,6 +112,9 @@ struct Entry<G: Grain> {
     wake: Arc<Notify>,
     /// Names of the registered timers.
     timers: HashSet<&'static str>,
+    /// Whether this node no longer serves the grain ([`Arena::retire`]): the activation
+    /// runs what is queued and then goes, and its timers stop.
+    retiring: bool,
 }
 
 impl<G: Grain> Entry<G> {
@@ -270,6 +273,7 @@ impl<G: Grain> Arena<G> {
             last_call: now,
             wake: Arc::new(Notify::new()),
             timers: HashSet::new(),
+            retiring: false,
         });
         if entry.generation == generation {
             inner.next_generation = inner.next_generation.wrapping_add(1);
@@ -337,7 +341,7 @@ impl<G: Grain> Arena<G> {
         let Some(entry) = inner.entries.get_mut(id) else {
             return false;
         };
-        if entry.generation != generation || !entry.timers.contains(name) {
+        if entry.generation != generation || !entry.timers.contains(name) || entry.retiring {
             return false;
         }
 
@@ -380,6 +384,24 @@ impl<G: Grain> Arena<G> {
 
         let before = inner.entries.len();
         inner.entries.retain(|_, entry| !entry.is_quiet());
+
+        before.saturating_sub(inner.entries.len())
+    }
+
+    /// Deactivate the activations of every grain `moved` names, which this node no longer
+    /// serves: idle ones at once, the others once their queued turns have run, so a Handoff
+    /// drains them. Returns how many were deactivated at once.
+    pub(crate) fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
+        let mut inner = lock(&self.inner);
+        let before = inner.entries.len();
+        inner
+            .entries
+            .retain(|id, entry| !(entry.is_quiet() && moved(id)));
+        for (id, entry) in &mut inner.entries {
+            if !entry.retiring && moved(id) {
+                entry.retiring = true;
+            }
+        }
 
         before.saturating_sub(inner.entries.len())
     }
@@ -433,7 +455,7 @@ impl<G: Grain> Arena<G> {
             .expect("a task runs only for an entry");
         drop_ended_calls(entry, now);
         let Some(head) = entry.queue.front() else {
-            if fenced {
+            if fenced || entry.retiring {
                 inner.entries.remove(id);
                 return Next::Parked;
             }
@@ -485,6 +507,19 @@ impl<G: Grain> Arena<G> {
     /// Clear the failure record of `id` after it activated.
     pub(crate) fn activation_succeeded(&self, id: &GrainId) {
         lock(&self.inner).failures.remove(id);
+    }
+
+    /// Drop the activation of `id`, whose shard this node no longer owns, before it loaded,
+    /// and answer its queued calls and the `held` ones its task took with
+    /// [`CallError::Unavailable`]. Not a failure of the grain: it gets no quarantine strike.
+    pub(crate) fn refuse_moved(&self, id: &GrainId, held: Vec<Envelope<G>>) {
+        let entry = lock(&self.inner).entries.remove(id);
+        let queued = entry.into_iter().flat_map(|entry| entry.queue);
+        for envelope in held.into_iter().chain(queued) {
+            if let Envelope::Call { request, .. } = envelope {
+                G::fail(request, CallError::Unavailable);
+            }
+        }
     }
 
     /// Remove the activation of `id` after it failed to activate, and count the failure

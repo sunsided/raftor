@@ -7,6 +7,7 @@ use futures_util::future::select;
 use raftor_domain::BoxFuture;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Request;
+use raftor_domain::remote::Response;
 use raftor_rt::RuntimeRef;
 
 use crate::Router;
@@ -39,17 +40,17 @@ impl Inbound {
     }
 
     /// Whether this node may run `request`: it owns the request's shard under the request's
-    /// Epoch. A sender with a newer table than this node's is waited for, within the call's
-    /// remaining time, or [`ONE_WAY_WAIT`] for a message without a deadline. If the wait
-    /// runs out, the request is checked against this node's table as it is.
+    /// Epoch and is not handing it off. A sender with a newer table than this node's is
+    /// waited for, within the call's remaining time, or [`ONE_WAY_WAIT`] for a message
+    /// without a deadline. If the wait runs out, the request is checked against this node's
+    /// table as it is.
     ///
     /// # Errors
     ///
-    /// This node's table version, for a [`Response::Stale`] answer, when the route does not
-    /// match or the wait ran out.
-    ///
-    /// [`Response::Stale`]: raftor_domain::remote::Response::Stale
-    pub fn admit(&self, request: &Request) -> BoxFuture<'static, Result<(), u64>> {
+    /// The answer to send instead of running the request: [`Response::Moving`] while this
+    /// node hands the shard off, [`Response::Stale`] with this node's table version when the
+    /// route does not match or the wait ran out.
+    pub fn admit(&self, request: &Request) -> BoxFuture<'static, Result<(), Response>> {
         let (this, grain) = (self.clone(), request.call.grain.clone());
         let (shard, epoch, version) = (request.shard, request.epoch, request.table_version);
         let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
@@ -71,9 +72,13 @@ impl Inbound {
                         && route.shard == shard
                         && route.epoch == epoch =>
                 {
-                    Ok(())
+                    route
+                        .moving_to
+                        .map_or(Ok(()), |to| Err(Response::Moving { to }))
                 }
-                _ => Err(this.router.current_version()),
+                _ => Err(Response::Stale {
+                    table_version: this.router.current_version(),
+                }),
             }
         })
     }

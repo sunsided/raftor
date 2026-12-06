@@ -105,3 +105,19 @@ runs out are reassigned through the crash path.
   it. The bytes are the state machine's: a format byte, then postcard of the snapshot's meta
   and data. The simulation snapshots every 20 entries and keeps no log behind the snapshot;
   without the store, its restarts fail.
+- 2026-12-06: Graceful Handoff as built (`raftor-handoff`, routing, activation).
+  - **Owner:** once `BeginHandoff(S, B)` is applied, the owner answers requests for S with
+    `Response::Moving { to: B }` and counts S as remote, so its own callers wait too.
+    Activations of S's grains run what is queued and then deactivate
+    (`Host::retire_moved`, run on every table change).
+  - **Senders:** a "moving" answer, or their own table showing S moving, makes them wait for
+    their next table and try again, within the call's deadline. This does not use up the
+    one retry of a stale route.
+  - **Leader:** the owner sends no confirmation. Instead, the leader commits
+    `CompleteHandoff` once S has been moving for a drain period that covers the owner's
+    cancellation grace period (`complete_handoffs`). A turn still running on A after that is
+    fenced by Epoch.
+  - **Epoch fencing:** an activation writes under the Epoch its shard had when the
+    activation loaded (`Remote::epoch`), not the Epoch at commit time. A node whose table is
+    out of date therefore cannot write over the new owner's records, even after reloading
+    them.

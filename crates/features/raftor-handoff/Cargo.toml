@@ -1,0 +1,18 @@
+[package]
+name = "raftor-handoff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's graceful Handoff: the leader completes a shard's move once its owner drained"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+raftor-domain.workspace = true
+raftor-rt.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

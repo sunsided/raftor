@@ -1294,6 +1294,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "raftor-handoff"
+version = "0.1.0"
+dependencies = [
+ "raftor-domain",
+ "raftor-rt",
+ "tracing",
+]
+
+[[package]]
 name = "raftor-macros"
 version = "0.1.0"
 dependencies = [
@@ -1358,6 +1367,7 @@ dependencies = [
  "raftor",
  "raftor-control",
  "raftor-domain",
+ "raftor-handoff",
  "raftor-membership",
  "raftor-raft-store",
  "raftor-rt",

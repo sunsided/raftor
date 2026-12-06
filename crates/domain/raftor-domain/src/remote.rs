@@ -9,6 +9,10 @@
 //! answers [`Response::Stale`] with its own table version, and the sender refreshes its
 //! route and sends once more (ADR 0003). A second rejection fails the call with
 //! [`CallError::Unavailable`], so a request reaches at most two nodes.
+//!
+//! While the owner hands the shard off (ADR 0010), it answers [`Response::Moving`]; the
+//! sender waits for its next table and sends again, for as long as the call's deadline
+//! allows.
 
 use std::time::Duration;
 
@@ -61,12 +65,23 @@ pub enum Response {
         /// The receiver's table version.
         table_version: u64,
     },
+    /// The node owns the shard but is handing it off to `to`; the sender waits until its own
+    /// table moved on and sends again, as often as the call's deadline allows.
+    Moving {
+        /// The node receiving the shard.
+        to: NodeId,
+    },
 }
 
 /// Where calls to grains owned by other nodes go.
 pub trait Remote: Send + Sync {
     /// Whether another node owns `grain`, so that calls to it go through [`Remote::call`].
     fn is_remote(&self, grain: &GrainId) -> bool;
+
+    /// The Epoch under which this node owns `grain`'s shard, which its activation writes
+    /// under, also while a Handoff drains the shard; `None` when another node owns it or
+    /// no node does yet.
+    fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
 
     /// Deliver `call` to the grain's owner and return the encoded reply.
     ///

@@ -9,6 +9,8 @@
 //! A request carries the route its sender used ([`Outbound`]). A receiver that disagrees
 //! ([`Inbound`]) answers with its own table version; the sender then calls
 //! [`Router::refresh`] to wait until its node has applied that version, and retries once.
+//! An owner handing the shard off answers that it is moving; the sender then waits for its
+//! next table and retries, within the call's deadline.
 //!
 //! [`ControlState::last_applied`]: raftor_domain::control::ControlState::last_applied
 
@@ -39,6 +41,8 @@ pub struct Route {
     pub epoch: Epoch,
     /// The table version the route was read from.
     pub table_version: u64,
+    /// The node a Handoff is moving the shard to; while set, the owner refuses calls.
+    pub moving_to: Option<NodeId>,
 }
 
 /// Resolves grains to routes from a node's view of the control plane.
@@ -66,6 +70,7 @@ impl Router {
             shard: shard.first,
             epoch: shard.epoch,
             table_version: state.last_applied(),
+            moving_to: shard.moving_to,
         })
     }
 

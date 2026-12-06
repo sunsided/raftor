@@ -15,12 +15,14 @@ use std::time::Duration;
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt_tokio::TokioRuntime;
 use raftor::MemoryNetwork;
+use raftor::MemoryStorage;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftLease;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
 use raftor_domain::lease::Lease as _;
+use raftor_handoff::complete_handoffs;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
@@ -57,6 +59,10 @@ pub struct Members {
     pub grain_nodes: BTreeMap<String, raftor::Node>,
 }
 
+/// How long a Handoff drains before the leader completes it: the grain nodes' cancellation
+/// grace period, so turns running on the old owner commit first.
+pub const DRAIN: Duration = Duration::from_secs(5);
+
 /// The Lease period of every host: above the election timeout of at most 600 ms.
 pub const LEASE: Duration = Duration::from_secs(2);
 
@@ -76,8 +82,17 @@ pub struct Formation {
     hosts: u64,
     /// Whether hosts run voter maintenance after they join.
     maintained: bool,
-    /// The network of the hosts' grain nodes; `None` runs no grains.
-    grains: Option<MemoryNetwork>,
+    /// What the hosts' grain nodes share; `None` runs no grains.
+    grains: Option<Grains>,
+}
+
+/// What the grain nodes of a formation share.
+#[derive(Clone)]
+struct Grains {
+    /// How they call each other.
+    network: MemoryNetwork,
+    /// Where they keep Grain State, as a shared database would.
+    storage: Arc<MemoryStorage>,
 }
 
 impl Formation {
@@ -128,13 +143,24 @@ impl Formation {
     }
 
     /// Like [`Formation::new`], with hosts that run a grain node ([`Counter`]) once they
-    /// joined, routed by their control node and connected by one [`MemoryNetwork`].
+    /// joined, routed by their control node, connected by one [`MemoryNetwork`] and sharing
+    /// one store. Every host also completes Handoffs while it leads, after [`DRAIN`].
     #[must_use]
     pub fn with_grains(seed: u64) -> Self {
+        let grains = Grains {
+            network: MemoryNetwork::new(),
+            storage: Arc::new(MemoryStorage::new()),
+        };
         Self {
-            grains: Some(MemoryNetwork::new()),
+            grains: Some(grains),
             ..Self::new(seed)
         }
+    }
+
+    /// The network of the grain nodes, in a formation made [`Formation::with_grains`].
+    #[must_use]
+    pub fn network(&self) -> Option<MemoryNetwork> {
+        self.grains.as_ref().map(|grains| grains.network.clone())
     }
 
     /// Add host `name`, which finds peers through `discovery`; `bootstrap` designates the one
@@ -239,8 +265,8 @@ struct HostStart {
     bootstrap: Option<Settings>,
     /// Whether to run voter maintenance after joining.
     maintained: bool,
-    /// The network to run a grain node on after joining, if any.
-    grains: Option<MemoryNetwork>,
+    /// What to run a grain node with after joining, if any.
+    grains: Option<Grains>,
     /// Where to find peers.
     discovery: Arc<dyn Discovery>,
     /// Raft timing.
@@ -284,14 +310,18 @@ impl HostStart {
         join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &*runtime).await?;
         self.report(|members| members.joined.insert(self.name.clone()));
 
-        if let Some(network) = &self.grains {
+        if let Some(shared) = &self.grains {
             let view: Arc<dyn ControlView> = node.clone();
             let grains = raftor::Node::builder()
                 .runtime(runtime.clone())
-                .cluster(id, view, network)
+                .storage(shared.storage.clone())
+                .cluster(id, view, &shared.network)
                 .grain::<Counter>()
                 .build();
             self.report(|members| members.grain_nodes.insert(self.name.clone(), grains));
+
+            let (node, runtime) = (node.clone(), runtime.clone());
+            tokio::spawn(async move { complete_handoffs(&*node, &*runtime, DRAIN).await });
         }
 
         if self.maintained {

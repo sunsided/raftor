@@ -81,6 +81,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::Weak;
 
 pub use raftor_activation::Config;
 pub use raftor_activation::ExclusiveContext;
@@ -286,7 +287,7 @@ impl NodeBuilder {
         if let Some(cluster) = &self.cluster {
             let router = Router::new(Arc::clone(&cluster.view));
             let transport = Arc::new(cluster.network.clone());
-            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime));
+            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime.clone()));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 
@@ -297,9 +298,22 @@ impl NodeBuilder {
             .build();
         if let (Some(cluster), Some(inbound)) = (&self.cluster, inbound) {
             cluster.network.attach(cluster.id, &host, inbound);
+            let follow = follow_routes(Arc::downgrade(&host), Arc::clone(&cluster.view));
+            runtime.spawn(Box::pin(follow));
         }
 
         Node { host }
+    }
+}
+
+/// Retire the activations of grains `host` no longer serves whenever the routes in `view`
+/// change, such as when a Handoff of their shard begins, for as long as the host exists.
+async fn follow_routes(host: Weak<Host>, view: Arc<dyn ControlView>) {
+    let mut seen = view.current().last_applied();
+    loop {
+        seen = view.applied_past(seen).await.last_applied();
+        let Some(host) = host.upgrade() else { return };
+        host.retire_moved();
     }
 }
 
