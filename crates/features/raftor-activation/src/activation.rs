@@ -184,7 +184,8 @@ impl<G: Grain> Activation<G> {
                 let panicked = shared_turn(arena, id, &body, envelope).await;
                 // Release the body before reporting, so `Arc::get_mut` succeeds afterwards.
                 drop(body);
-                let _ = done.send(panicked);
+                // If the drive loop is gone, nobody waits for the outcome.
+                done.send(panicked).ok();
             }));
         };
 
@@ -197,14 +198,14 @@ impl<G: Grain> Activation<G> {
                 biased;
                 Some(turn_panicked) = finished_turns.recv() => {
                     finished = 1;
-                    in_flight -= 1;
+                    in_flight = in_flight.saturating_sub(1);
                     panicked |= turn_panicked;
                 }
                 () = self.wake.notified() => {}
             }
 
             let admitted = self.arena.finish_shared(&self.id, finished);
-            in_flight += admitted.len();
+            in_flight = in_flight.saturating_add(admitted.len());
             admitted.into_iter().for_each(spawn);
         }
 

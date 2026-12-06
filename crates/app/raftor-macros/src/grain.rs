@@ -64,9 +64,11 @@ fn check_impl(item: &ItemImpl) -> syn::Result<()> {
 /// The grain type's name, from `impl Name`.
 fn grain_name(item: &ItemImpl) -> syn::Result<syn::Ident> {
     match &*item.self_ty {
-        syn::Type::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
-            Ok(path.path.segments[0].ident.clone())
-        }
+        syn::Type::Path(path) if path.qself.is_none() => path
+            .path
+            .get_ident()
+            .cloned()
+            .ok_or_else(|| syn::Error::new(path.span(), "expected `impl GrainName`")),
         other => Err(syn::Error::new(other.span(), "expected `impl GrainName`")),
     }
 }
@@ -121,7 +123,9 @@ fn request_enum(request: &syn::Ident, methods: &[Method]) -> TokenStream {
 
     quote! {
         #[doc = #doc]
-        #[allow(dead_code)]
+        // `allow`, not `expect`: whether the lint fires depends on the user's crate, and an
+        // unfulfilled expectation in generated code would warn there.
+        #[allow(dead_code, reason = "variants are built only by the proxy the user calls")]
         pub enum #request {
             #( #[doc(hidden)] #variants, )*
         }
@@ -176,7 +180,7 @@ fn proxy_type(
             }
         }
 
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a grain may not call every method of its proxy")]
         impl #proxy {
             /// The grain this reference addresses.
             pub fn id(&self) -> &#private::GrainId {
@@ -260,7 +264,7 @@ fn dispatch_fns(request: &syn::Ident, methods: &[Method]) -> TokenStream {
             ctx: &'a mut #private::ExclusiveContext<'b, Self>,
             request: Self::Request,
         ) -> #private::BoxFuture<'a, #private::Reply> {
-            #[allow(unreachable_patterns)]
+            #[allow(unreachable_patterns, reason = "the catch-all is dead when every method has this kind")]
             match request {
                 #( #exclusive_arms )*
                 _ => unreachable!("shared request dispatched as an exclusive turn"),
@@ -272,7 +276,7 @@ fn dispatch_fns(request: &syn::Ident, methods: &[Method]) -> TokenStream {
             ctx: #private::SharedContext<'a, Self>,
             request: Self::Request,
         ) -> #private::BoxFuture<'a, #private::Reply> {
-            #[allow(unreachable_patterns)]
+            #[allow(unreachable_patterns, reason = "the catch-all is dead when every method has this kind")]
             match request {
                 #( #shared_arms )*
                 _ => unreachable!("exclusive request dispatched as a shared turn"),

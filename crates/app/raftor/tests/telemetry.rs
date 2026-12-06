@@ -34,7 +34,10 @@ impl<S: tracing::Subscriber> Layer<S> for Spans {
     fn on_new_span(&self, attrs: &Attributes<'_>, _id: &Id, _ctx: Context<'_, S>) {
         let mut line = attrs.metadata().name().to_owned();
         attrs.record(&mut Fields(&mut line));
-        self.0.lock().unwrap().push(line);
+        self.0
+            .lock()
+            .expect("no test panics while it records")
+            .push(line);
     }
 }
 
@@ -43,7 +46,8 @@ struct Fields<'a>(&'a mut String);
 
 impl Visit for Fields<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        let _ = write!(self.0, " {}={value:?}", field.name());
+        // Writing to a String cannot fail.
+        write!(self.0, " {}={value:?}", field.name()).ok();
     }
 }
 

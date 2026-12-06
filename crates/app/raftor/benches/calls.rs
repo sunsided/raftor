@@ -31,7 +31,9 @@ fn latency(c: &mut Criterion) {
     let _entered = runtime.enter();
     let node = Node::builder().grain::<Account>().build();
     let account: AccountRef = node.get(1);
-    runtime.block_on(account.deposit(1)).unwrap();
+    runtime
+        .block_on(account.deposit(1))
+        .expect("the first deposit succeeds");
 
     let mut group = c.benchmark_group("latency");
     group.bench_function("shared", |b| {
@@ -55,10 +57,18 @@ fn throughput(c: &mut Criterion) {
     group.throughput(Throughput::Elements(BATCH));
     group.bench_function("exclusive_batch", |b| {
         b.to_async(&runtime).iter_batched(
-            || (0..BATCH).map(|i| accounts[usize::try_from(i % GRAINS).unwrap()].deposit(1)),
+            || {
+                accounts
+                    .iter()
+                    .cycle()
+                    .zip(0..BATCH)
+                    .map(|(account, _)| account.deposit(1))
+            },
             |calls| async {
                 for call in calls.map(tokio::spawn).collect::<Vec<_>>() {
-                    call.await.unwrap().unwrap();
+                    call.await
+                        .expect("the call task does not panic")
+                        .expect("the deposit succeeds");
                 }
             },
             BatchSize::SmallInput,

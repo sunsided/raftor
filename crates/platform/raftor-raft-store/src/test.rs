@@ -29,6 +29,10 @@ use crate::FjallLogStore;
 /// and is removed after it.
 struct FjallStoreBuilder {}
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's StoreBuilder is async, while opening the store is synchronous"
+)]
 impl StoreBuilder<TypeConfig, FjallLogStore<TypeConfig>, Arc<MemStateMachine>, TempDir>
     for FjallStoreBuilder
 {
@@ -103,10 +107,7 @@ fn test_reopen_reads_back_vote_and_logs() {
             let entries = store.try_get_log_entries(..).await.unwrap();
             assert_eq!(
                 vec![3, 4],
-                entries
-                    .iter()
-                    .map(|entry| entry.index())
-                    .collect::<Vec<_>>()
+                entries.iter().map(RaftEntry::index).collect::<Vec<_>>()
             );
         }
     });

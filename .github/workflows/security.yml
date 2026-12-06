@@ -1,0 +1,45 @@
+# Dependency submission (SPDX SBOM). Reporting only, never a required status check.
+# Code scanning (CodeQL, clippy and zizmor as SARIF) needs a public repository or GitHub Code
+# Security; add those jobs when the repository becomes public.
+name: Security
+
+# Submissions describe the default branch; PRs get no write token.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dependencies:
+    name: SBOM and dependency submission
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-sbom
+      - name: Write the SPDX SBOM from Cargo metadata
+        run: |
+          mkdir -p sbom
+          cargo sbom --output-format spdx_json_2_3 > sbom/raftor.spdx.json
+      # Adds the transitive Cargo graph, which static Cargo.lock parsing does not provide.
+      - uses: advanced-security/spdx-dependency-submission-action@b009efcf8b9d562a4569d2028c276522232e631f # v0.4.0
+        with:
+          filePath: sbom
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/
+          if-no-files-found: error

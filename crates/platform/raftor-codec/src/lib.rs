@@ -37,6 +37,16 @@ pub enum Wire {
     Len = 2,
 }
 
+impl Wire {
+    /// The wire type's three-bit code, as it appears in a field key.
+    pub(crate) fn bits(self) -> u64 {
+        match self {
+            Self::Varint => 0,
+            Self::Len => 2,
+        }
+    }
+}
+
 /// Why a byte sequence could not be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {

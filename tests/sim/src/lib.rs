@@ -14,6 +14,8 @@
 //! from another thread, and the workspace builds with `--cfg tokio_unstable`
 //! (`.cargo/config.toml`), under which turmoil also seeds tokio's own randomness.
 
+#![forbid(unsafe_code)]
+
 pub mod network;
 pub mod state_machine;
 
@@ -58,18 +60,30 @@ pub mod typ {
             AsyncRuntime = DeterministicRng<TokioRuntime>,
     );
 
+    /// A node's id; node `n` is turmoil host `node-n`.
     pub type NodeId = u64;
+    /// A Raft node of the simulation.
     pub type Raft =
         openraft::Raft<TypeConfig, std::sync::Arc<crate::state_machine::KvStateMachine>>;
+    /// A vote.
     pub type Vote = openraft::alias::VoteOf<TypeConfig>;
+    /// A log id.
     pub type LogId = openraft::alias::LogIdOf<TypeConfig>;
+    /// A snapshot's metadata.
     pub type SnapshotMeta = openraft::alias::SnapshotMetaOf<TypeConfig>;
+    /// A snapshot's bytes.
     pub type SnapshotData = std::io::Cursor<Vec<u8>>;
+    /// A snapshot.
     pub type Snapshot = openraft::alias::SnapshotOf<TypeConfig, SnapshotData>;
+    /// The append-entries RPC request.
     pub type AppendEntriesRequest = openraft::raft::AppendEntriesRequest<TypeConfig>;
+    /// The append-entries RPC result.
     pub type AppendResult = openraft::raft::AppendResult<TypeConfig>;
+    /// The vote RPC request.
     pub type VoteRequest = openraft::raft::VoteRequest<TypeConfig>;
+    /// The vote RPC response.
     pub type VoteResponse = openraft::raft::VoteResponse<TypeConfig>;
+    /// The install-snapshot RPC response.
     pub type SnapshotResponse = openraft::raft::SnapshotResponse<TypeConfig>;
 }
 
@@ -88,6 +102,7 @@ pub struct Shared {
 
 impl Shared {
     /// The node that currently believes it is leader with the highest term, if any.
+    #[must_use]
     pub fn leader(&self) -> Option<(NodeId, Arc<Raft>)> {
         self.rafts
             .iter()
@@ -104,8 +119,11 @@ impl Shared {
 
 /// A simulated cluster.
 pub struct Cluster {
+    /// The turmoil simulation that runs the nodes and the client.
     pub sim: turmoil::Sim<'static>,
+    /// State shared with the hosts and the client.
     pub shared: Arc<Mutex<Shared>>,
+    /// The ids of all nodes, `1..=size`.
     nodes: Vec<NodeId>,
     /// Writes the client must have acknowledged before the cluster counts as converged.
     writes: usize,
@@ -117,6 +135,11 @@ pub struct Cluster {
 
 impl Cluster {
     /// Start `size` nodes; node 1 initializes the cluster with all of them as voters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no temporary directory can be created.
+    #[must_use]
     pub fn new(seed: u64, size: u64) -> Self {
         let sim = turmoil::Builder::new()
             .simulation_duration(Duration::from_secs(600))
@@ -151,6 +174,7 @@ impl Cluster {
         cluster
     }
 
+    /// Register node `id` as a turmoil host that opens its log from disk on every start.
     fn spawn(&mut self, id: NodeId, seed: u64, config: Arc<openraft::Config>) {
         let shared = self.shared.clone();
         let voters: BTreeSet<NodeId> = self.nodes.iter().copied().collect();
@@ -193,8 +217,12 @@ impl Cluster {
 
     /// Run a client that writes `count` unique keys through whichever node leads, retrying a
     /// key until it is acknowledged. A timed-out write may still commit; that is allowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count` does not fit in `usize`.
     pub fn client(&mut self, count: u64) {
-        self.writes = count as usize;
+        self.writes = usize::try_from(count).expect("write count fits in usize");
         let shared = self.shared.clone();
         self.sim.client("client", async move {
             for serial in 0..count {
@@ -224,8 +252,12 @@ impl Cluster {
 
     /// Step the simulation until `done` holds or `limit` of simulated time passes, checking
     /// election safety after every step. Returns whether `done` held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a simulated host fails, or if two nodes lead in one term.
     pub fn run_until(&mut self, limit: Duration, mut done: impl FnMut(&Shared) -> bool) -> bool {
-        let end = self.sim.elapsed() + limit;
+        let end = self.sim.elapsed().saturating_add(limit);
         while self.sim.elapsed() < end {
             self.sim.step().expect("simulation step");
             let mut shared = self.shared.lock().unwrap();
@@ -239,11 +271,19 @@ impl Cluster {
     }
 
     /// Run for `duration` of simulated time.
+    ///
+    /// # Panics
+    ///
+    /// Panics like [`Cluster::run_until`].
     pub fn run_for(&mut self, duration: Duration) {
         self.run_until(duration, |_| false);
     }
 
     /// Crash a node; it stays down until [`Cluster::restart`]. Its storage survives.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a host panicked while it held the shared state.
     pub fn crash(&mut self, id: NodeId) {
         self.sim.crash(host_name(id));
         self.shared.lock().unwrap().rafts.remove(&id);
@@ -283,6 +323,11 @@ impl Cluster {
 
     /// Wait for the client to finish and for every node to be up and to have applied the same
     /// log, then check that their state machines are equal and hold every acknowledged write.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cluster does not converge within `limit`, if the state machines differ,
+    /// or if an acknowledged write is missing.
     pub fn assert_converged(&mut self, limit: Duration) {
         let (all, writes) = (self.nodes.len(), self.writes);
         let converged = self.run_until(limit, |s| {

@@ -1,12 +1,12 @@
 //! The lock behind the arena, swappable for shuttle's in concurrency tests.
 
-#[cfg(feature = "shuttle")]
+#[cfg(shuttle)]
 pub(crate) use shuttle::sync::Mutex;
-#[cfg(feature = "shuttle")]
+#[cfg(shuttle)]
 pub(crate) use shuttle::sync::MutexGuard;
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(shuttle))]
 pub(crate) use std::sync::Mutex;
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(shuttle))]
 pub(crate) use std::sync::MutexGuard;
 
 /// Lock `mutex`, treating poisoning as the bug it is.

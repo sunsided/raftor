@@ -1,0 +1,23 @@
+version = 1
+
+# Default: everything under the project license expression.
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2025 Markus Mayer"
+SPDX-License-Identifier = "EUPL-1.2 OR MIT OR Apache-2.0"
+
+# Crates ported from openraft keep its license. Files carrying their own SPDX header (the
+# ported code) keep that header; the rest of these crates falls back to this entry.
+[[annotations]]
+path = ["crates/platform/raftor-raft-store/**", "tests/sim/**"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2025 Markus Mayer"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+# Examples are public domain so readers can copy them freely.
+[[annotations]]
+path = ["examples/**", "crates/*/*/examples/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2025 Markus Mayer"
+SPDX-License-Identifier = "CC0-1.0"

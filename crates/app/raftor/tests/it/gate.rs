@@ -104,7 +104,11 @@ impl GrainStorage for GatedStorage {
     ) -> raftor::BoxFuture<'a, Result<Etag, StorageError>> {
         Box::pin(async move {
             self.started.fetch_add(1, Ordering::SeqCst);
-            self.permits.acquire().await.unwrap().forget();
+            self.permits
+                .acquire()
+                .await
+                .expect("the test never closes the semaphore")
+                .forget();
             if self.fail.load(Ordering::SeqCst) {
                 return Err(StorageError::Unavailable("injected".into()));
             }

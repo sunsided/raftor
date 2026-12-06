@@ -2,8 +2,12 @@
 name = "raftor-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Field-tagged encoding for Raftor message bodies and grain state"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
 
 [dependencies]
 

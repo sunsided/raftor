@@ -26,12 +26,15 @@ pub struct Log(Arc<Mutex<Vec<String>>>);
 impl Log {
     /// Append `event`.
     pub fn push(&self, event: &str) {
-        self.0.lock().unwrap().push(event.to_owned());
+        self.0
+            .lock()
+            .expect("no test panics while it logs")
+            .push(event.to_owned());
     }
 
     /// Every event so far, oldest first.
     pub fn events(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().expect("no test panics while it logs").clone()
     }
 }
 

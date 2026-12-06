@@ -45,16 +45,23 @@ fn account_grain_runs_under_turmoil() {
 async fn run_accounts(node: &Node) {
     let accounts: Vec<AccountRef> = (0..10).map(|key| node.get(key)).collect();
     for (i, account) in (0_u64..).zip(&accounts) {
-        account.deposit(100 + i).await.unwrap();
-        account.withdraw(i).await.unwrap();
+        account
+            .deposit(i.saturating_add(100))
+            .await
+            .expect("the deposit succeeds");
+        account.withdraw(i).await.expect("the balance covers it");
     }
 
-    assert_eq!(node.activation_count(), 10);
+    assert_eq!(node.activation_count(), 10, "one activation per account");
 
     tokio::time::sleep(Duration::from_secs(60)).await;
 
-    assert_eq!(node.activation_count(), 0);
+    assert_eq!(node.activation_count(), 0, "idle accounts deactivated");
     for account in &accounts {
-        assert_eq!(account.balance().await, Ok(100));
+        assert_eq!(
+            account.balance().await,
+            Ok(100),
+            "balance reloaded from storage"
+        );
     }
 }

@@ -70,6 +70,10 @@ impl<I: Copy + Ord + Add<Duration, Output = I>> Failures<I> {
 
     /// Record a failed activation at `now`, starting or extending a quarantine as `policy`
     /// says.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "`back_off` never exceeds `policy.max`, a few minutes past a current instant"
+    )]
     pub fn record_failure(&mut self, now: I, policy: &Policy) {
         self.consecutive = self.consecutive.saturating_add(1);
         self.until = policy.back_off(self.consecutive).map(|wait| now + wait);

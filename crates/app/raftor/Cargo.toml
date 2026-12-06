@@ -2,8 +2,14 @@
 name = "raftor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Orleans-style virtual actors for Rust"
+keywords = ["actors", "virtual-actors", "orleans", "raft", "distributed"]
+categories = ["concurrency", "asynchronous"]
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
 
 [dependencies]
 raftor-activation.workspace = true

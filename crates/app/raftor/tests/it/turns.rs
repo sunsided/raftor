@@ -38,7 +38,7 @@ impl Probe {
     ) {
         log.push(&format!("{name} start"));
         if let Some(release) = release {
-            release.await.unwrap();
+            release.await.expect("the test keeps the release sender");
         }
         log.push(&format!("{name} end"));
     }
@@ -54,7 +54,7 @@ impl Probe {
     ) {
         log.push(&format!("{name} start"));
         if let Some(release) = release {
-            release.await.unwrap();
+            release.await.expect("the test keeps the release sender");
         }
         log.push(&format!("{name} end"));
     }
@@ -149,7 +149,9 @@ impl Parallel {
         parties: usize,
     ) -> bool {
         arrived.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .expect("one second from now is representable");
         while arrived.load(Ordering::SeqCst) < parties && Instant::now() < deadline {
             std::hint::spin_loop();
         }
@@ -160,7 +162,7 @@ impl Parallel {
     /// Count an exclusive turn.
     #[method(id = 2)]
     fn write(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) -> u64 {
-        self.writes += 1;
+        self.writes = self.writes.saturating_add(1);
         self.writes
     }
 }

@@ -36,7 +36,7 @@ pub(crate) fn read(input: &mut &[u8]) -> Result<u64, DecodeError> {
 
 /// Append the key of field `id` with wire type `wire`.
 pub(crate) fn write_key(id: u32, wire: Wire, buf: &mut Vec<u8>) {
-    write(u64::from(id) << 3 | wire as u64, buf);
+    write(u64::from(id) << 3 | wire.bits(), buf);
 }
 
 /// Read a field key and split it into id and wire type.
@@ -48,7 +48,7 @@ pub(crate) fn read_key(input: &mut &[u8]) -> Result<(u32, Wire), DecodeError> {
         2 => Wire::Len,
         other => {
             return Err(DecodeError::UnknownWire(
-                u8::try_from(other).expect("masked to three bits"),
+                u8::try_from(other).map_err(|_| DecodeError::OutOfRange)?,
             ));
         }
     };

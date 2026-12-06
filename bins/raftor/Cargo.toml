@@ -1,18 +1,22 @@
 [package]
 name = "raftor-bin"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The Raftor node binary"
 publish = false
 
 [[bin]]
 name = "raftor"
 path = "src/main.rs"
+# The library crate `raftor` owns the doc path `raftor/` (cargo#6313).
+doc = false
 
 [dependencies]
 raftor-telemetry.workspace = true
 tracing.workspace = true
 
-# Predates the workspace lints; opts in when reworked.
 [lints]
+workspace = true

@@ -162,7 +162,7 @@ mod tests {
         let sleeper = rt.clone();
         rt.spawn(Box::pin(async move {
             sleeper.sleep(Duration::from_secs(30)).await;
-            let _ = tx.send(sleeper.now());
+            tx.send(sleeper.now()).ok();
         }));
 
         let woke = rx.await.expect("spawned task ran");

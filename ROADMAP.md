@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-12-06 (steps 1 and 2 done). Next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
+Status as of 2026-12-06 (steps 1 and 2 done; repository hardened: Taskfile, CI, High-assurance lints, fuzzing, REUSE). Next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
 and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 ## Current state
@@ -8,7 +8,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | Part | State |
 |---|---|
 | `bins/raftor` (package `raftor-bin`) | Stub that installs telemetry |
-| `raftor-memstore` | Raft log storage only; no state machine, no tests |
+| `raftor-memstore` | Raft log storage only, no state machine; passes openraft's log-storage suite |
 | `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
@@ -100,10 +100,10 @@ iceoryx2 is deferred (ADR 0014).
 
 - `raftor-raft-store` encodes entries and metadata as JSON (from the upstream example);
   ADR 0008 asks for postcard with a format-version byte in the Raft log.
-- `raftor-memstore` has no state machine, does not run openraft's test suite, and has
-  broken doc links (excluded from the CI doc job); step 3 retires it.
+- `raftor-memstore` has no state machine; step 3 retires it.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
-- pre-commit runs only `rustfmt`; clippy and tests run in CI only.
+- Release automation (crates.io, changelogs) is not set up; every crate has
+  `publish = false` until an API is ready to publish.
 - Not built in step 1, to be placed in later steps:
   - deadlines and cancellation (ADR 0006): `CallError::Timeout` and `Cancelled` are
     never produced, and the cooperative token with its grace period does not exist;

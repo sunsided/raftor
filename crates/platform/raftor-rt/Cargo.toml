@@ -2,8 +2,12 @@
 name = "raftor-rt"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Time, spawning and randomness behind one interface, for tokio and for simulation"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
 
 [dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }

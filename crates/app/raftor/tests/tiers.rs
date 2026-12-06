@@ -74,7 +74,11 @@ fn tiered_crates() -> BTreeMap<String, Crate> {
     let metadata: Value = serde_json::from_slice(&output.stdout).expect("metadata is JSON");
 
     let mut crates = BTreeMap::new();
-    for package in metadata["packages"].as_array().expect("packages") {
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .expect("metadata lists packages");
+    for package in packages {
         let manifest = PathBuf::from(package["manifest_path"].as_str().expect("manifest"));
         let Some(tier) = Tier::of(&manifest) else {
             continue;

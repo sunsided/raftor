@@ -231,7 +231,7 @@ impl<G: Grain> Arena<G> {
             timers: HashSet::new(),
         });
         if entry.generation == generation {
-            inner.next_generation += 1;
+            inner.next_generation = inner.next_generation.wrapping_add(1);
         }
 
         entry
@@ -310,11 +310,11 @@ impl<G: Grain> Arena<G> {
         let timeout = self.config.idle_timeout;
         let mut inner = lock(&self.inner);
         let before = inner.entries.len();
-        inner
-            .entries
-            .retain(|_, entry| !(entry.is_quiet() && now - entry.last_call >= timeout));
+        inner.entries.retain(|_, entry| {
+            !(entry.is_quiet() && now.saturating_duration_since(entry.last_call) >= timeout)
+        });
 
-        before - inner.entries.len()
+        before.saturating_sub(inner.entries.len())
     }
 
     /// How many activations exist, parked or running.
@@ -326,7 +326,7 @@ impl<G: Grain> Arena<G> {
     /// arena exists.
     pub(crate) fn start_sweeper(self: &Arc<Self>) {
         let (arena, runtime) = (Arc::downgrade(self), self.runtime.clone());
-        let period = self.config.idle_timeout / 4;
+        let period = self.config.idle_timeout.checked_div(4).unwrap_or_default();
         self.runtime.spawn(Box::pin(async move {
             loop {
                 runtime.sleep(period).await;

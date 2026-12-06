@@ -1,0 +1,44 @@
+[package]
+name = "raftor-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "EUPL-1.2 OR MIT OR Apache-2.0"
+description = "libFuzzer targets for Raftor's parsers"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+raftor = { path = "../crates/app/raftor" }
+raftor-codec = { path = "../crates/platform/raftor-codec" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+# A workspace of its own: fuzz builds need nightly and sanitizer flags.
+[workspace]
+
+# A copy of the root table without the assurance deltas: fuzz targets index and unwrap on
+# purpose, and `workspace = true` does not reach a separate workspace.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(tokio_unstable)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+mod_module_files = "deny"
+missing_docs_in_private_items = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+cognitive_complexity = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "allow"

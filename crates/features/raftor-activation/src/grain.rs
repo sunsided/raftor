@@ -86,10 +86,12 @@ where
 {
     Reply::new(move |failure| {
         // The caller may have stopped waiting; then nobody needs the reply.
-        let _ = replier.send(match failure {
-            Some(error) => Err(error.widen()),
-            None => result,
-        });
+        replier
+            .send(match failure {
+                Some(error) => Err(error.widen()),
+                None => result,
+            })
+            .ok();
     })
 }
 
