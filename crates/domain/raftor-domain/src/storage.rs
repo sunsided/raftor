@@ -8,6 +8,9 @@ use std::fmt;
 use crate::BoxFuture;
 use crate::GrainId;
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
+
 /// A shard's ownership generation; writes under an older epoch are refused.
 ///
 /// Single-node runtimes use [`Epoch::ZERO`] until shards exist.

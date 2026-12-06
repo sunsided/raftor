@@ -102,7 +102,9 @@ iceoryx2 is deferred (ADR 0014).
    lease is lost; `L` = 2 s, `D` = 3 s), and with crash reassignment waiting for lease
    expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
    shards yet).
-5. **Fencing and Handoff** (ADRs 0003, 0004): epoch-conditional writes, graceful and crash
+5. **Fencing and Handoff** (ADRs 0003, 0004): ~~epoch-conditional writes~~ (done in the
+   storage contract and its conformance suite; activations still write under
+   `Epoch::ZERO` until they learn their shard's Epoch), graceful and crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the

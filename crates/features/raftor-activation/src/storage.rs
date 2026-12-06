@@ -80,3 +80,18 @@ impl GrainStorage for MemoryStorage {
         Box::pin(async move { result })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The in-memory provider against the shared conformance suite.
+
+    use raftor_domain::storage::conformance;
+
+    use super::MemoryStorage;
+
+    /// The in-memory provider passes the suite, stale-Epoch fencing included (AC-1 of E5).
+    #[tokio::test]
+    async fn passes_the_conformance_suite() {
+        assert_eq!(conformance::run(&MemoryStorage::new()).await, Ok(()));
+    }
+}

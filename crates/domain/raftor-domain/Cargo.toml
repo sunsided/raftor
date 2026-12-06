@@ -15,6 +15,10 @@ serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["serde"] }
 xxhash-rust.workspace = true
 
+[features]
+# The storage conformance suite (`storage::conformance`), for providers' tests.
+conformance = []
+
 [dev-dependencies]
 postcard = { workspace = true, features = ["alloc"] }
 proptest.workspace = true
