@@ -225,7 +225,7 @@ impl HostStart {
 
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
         let log_store = FjallLogStore::<TypeConfig>::open(self.disk.join("raft"))?.inline_io();
-        let machine = ControlStateMachine::default();
+        let machine = ControlStateMachine::with_store(log_store.snapshots()?)?;
         let raft = Raft::new(
             id.0,
             self.config.clone(),

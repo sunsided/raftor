@@ -1275,6 +1275,7 @@ dependencies = [
  "openraft",
  "postcard",
  "raftor-domain",
+ "raftor-raft-store",
  "serde",
  "tokio",
 ]

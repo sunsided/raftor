@@ -4,8 +4,9 @@
 //! ([`network`]). Each node keeps its Raft log in `raftor-raft-store` (fjall) in its own
 //! directory, reopened from disk when the node restarts after a crash. Writes complete inline
 //! ([`FjallLogStore::inline_io`]). The state machine is the control plane's own
-//! ([`ControlStateMachine`]), in memory and kept outside the hosts so that it survives a crash
-//! too. A client bootstraps the cluster and then has nodes join, so the simulation replicates
+//! ([`ControlStateMachine`]), rebuilt on every start from its last snapshot, saved in the same
+//! database, and the log after it; nodes snapshot every 20 entries and purge the log behind
+//! the snapshot, so a restart depends on it. A client bootstraps the cluster and then has nodes join, so the simulation replicates
 //! real control-plane commands. While the
 //! simulation steps, the cluster checks election safety; scenarios then check convergence and
 //! that no acknowledged write is lost.
@@ -164,6 +165,9 @@ impl Cluster {
                 heartbeat_interval: 100,
                 election_timeout_min: 300,
                 election_timeout_max: 600,
+                // Snapshot often and keep no log behind it, so a restart needs the snapshot.
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(20),
+                max_in_snapshot_log_to_keep: 0,
                 ..Default::default()
             }
             .validate()
@@ -200,16 +204,20 @@ impl Cluster {
             })
             .collect();
         let disk = self.disks.path().join(host_name(id));
-        // Called again on every restart: the log is reopened from disk, the state machine in
-        // `shared` carries over.
+        // Called again on every restart: the log and the last snapshot are reopened from disk.
         self.sim.host(host_name(id), move || {
             let (shared, config, voters) = (shared.clone(), config.clone(), voters.clone());
             let disk = disk.clone();
             DeterministicRng::<TokioRuntime>::scope(seed.wrapping_add(id), async move {
                 let result: Result<(), Box<dyn std::error::Error>> = async {
                     let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
+                    // The last start's state machine holds the database open: release it.
+                    shared.lock().unwrap().state_machines.remove(&id);
                     let log_store = FjallLogStore::<TypeConfig>::open(&disk)?.inline_io();
-                    let sm = shared.lock().unwrap().state_machines[&id].clone();
+                    // Rebuilt on every start from the saved snapshot and the log, as after a
+                    // real restart.
+                    let sm = ControlStateMachine::with_store(log_store.snapshots()?)?;
+                    shared.lock().unwrap().state_machines.insert(id, sm.clone());
                     let fresh = sm.last_applied().is_none()
                         && openraft::storage::RaftLogStorage::get_log_state(&mut log_store.clone())
                             .await?

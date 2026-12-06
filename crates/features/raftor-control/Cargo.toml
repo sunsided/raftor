@@ -13,6 +13,7 @@ publish = false
 futures-util.workspace = true
 openraft = { workspace = true, features = ["serde", "type-alias"] }
 postcard.workspace = true
+raftor-raft-store.workspace = true
 raftor-domain.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["sync"] }

@@ -12,7 +12,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
-| `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots); `ControlView` for other features |
+| `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
@@ -76,8 +76,8 @@ iceoryx2 is deferred (ADR 0014).
      per-grain-type metrics, which need a serving node binary to be useful. With step 6: a
      docker compose cluster with Toxiproxy for black-box fault tests of the real binary.
 3. **Control plane** (ADR 0010): ~~the in-memory membership and shard-table state machine in
-   `raftor-domain`~~ (done: `raftor_domain::control`), with its last snapshot persisted next
-   to the log in fjall (ADR 0010 amendment); ~~`raftor-control`~~ (done: the state machine,
+   `raftor-domain`~~ (done: `raftor_domain::control`), ~~with its last snapshot persisted
+   next to the log in fjall~~ (done: `raftor_raft_store::SnapshotStore`); ~~`raftor-control`~~ (done: the state machine,
    run by the turmoil simulation; the network plugs in through openraft's
    `RaftNetworkFactory`, the in-memory one comes with step 4); ~~bootstrap, Discovery and join in
    `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation); ~~voter
@@ -112,9 +112,7 @@ iceoryx2 is deferred (ADR 0014).
     chain (a call made inside a turn gets a fresh `call_timeout`);
   - timers declared shared, and an activation cap with eviction;
   - a system lane in the mailbox, which comes with Graceful Handoff (ADR 0013, amended).
-- The control plane (step 3) keeps its snapshots in memory; persisting the last one next to
-  the log in fjall is still open (ADR 0010, amended). `raftor-control` has no network of
-  its own: the turmoil network lives in `tests/sim`, and the in-memory transport comes with
+- `raftor-control` has no network of its own: the turmoil network lives in `tests/sim`, and the in-memory transport comes with
   step 4.
 - A node declared dead stays dead: when it comes back, its control state lists it, so it
   neither rejoins nor regains a vote. Reviving it needs a command of its own. Until then,
