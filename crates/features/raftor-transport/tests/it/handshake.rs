@@ -13,7 +13,7 @@ use raftor_transport::TrafficKind;
 use raftor_transport::accept;
 use raftor_transport::initiate;
 
-/// The hello of node `node` in cluster 1, registering grain types 1 and 2.
+/// The hello of node `node` in cluster 1; it registers grain types 1 and 2.
 fn hello(node: u64) -> Hello {
     Hello {
         protocol: PROTOCOL,
@@ -58,7 +58,7 @@ async fn another_cluster_is_refused() {
     assert!(matches!(far, Err(Refusal::Cluster { .. })), "{far:?}");
 }
 
-/// A node speaking another protocol version is refused on both sides (AC-3).
+/// A node with another protocol version is refused on both sides (AC-3).
 #[tokio::test]
 async fn another_protocol_is_refused() {
     let mut newer = hello(1);
@@ -106,7 +106,7 @@ async fn garbage_is_refused() {
     assert!(matches!(far, Err(Refusal::Malformed)), "{far:?}");
 }
 
-/// A grain type count that the rest of the hello cannot hold is refused up front.
+/// A grain type count that does not match the rest of the hello is refused.
 #[test]
 fn an_impossible_grain_type_count_is_refused() {
     let mut bytes = raftor_transport::encode_hello(&hello(1));

@@ -37,7 +37,11 @@ pub use crate::handshake::PROTOCOL;
 pub use crate::handshake::Refusal;
 pub use crate::handshake::TrafficKind;
 pub use crate::handshake::accept;
+// For tests and the fuzz target only: production code uses `initiate` and `accept`,
+// which check what they decode.
+#[doc(hidden)]
 pub use crate::handshake::decode as decode_hello;
+#[doc(hidden)]
 pub use crate::handshake::encode as encode_hello;
 pub use crate::handshake::initiate;
 pub use crate::message::DecodeError;

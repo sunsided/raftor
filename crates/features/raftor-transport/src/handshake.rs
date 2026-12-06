@@ -31,8 +31,8 @@ use crate::frame::write_frame;
 /// The protocol version this build speaks.
 pub const PROTOCOL: u16 = 1;
 
-/// The bytes that open every handshake, so that a peer speaking something else entirely
-/// is told apart from a Raftor node with another protocol version.
+/// The bytes that open every handshake. A peer of another protocol entirely sends other
+/// bytes here, so it is told apart from a Raftor node with another protocol version.
 const MAGIC: [u8; 4] = *b"RFTR";
 
 /// What a connection carries. Raft and grain traffic use separate connections, so
@@ -148,7 +148,9 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 /// Accept a connection on `stream`: read the initiator's hello, check it against `ours`,
 /// and answer with `ours` for the traffic kind the initiator asked for. Returns the
 /// initiator's hello. On a mismatch the answer is still sent, so the initiator logs its
-/// own reason, and the connection then ends.
+/// own reason, and the connection then ends. A hello of another protocol version decodes
+/// only up to its version, so the answer to it names [`TrafficKind::Cluster`] in place of
+/// the kind asked for; the initiator refuses on the version first.
 ///
 /// # Errors
 ///
@@ -267,7 +269,8 @@ pub fn decode(bytes: &[u8]) -> Option<Hello> {
         2 => TrafficKind::Grain,
         _ => return None,
     };
-    // Each id takes four bytes: a count that the rest cannot hold is refused up front.
+    // Each id takes four bytes: a count that does not match the rest is refused before any
+    // id is read. Only a hello of this protocol gets here, so the layout is exact.
     let (count, mut rest) = rest.split_first_chunk::<4>()?;
     let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
     if count.checked_mul(4)? != rest.len() {
