@@ -38,3 +38,16 @@ reject mismatches.
   dropping RocksDB. aws-lc-rs may be offered later as a feature for FIPS deployments.
 - 2026-12-04: The transport interface also allows a future same-host shared-memory transport
   (ADR 0014).
+- 2026-12-06: The handshake as built (`raftor_transport::initiate` and `accept`,
+  protocol 1).
+  - The initiator sends a hello: the magic `RFTR`, the protocol version, the Cluster Id,
+    its node id, the traffic kind and its grain type ids. The acceptor checks it and
+    answers with its own hello for the same traffic kind. A hello of another protocol
+    version decodes only up to the version, so the answer to it cannot name the kind;
+    the initiator refuses on the version first.
+  - Both sides check protocol, cluster and grain types, so a mismatch ends the
+    connection on both, each with a logged reason. The acceptor answers even when it
+    refuses, so the initiator can name the mismatch too.
+  - In v1 every node registers the same grain types; the sets must be equal.
+  - A later protocol keeps the magic and the version first, so an older node still reads
+    the version and refuses it cleanly.

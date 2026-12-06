@@ -15,12 +15,14 @@
 //! ```
 //!
 //! The stream is any `AsyncRead + AsyncWrite`: TCP, TLS on top of it, or a simulated
-//! socket. The handshake, security modes and the per-kind connections come next (E6).
+//! socket. Every connection opens with a handshake ([`initiate`], [`accept`]) that keeps
+//! nodes of other clusters, protocol versions or grain types apart.
 
 #![forbid(unsafe_code)]
 
 mod connection;
 mod frame;
+mod handshake;
 mod message;
 
 pub use crate::connection::Client;
@@ -30,6 +32,18 @@ pub use crate::connection::serve;
 pub use crate::frame::MAX_FRAME;
 pub use crate::frame::read_frame;
 pub use crate::frame::write_frame;
+pub use crate::handshake::Hello;
+pub use crate::handshake::PROTOCOL;
+pub use crate::handshake::Refusal;
+pub use crate::handshake::TrafficKind;
+pub use crate::handshake::accept;
+// For tests and the fuzz target only: production code uses `initiate` and `accept`,
+// which check what they decode.
+#[doc(hidden)]
+pub use crate::handshake::decode as decode_hello;
+#[doc(hidden)]
+pub use crate::handshake::encode as encode_hello;
+pub use crate::handshake::initiate;
 pub use crate::message::DecodeError;
 pub use crate::message::FORMAT;
 pub use crate::message::Message;
