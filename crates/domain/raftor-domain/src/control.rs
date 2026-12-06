@@ -39,7 +39,9 @@ pub use crate::control::shard::Shard;
 /// Read access to the committed control-plane state, for features that act on it (routing,
 /// leases, Handoff) without depending on the crate that runs Raft.
 pub trait ControlView: Send + Sync {
-    /// The state as of the last committed command this node applied.
+    /// The state as of the last committed command this node applied. Its
+    /// [`ControlState::last_applied`] is that command's log index; blank and membership
+    /// entries after it do not count.
     fn current(&self) -> Arc<ControlState>;
 
     /// Completes with the state once this node has applied a command committed at a log

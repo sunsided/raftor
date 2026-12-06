@@ -87,4 +87,21 @@ mod state_machine {
         assert_eq!(restored.last_applied(), machine.last_applied());
         assert!(restored.get_current_snapshot().await.unwrap().is_some());
     }
+
+    /// A snapshot of another format version is refused instead of decoded.
+    #[tokio::test]
+    async fn foreign_snapshot_format_is_refused() {
+        let mut machine = Machine::default();
+        apply(&mut machine, 1, bootstrap()).await;
+        let snapshot = machine.build_snapshot().await.unwrap();
+        let mut data = snapshot.snapshot.into_inner();
+        *data.first_mut().unwrap() = 99;
+
+        let error = Machine::default()
+            .install_snapshot(&snapshot.meta, std::io::Cursor::new(data))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

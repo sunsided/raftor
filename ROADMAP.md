@@ -109,5 +109,9 @@ iceoryx2 is deferred (ADR 0014).
     chain (a call made inside a turn gets a fresh `call_timeout`);
   - timers declared shared, and an activation cap with eviction;
   - a system lane in the mailbox, which comes with Graceful Handoff (ADR 0013, amended).
+- The control plane (step 3) keeps its snapshots in memory; persisting the last one next to
+  the log in fjall is still open (ADR 0010, amended). `raftor-control` has no network of
+  its own: the turmoil network lives in `tests/sim`, and the in-memory transport comes with
+  step 4.
 - One lock per grain type guards every activation's queue; the benchmark is the baseline to
   beat if it becomes a bottleneck.

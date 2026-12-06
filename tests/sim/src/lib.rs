@@ -33,6 +33,7 @@ use raftor_control::ControlStateMachine;
 use raftor_domain::Uuid;
 use raftor_domain::control::Command;
 use raftor_domain::control::ControlView;
+use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
 use raftor_raft_store::FjallLogStore;
 use tempfile::TempDir;
@@ -230,20 +231,30 @@ impl Cluster {
     pub fn client(&mut self, count: u64) {
         self.writes = usize::try_from(count).expect("write count fits in usize");
         let shared = self.shared.clone();
+        // Every node is a voter; the setting is the largest odd count that fits.
+        let voters = u8::try_from(self.nodes.len())
+            .ok()
+            .and_then(|n| {
+                if n.is_multiple_of(2) {
+                    n.checked_sub(1)
+                } else {
+                    Some(n)
+                }
+            })
+            .expect("between 1 and 255 nodes");
         self.sim.client("client", async move {
             let bootstrap = Command::Bootstrap {
                 cluster_id: Uuid::from_u128(1),
                 node: raftor_domain::control::NodeId(1),
-                settings: Settings { voters: 3 },
+                settings: Settings { voters },
             };
-            commit(&shared, bootstrap).await;
+            commit(&shared, bootstrap, &Rejection::AlreadyBootstrapped).await;
             shared.lock().unwrap().bootstrapped = true;
 
             for node in JOIN_BASE..JOIN_BASE.saturating_add(count) {
-                let join = Command::Join {
-                    node: raftor_domain::control::NodeId(node),
-                };
-                commit(&shared, join).await;
+                let member = raftor_domain::control::NodeId(node);
+                let join = Command::Join { node: member };
+                commit(&shared, join, &Rejection::AlreadyMember(member)).await;
                 shared.lock().unwrap().acked.insert(node);
             }
             Ok(())
@@ -368,16 +379,26 @@ impl Cluster {
 /// the joined members are visibly fake.
 const JOIN_BASE: u64 = 100;
 
-/// Propose `command` through whichever node leads until one acknowledges that it committed,
-/// accepted or rejected.
-async fn commit(shared: &Mutex<Shared>, command: Command) {
+/// Propose `command` through whichever node leads until one acknowledges that it committed.
+///
+/// A retry of a command whose first attempt timed out but committed is rejected with
+/// `retried`, which counts as committed too.
+///
+/// # Panics
+///
+/// Panics if the command is rejected for any other reason.
+async fn commit(shared: &Mutex<Shared>, command: Command, retried: &Rejection) {
     loop {
         let leader = shared.lock().unwrap().leader();
         if let Some((_, raft)) = leader
-            && let Ok(Ok(_)) =
+            && let Ok(Ok(response)) =
                 tokio::time::timeout(Duration::from_secs(1), raft.client_write(command)).await
         {
-            return;
+            match response.data {
+                Ok(()) => return,
+                Err(rejection) if rejection == *retried => return,
+                Err(rejection) => panic!("{command} rejected: {rejection}"),
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

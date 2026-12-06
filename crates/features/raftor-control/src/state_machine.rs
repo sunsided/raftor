@@ -55,6 +55,11 @@ impl<C> ControlConfig for C where
 {
 }
 
+/// The first byte of every snapshot: version 1 is the postcard encoding of [`Applied`]. Raise
+/// it when that encoding changes, and keep reading the old one while snapshots of it may
+/// still exist.
+const SNAPSHOT_FORMAT: u8 = 1;
+
 /// Everything applied so far; also the snapshot format.
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
@@ -81,7 +86,7 @@ impl<C: ControlConfig> Default for Applied<C> {
 struct StoredSnapshot<C: ControlConfig> {
     /// What the snapshot covers.
     meta: SnapshotMetaOf<C>,
-    /// The postcard encoding of [`Applied`].
+    /// [`SNAPSHOT_FORMAT`], then the postcard encoding of [`Applied`].
     data: Vec<u8>,
 }
 
@@ -127,7 +132,11 @@ impl<C: ControlConfig> Default for ControlStateMachine<C> {
 }
 
 impl<C: ControlConfig> ControlStateMachine<C> {
-    /// The last log entry applied, of any kind; `None` before the first.
+    /// The last Raft log entry applied, of any kind; `None` before the first.
+    ///
+    /// Blank and membership entries advance it, but not the published [`ControlState`],
+    /// whose [`ControlState::last_applied`] is the log index of the last command. A view
+    /// therefore wakes only when the control-plane state may have changed.
     #[must_use]
     pub fn last_applied(&self) -> Option<LogIdOf<C>> {
         self.lock().applied.last_log.clone()
@@ -195,7 +204,8 @@ impl<C: ControlConfig> RaftSnapshotBuilder<C> for ControlStateMachine<C> {
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, Cursor<Vec<u8>>>, io::Error> {
         let mut inner = self.lock();
-        let data = postcard::to_allocvec(&inner.applied).map_err(io::Error::other)?;
+        let mut data = vec![SNAPSHOT_FORMAT];
+        data = postcard::to_extend(&inner.applied, data).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
             last_log_id: inner.applied.last_log.clone(),
             last_membership: inner.applied.membership.clone(),
@@ -254,7 +264,18 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let applied: Applied<C> = postcard::from_bytes(&data).map_err(io::Error::other)?;
+        let applied: Applied<C> = match data.split_first() {
+            Some((&SNAPSHOT_FORMAT, encoded)) => {
+                postcard::from_bytes(encoded).map_err(io::Error::other)?
+            }
+            other => {
+                let format = other.map(|(format, _)| *format);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("snapshot format {format:?}, expected {SNAPSHOT_FORMAT}"),
+                ));
+            }
+        };
         let state = Arc::new(applied.state.clone());
         let mut inner = self.lock();
         inner.applied = applied;
