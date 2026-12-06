@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 timebridge.workspace = true
 timebridge-clock.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

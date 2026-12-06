@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+mod dns;
 mod rng;
 
 use std::future::Future;
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub use crate::dns::resolve;
 pub use timebridge::ExactDuration;
 pub use timebridge::MonotonicClock;
 pub use timebridge::Timestamp;
