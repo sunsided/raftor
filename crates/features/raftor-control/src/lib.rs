@@ -7,16 +7,20 @@
 //! are plugged in where the `Raft` is built.
 //!
 //! Other features read the committed state through [`ControlView`], which the state machine
-//! implements, without depending on this crate.
+//! implements, and bootstrap or join through [`ControlNode`], which [`RaftControlNode`]
+//! implements over a running Raft instance, without depending on this crate.
 //!
 //! [`Command`]: raftor_domain::control::Command
 //! [`Rejection`]: raftor_domain::control::Rejection
 //! [`ControlView`]: raftor_domain::control::ControlView
+//! [`ControlNode`]: raftor_domain::control::ControlNode
 //! [`ControlState`]: raftor_domain::control::ControlState
 
 #![forbid(unsafe_code)]
 
+mod node;
 mod state_machine;
 
+pub use crate::node::RaftControlNode;
 pub use crate::state_machine::ControlConfig;
 pub use crate::state_machine::ControlStateMachine;

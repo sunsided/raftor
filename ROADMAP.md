@@ -13,7 +13,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots); `ControlView` for other features |
-| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers |
+| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -79,7 +79,8 @@ iceoryx2 is deferred (ADR 0014).
    `raftor-domain`~~ (done: `raftor_domain::control`), with its last snapshot persisted next
    to the log in fjall (ADR 0010 amendment); ~~`raftor-control`~~ (done: the state machine,
    run by the turmoil simulation; the network plugs in through openraft's
-   `RaftNetworkFactory`, the in-memory one comes with step 4); bootstrap, Discovery and join in `raftor-membership`. (The
+   `RaftNetworkFactory`, the in-memory one comes with step 4); ~~bootstrap, Discovery and join in
+   `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation). (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching over an in-memory transport. Leases, with their period and drift bound fixed

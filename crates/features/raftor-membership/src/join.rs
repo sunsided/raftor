@@ -1,0 +1,152 @@
+//! Joining a cluster through Discovery, or founding one (ADR 0010).
+//!
+//! [`join_or_bootstrap`] runs once when a node starts:
+//!
+//! ```mermaid
+//! flowchart TD
+//!     start([start]) --> member{already a member?}
+//!     member -- yes --> done([done])
+//!     member -- no --> discover[ask Discovery for peers]
+//!     discover --> ask[ask each peer for its Cluster Id]
+//!     ask -- a peer has one --> join[ask it, or the leader it names, to admit this node]
+//!     join -- admitted --> done
+//!     join -- not admitted --> wait
+//!     ask -- none has one --> designated{bootstrap node?}
+//!     designated -- yes --> found[found the cluster] --> done
+//!     designated -- no --> wait[back off]
+//!     wait --> discover
+//! ```
+//!
+//! Only the designated bootstrap node ever founds a cluster, and only after no peer reported
+//! one, so a bootstrap node with a lost disk joins the cluster its peers run. Every other node
+//! retries until a peer answers, forever if need be.
+
+use std::io;
+use std::time::Duration;
+
+use raftor_domain::BoxFuture;
+use raftor_domain::Uuid;
+use raftor_domain::control::Admission;
+use raftor_domain::control::ControlNode;
+use raftor_domain::control::NodeId;
+use raftor_domain::control::Settings;
+use raftor_rt::Runtime;
+
+use crate::Discovery;
+
+/// The wait after the first failed attempt; it doubles up to [`MAX_RETRY`].
+pub const FIRST_RETRY: Duration = Duration::from_millis(100);
+
+/// The longest wait between attempts.
+pub const MAX_RETRY: Duration = Duration::from_secs(5);
+
+/// Requests to other nodes during startup.
+pub trait PeerClient: Send + Sync {
+    /// The Cluster Id of the node at `peer`; `None` if it belongs to no cluster yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached.
+    fn cluster_id<'a>(&'a self, peer: &'a str) -> BoxFuture<'a, io::Result<Option<Uuid>>>;
+
+    /// Ask the node at `peer` to admit `node`, reachable at `addr`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached or fails to admit the node.
+    fn join<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        addr: &'a str,
+    ) -> BoxFuture<'a, io::Result<Admission>>;
+}
+
+/// Who this node is and whether it may found a cluster.
+#[derive(Clone, Debug)]
+pub struct Startup {
+    /// This node's id ([`crate::identity::load_or_create`]).
+    pub node: NodeId,
+    /// The address other nodes reach this node at (`host:port`).
+    pub addr: String,
+    /// The settings to found a cluster with, on the one designated bootstrap node; `None`
+    /// on every other node.
+    pub bootstrap: Option<Settings>,
+}
+
+/// Make this node a member: nothing if it already is, otherwise join the cluster a peer
+/// reports, or found one if this is the bootstrap node and no peer reports one. Retries
+/// with backoff until it succeeds.
+///
+/// # Errors
+///
+/// Fails only when the local Raft node fails; unreachable peers are retried.
+pub async fn join_or_bootstrap(
+    startup: &Startup,
+    discovery: &dyn Discovery,
+    peers: &dyn PeerClient,
+    local: &dyn ControlNode,
+    runtime: &dyn Runtime,
+) -> io::Result<()> {
+    if local.is_member().await? {
+        return Ok(());
+    }
+
+    let mut retry = FIRST_RETRY;
+    while !attempt(startup, discovery, peers, local, runtime).await? {
+        runtime.sleep(retry).await;
+        retry = retry.saturating_mul(2).min(MAX_RETRY);
+    }
+
+    Ok(())
+}
+
+/// One round: join through the first peer that reports a cluster, or found one. Returns
+/// whether this node is now a member.
+async fn attempt(
+    startup: &Startup,
+    discovery: &dyn Discovery,
+    peers: &dyn PeerClient,
+    local: &dyn ControlNode,
+    runtime: &dyn Runtime,
+) -> io::Result<bool> {
+    let candidates = discovery.peers().await.unwrap_or_else(|error| {
+        tracing::debug!(%error, "discovery failed");
+        Vec::new()
+    });
+    for peer in &candidates {
+        if let Ok(Some(_)) = peers.cluster_id(peer).await {
+            return Ok(join_through(startup, peers, peer).await);
+        }
+    }
+
+    let Some(settings) = startup.bootstrap else {
+        return Ok(false);
+    };
+
+    let cluster_id = Uuid::from_u64_pair(runtime.random_u64(), runtime.random_u64());
+    local
+        .found(startup.node, startup.addr.clone(), cluster_id, settings)
+        .await?;
+
+    Ok(true)
+}
+
+/// Ask `peer`, and if it does not lead then the leader it names, to admit this node.
+async fn join_through(startup: &Startup, peers: &dyn PeerClient, peer: &str) -> bool {
+    let (node, addr) = (startup.node, startup.addr.as_str());
+    match peers.join(peer, node, addr).await {
+        Ok(Admission::Admitted) => true,
+        Ok(Admission::NotLeader {
+            leader: Some(leader),
+        }) => matches!(
+            peers.join(&leader, node, addr).await,
+            Ok(Admission::Admitted)
+        ),
+        Ok(Admission::NotLeader { leader: None }) => false,
+        Err(error) => {
+            tracing::debug!(%error, peer, "join request failed");
+            false
+        }
+    }
+}

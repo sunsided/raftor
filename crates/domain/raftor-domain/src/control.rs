@@ -19,6 +19,7 @@
 //! ```
 
 mod command;
+mod node;
 mod shard;
 
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ use crate::GrainId;
 use crate::Uuid;
 pub use crate::control::command::Command;
 pub use crate::control::command::Rejection;
+pub use crate::control::node::Admission;
+pub use crate::control::node::ControlNode;
 pub use crate::control::shard::INITIAL_SHARDS;
 pub use crate::control::shard::Shard;
 

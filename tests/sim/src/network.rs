@@ -14,6 +14,7 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
+use openraft::BasicNode;
 use openraft::error::RPCError;
 use openraft::error::ReplicationClosed;
 use openraft::error::StreamingError;
@@ -23,6 +24,14 @@ use openraft::network::RaftNetworkFactory;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::raft::AppendError;
 use openraft::raft::ConflictHint;
+use raftor_control::RaftControlNode;
+use raftor_domain::BoxFuture;
+use raftor_domain::Uuid;
+use raftor_domain::control::Admission;
+use raftor_domain::control::ControlNode as _;
+use raftor_domain::control::ControlView as _;
+use raftor_domain::control::NodeId as DomainNodeId;
+use raftor_membership::PeerClient;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
@@ -30,7 +39,7 @@ use tokio::io::AsyncWriteExt;
 use turmoil::net::TcpStream;
 
 use crate::typ::{
-    AppendEntriesRequest, AppendResult, LogId, NodeId, Raft, Snapshot, SnapshotData, SnapshotMeta,
+    AppendEntriesRequest, AppendResult, LogId, NodeId, Snapshot, SnapshotData, SnapshotMeta,
     SnapshotResponse, TypeConfig, Vote, VoteRequest, VoteResponse,
 };
 
@@ -57,6 +66,10 @@ enum RpcType {
     Vote,
     /// Install a full snapshot.
     InstallSnapshot,
+    /// Ask for the node's Cluster Id (membership).
+    ClusterId,
+    /// Ask the node to admit another one (membership).
+    Join,
 }
 
 impl RpcType {
@@ -66,6 +79,8 @@ impl RpcType {
             Self::AppendEntries => 1,
             Self::Vote => 2,
             Self::InstallSnapshot => 3,
+            Self::ClusterId => 4,
+            Self::Join => 5,
         }
     }
 
@@ -75,6 +90,8 @@ impl RpcType {
             1 => Some(Self::AppendEntries),
             2 => Some(Self::Vote),
             3 => Some(Self::InstallSnapshot),
+            4 => Some(Self::ClusterId),
+            5 => Some(Self::Join),
             _ => None,
         }
     }
@@ -89,6 +106,59 @@ struct SnapshotRequest {
     meta: SnapshotMeta,
     /// The snapshot's bytes.
     data: Vec<u8>,
+}
+
+/// A request to admit `node`, reachable at `addr`.
+#[derive(Serialize, Deserialize)]
+struct JoinRequest {
+    /// The joining node's id.
+    node: u64,
+    /// Its address.
+    addr: String,
+}
+
+/// The control-plane node every host runs.
+pub type ControlNode = RaftControlNode<TypeConfig>;
+
+/// Send one membership RPC to `addr` on a fresh connection and read its reply, within one
+/// second.
+async fn request<Req, Resp>(addr: &str, kind: RpcType, req: &Req) -> io::Result<Resp>
+where
+    Req: Serialize,
+    Resp: for<'de> Deserialize<'de>,
+{
+    let exchange = async {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_u8(kind.code()).await?;
+        write_frame(&mut stream, &serde_json::to_vec(req).map_err(invalid_data)?).await?;
+        let reply = read_frame(&mut stream).await?;
+        serde_json::from_slice(&reply).map_err(invalid_data)
+    };
+    tokio::time::timeout(Duration::from_secs(1), exchange)
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{kind:?} to {addr} timed out")))?
+}
+
+/// [`PeerClient`] over turmoil TCP, one connection per request.
+pub struct TcpPeers;
+
+impl PeerClient for TcpPeers {
+    fn cluster_id<'a>(&'a self, peer: &'a str) -> BoxFuture<'a, io::Result<Option<Uuid>>> {
+        Box::pin(request(peer, RpcType::ClusterId, &()))
+    }
+
+    fn join<'a>(
+        &'a self,
+        peer: &'a str,
+        node: DomainNodeId,
+        addr: &'a str,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        let req = JoinRequest {
+            node: node.0,
+            addr: addr.to_owned(),
+        };
+        Box::pin(async move { request(peer, RpcType::Join, &req).await })
+    }
 }
 
 /// An [`AppendResult`] in wire format, since [`AppendResult`] does not implement serde.
@@ -154,9 +224,9 @@ pub struct Network;
 impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Connection;
 
-    async fn new_client(&mut self, target: NodeId, _node: &()) -> Self::Network {
+    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
         Connection {
-            addr: format!("{}:{PORT}", host_name(target)),
+            addr: node.addr.clone(),
             stream: None,
         }
     }
@@ -293,12 +363,14 @@ async fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Serve RPCs from one connection until the peer closes it.
+/// Serve RPCs from one connection until the peer closes it: Raft's, and membership's for
+/// `node`.
 ///
 /// # Errors
 ///
 /// Fails when the stream breaks, a frame does not decode, or Raft rejects a request.
-pub async fn serve(raft: Arc<Raft>, mut stream: TcpStream) -> io::Result<()> {
+pub async fn serve(node: Arc<ControlNode>, mut stream: TcpStream) -> io::Result<()> {
+    let raft = node.raft();
     loop {
         let kind = match stream.read_u8().await {
             Ok(kind) => kind,
@@ -337,6 +409,12 @@ pub async fn serve(raft: Arc<Raft>, mut stream: TcpStream) -> io::Result<()> {
                         .await
                         .map_err(io::Error::other)?,
                 )
+            }
+            Some(RpcType::ClusterId) => serde_json::to_vec(&node.current().cluster_id()),
+            Some(RpcType::Join) => {
+                let req: JoinRequest = serde_json::from_slice(&payload).map_err(invalid_data)?;
+                let admission = node.admit(DomainNodeId(req.node), req.addr).await?;
+                serde_json::to_vec(&admission)
             }
             None => {
                 return Err(io::Error::new(

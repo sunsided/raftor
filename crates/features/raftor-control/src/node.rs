@@ -1,0 +1,166 @@
+//! [`RaftControlNode`]: the control plane's Raft node behind [`ControlNode`].
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+
+use openraft::BasicNode;
+use openraft::Raft;
+use openraft::error::ClientWriteError;
+use openraft::error::RaftError;
+use raftor_domain::BoxFuture;
+use raftor_domain::Uuid;
+use raftor_domain::control::Admission;
+use raftor_domain::control::Command;
+use raftor_domain::control::ControlNode;
+use raftor_domain::control::ControlState;
+use raftor_domain::control::ControlView;
+use raftor_domain::control::NodeId;
+use raftor_domain::control::Rejection;
+use raftor_domain::control::Settings;
+
+use crate::ControlConfig;
+use crate::ControlStateMachine;
+
+/// One node's control-plane Raft instance and its state machine.
+pub struct RaftControlNode<C: ControlConfig> {
+    /// This node's id.
+    id: NodeId,
+    /// The Raft instance, running over `machine`.
+    raft: Raft<C, ControlStateMachine<C>>,
+    /// The state machine `raft` applies to.
+    machine: ControlStateMachine<C>,
+}
+
+impl<C: ControlConfig> RaftControlNode<C> {
+    /// Wrap `raft`, which runs node `id` over `machine`.
+    #[must_use]
+    pub fn new(
+        id: NodeId,
+        raft: Raft<C, ControlStateMachine<C>>,
+        machine: ControlStateMachine<C>,
+    ) -> Self {
+        Self { id, raft, machine }
+    }
+
+    /// This node's id.
+    #[must_use]
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// The Raft instance, for its RPC handlers and metrics.
+    #[must_use]
+    pub fn raft(&self) -> &Raft<C, ControlStateMachine<C>> {
+        &self.raft
+    }
+
+    /// Initialize Raft with this node as its only voter, unless it already is initialized,
+    /// and wait until this node leads.
+    async fn initialize(&self, addr: String) -> io::Result<()> {
+        if !self.raft.is_initialized().await.map_err(io::Error::other)? {
+            let voters = BTreeMap::from([(self.id.0, BasicNode::new(addr))]);
+            self.raft
+                .initialize(voters)
+                .await
+                .map_err(io::Error::other)?;
+        }
+
+        self.raft
+            .wait(None)
+            .current_leader(self.id.0, "the founder leads its new cluster")
+            .await
+            .map_err(io::Error::other)?;
+
+        Ok(())
+    }
+
+    /// Commit `command`; `repeat` is the rejection a repeat of an already committed command
+    /// gets, which counts as success. `Err(NotLeader)` when this node does not lead.
+    async fn propose(
+        &self,
+        command: Command,
+        repeat: &Rejection,
+    ) -> io::Result<Result<(), Admission>> {
+        match self.raft.client_write(command).await {
+            Ok(response) => match response.data {
+                Ok(()) => Ok(Ok(())),
+                Err(rejection) if rejection == *repeat => Ok(Ok(())),
+                Err(rejection) => Err(io::Error::other(rejection)),
+            },
+            Err(error) => not_leader(error).map(Err),
+        }
+    }
+}
+
+/// [`Admission::NotLeader`] for a write that must go to the leader; the error otherwise.
+fn not_leader<C: ControlConfig>(error: RaftError<C, ClientWriteError<C>>) -> io::Result<Admission> {
+    match error.forward_to_leader() {
+        Some(forward) => Ok(Admission::NotLeader {
+            leader: forward.leader_node.as_ref().map(|node| node.addr.clone()),
+        }),
+        None => Err(io::Error::other(error)),
+    }
+}
+
+impl<C: ControlConfig> ControlView for RaftControlNode<C> {
+    fn current(&self) -> Arc<ControlState> {
+        self.machine.current()
+    }
+
+    fn applied_past(&self, index: u64) -> BoxFuture<'_, Arc<ControlState>> {
+        self.machine.applied_past(index)
+    }
+}
+
+impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
+    fn is_member(&self) -> BoxFuture<'_, io::Result<bool>> {
+        Box::pin(async move { self.raft.is_initialized().await.map_err(io::Error::other) })
+    }
+
+    fn found(
+        &self,
+        node: NodeId,
+        addr: String,
+        cluster_id: Uuid,
+        settings: Settings,
+    ) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            self.initialize(addr).await?;
+            let bootstrap = Command::Bootstrap {
+                cluster_id,
+                node,
+                settings,
+            };
+            match self
+                .propose(bootstrap, &Rejection::AlreadyBootstrapped)
+                .await?
+            {
+                Ok(()) => Ok(()),
+                Err(_) => Err(io::Error::other(
+                    "the founder lost leadership while bootstrapping",
+                )),
+            }
+        })
+    }
+
+    fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>> {
+        Box::pin(async move {
+            if let Err(error) = self
+                .raft
+                .add_learner(node.0, BasicNode::new(addr), true)
+                .await
+            {
+                return not_leader(error);
+            }
+
+            let join = Command::Join { node };
+            Ok(
+                match self.propose(join, &Rejection::AlreadyMember(node)).await? {
+                    Ok(()) => Admission::Admitted,
+                    Err(not_leader) => not_leader,
+                },
+            )
+        })
+    }
+}

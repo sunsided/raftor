@@ -8,6 +8,7 @@ use std::sync::MutexGuard;
 
 use futures_util::Stream;
 use futures_util::TryStreamExt;
+use openraft::BasicNode;
 use openraft::OptionalSend;
 use openraft::RaftTypeConfig;
 use openraft::alias::CommittedLeaderIdOf;
@@ -18,8 +19,10 @@ use openraft::alias::PayloadOf;
 use openraft::alias::SnapshotMetaOf;
 use openraft::alias::SnapshotOf;
 use openraft::alias::StoredMembershipOf;
+use openraft::impls::ChangeMembers;
 use openraft::impls::Entry;
 use openraft::impls::EntryPayload;
+use openraft::impls::Membership;
 use openraft::storage::EntryResponder;
 use openraft::storage::RaftSnapshotBuilder;
 use openraft::storage::RaftStateMachine;
@@ -32,13 +35,17 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::watch;
 
-/// What a type configuration must fix for [`ControlStateMachine`]: commands in, the
-/// command's outcome out, and openraft's own payload and entry types (the defaults of
-/// `declare_raft_types!`).
+/// What a type configuration must fix for the control plane: commands in, the command's
+/// outcome out, control-plane node ids as Raft node ids, nodes known by address, and
+/// openraft's own membership, payload and entry types (the defaults of `declare_raft_types!`).
 pub trait ControlConfig:
     RaftTypeConfig<
         D = Command,
         R = Result<(), Rejection>,
+        NodeId = u64,
+        Node = BasicNode,
+        Membership = Membership<u64, BasicNode>,
+        MembershipEdit = ChangeMembers<u64, BasicNode>,
         Payload = EntryPayload<Command, MembershipOf<Self>>,
         Entry = Entry<CommittedLeaderIdOf<Self>, PayloadOf<Self>>,
     >
@@ -49,6 +56,10 @@ impl<C> ControlConfig for C where
     C: RaftTypeConfig<
             D = Command,
             R = Result<(), Rejection>,
+            NodeId = u64,
+            Node = BasicNode,
+            Membership = Membership<u64, BasicNode>,
+            MembershipEdit = ChangeMembers<u64, BasicNode>,
             Payload = EntryPayload<Command, MembershipOf<C>>,
             Entry = Entry<CommittedLeaderIdOf<C>, PayloadOf<C>>,
         >
