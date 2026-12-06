@@ -89,3 +89,12 @@ runs out are reassigned through the crash path.
   reports one; every other node retries with backoff (100 ms doubling to 5 s), forever.
   Raft nodes carry their address (`BasicNode`), so a joined node is reachable without a
   fixed host list.
+- 2026-12-06: Voter maintenance and dead-node detection as built (`raftor_membership::maintain`).
+  Every node runs it once it is a member; it acts only while its node leads, every 500 ms. A member that has not
+  acknowledged the leader for 5 s (from openraft's heartbeat metrics, or counted from when
+  the leader first saw it) is declared dead with `Dead`. The voters are then the leader,
+  the other responsive voters, and responsive learners that have acknowledged this leader,
+  by id, up to `Settings::voters` and always odd, set with one membership change that keeps
+  the rest as learners. A leader the control state does not list as active leaves the
+  voters alone. The decision is the pure function `plan`. A dead node stays dead and stays
+  a learner, so it is replicated to if it comes back (ROADMAP, Known gaps).

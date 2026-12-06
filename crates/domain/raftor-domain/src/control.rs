@@ -36,6 +36,7 @@ pub use crate::control::command::Command;
 pub use crate::control::command::Rejection;
 pub use crate::control::node::Admission;
 pub use crate::control::node::ControlNode;
+pub use crate::control::node::LeaderView;
 pub use crate::control::shard::INITIAL_SHARDS;
 pub use crate::control::shard::Shard;
 

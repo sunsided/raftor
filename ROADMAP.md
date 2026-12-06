@@ -13,7 +13,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots); `ControlView` for other features |
-| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup |
+| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -80,7 +80,8 @@ iceoryx2 is deferred (ADR 0014).
    to the log in fjall (ADR 0010 amendment); ~~`raftor-control`~~ (done: the state machine,
    run by the turmoil simulation; the network plugs in through openraft's
    `RaftNetworkFactory`, the in-memory one comes with step 4); ~~bootstrap, Discovery and join in
-   `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation). (The
+   `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation); ~~voter
+   maintenance and dead-node detection~~ (done: `maintain`, run by the simulation). (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching over an in-memory transport. Leases, with their period and drift bound fixed
@@ -115,5 +116,8 @@ iceoryx2 is deferred (ADR 0014).
   the log in fjall is still open (ADR 0010, amended). `raftor-control` has no network of
   its own: the turmoil network lives in `tests/sim`, and the in-memory transport comes with
   step 4.
+- A node declared dead stays dead: when it comes back, its control state lists it, so it
+  neither rejoins nor regains a vote. Reviving it needs a command of its own. Until then,
+  an operator wipes its data directory so it joins as a new node.
 - One lock per grain type guards every activation's queue; the benchmark is the baseline to
   beat if it becomes a bottleneck.
