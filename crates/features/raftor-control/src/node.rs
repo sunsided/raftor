@@ -80,6 +80,7 @@ impl<C: ControlConfig> RaftControlNode<C> {
     /// as a restarted node replays its log.
     async fn apply_committed(&self) -> io::Result<()> {
         let committed = self.raft.metrics().borrow_watched().local_committed.clone();
+        // `None`: nothing committed is known here yet, so there is nothing to wait for.
         self.raft
             .wait(None)
             .applied_index_at_least(committed.map(|log| log.index), "replay the committed log")
