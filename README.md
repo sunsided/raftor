@@ -1,5 +1,7 @@
 # Raftor
 
+![Raftor: Orleans-style virtual actors for Rust, with Raft-backed cluster membership and shard ownership. Dinosaur grains at laptops in glowing pods exchange messages on a shared platform.](https://raw.githubusercontent.com/sunsided/raftor/main/docs/hero.webp)
+
 [![CI](https://github.com/sunsided/raftor/actions/workflows/ci.yml/badge.svg)](https://github.com/sunsided/raftor/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/sunsided/raftor/graph/badge.svg)](https://codecov.io/gh/sunsided/raftor)
 [![License](https://img.shields.io/badge/license-EUPL--1.2%20OR%20MIT%20OR%20Apache--2.0-blue)](https://github.com/sunsided/raftor#license)
@@ -7,8 +9,6 @@
 
 Orleans-style virtual actors for Rust, with Raft consensus for cluster membership and
 shard ownership.
-
-![Raftor logo](https://raw.githubusercontent.com/sunsided/raftor/main/docs/raftor.webp)
 
 Grains are addressed by identity, activated on first call and deactivated when idle;
 callers never manage their lifecycle or location.
