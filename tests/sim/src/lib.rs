@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod formation;
+pub mod grains;
 pub mod network;
 
 use std::collections::BTreeMap;

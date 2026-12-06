@@ -1355,6 +1355,7 @@ dependencies = [
  "openraft",
  "openraft-rt",
  "openraft-rt-tokio",
+ "raftor",
  "raftor-control",
  "raftor-domain",
  "raftor-membership",

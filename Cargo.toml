@@ -40,6 +40,7 @@ turmoil = "0.7.2"
 uuid = { version = "1.29.3", default-features = false }
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
+raftor = { path = "crates/app/raftor" }
 raftor-activation = { path = "crates/features/raftor-activation" }
 raftor-codec = { path = "crates/platform/raftor-codec" }
 raftor-control = { path = "crates/features/raftor-control" }

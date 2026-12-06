@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt_tokio::TokioRuntime;
+use raftor::MemoryNetwork;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftLease;
+use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
 use raftor_domain::lease::Lease as _;
@@ -33,6 +35,7 @@ use turmoil::net::TcpListener;
 
 use crate::Raft;
 use crate::TypeConfig;
+use crate::grains::Counter;
 use crate::network;
 use crate::network::ControlNode;
 use crate::network::Network;
@@ -50,6 +53,8 @@ pub struct Members {
     pub joined: BTreeSet<String>,
     /// Whether each host holds its Lease ([`LEASE`]), as of its last change.
     pub leases: BTreeMap<String, bool>,
+    /// The grain node of every host that joined, in a formation with grains.
+    pub grain_nodes: BTreeMap<String, raftor::Node>,
 }
 
 /// The Lease period of every host: above the election timeout of at most 600 ms.
@@ -71,6 +76,8 @@ pub struct Formation {
     hosts: u64,
     /// Whether hosts run voter maintenance after they join.
     maintained: bool,
+    /// The network of the hosts' grain nodes; `None` runs no grains.
+    grains: Option<MemoryNetwork>,
 }
 
 impl Formation {
@@ -106,6 +113,7 @@ impl Formation {
             disks: TempDir::new().expect("temporary directory"),
             hosts: 0,
             maintained: false,
+            grains: None,
         }
     }
 
@@ -115,6 +123,16 @@ impl Formation {
     pub fn maintained(seed: u64) -> Self {
         Self {
             maintained: true,
+            ..Self::new(seed)
+        }
+    }
+
+    /// Like [`Formation::new`], with hosts that run a grain node ([`Counter`]) once they
+    /// joined, routed by their control node and connected by one [`MemoryNetwork`].
+    #[must_use]
+    pub fn with_grains(seed: u64) -> Self {
+        Self {
+            grains: Some(MemoryNetwork::new()),
             ..Self::new(seed)
         }
     }
@@ -129,6 +147,7 @@ impl Formation {
             disk: self.disks.path().join(name),
             bootstrap: bootstrap.then_some(Settings { voters: 3 }),
             maintained: self.maintained,
+            grains: self.grains.clone(),
             discovery,
             config: self.config.clone(),
             shared: self.shared.clone(),
@@ -172,6 +191,7 @@ impl Formation {
         shared.nodes.remove(name);
         shared.joined.remove(name);
         shared.leases.remove(name);
+        shared.grain_nodes.remove(name);
     }
 
     /// Restart a crashed host from its disk.
@@ -219,6 +239,8 @@ struct HostStart {
     bootstrap: Option<Settings>,
     /// Whether to run voter maintenance after joining.
     maintained: bool,
+    /// The network to run a grain node on after joining, if any.
+    grains: Option<MemoryNetwork>,
     /// Where to find peers.
     discovery: Arc<dyn Discovery>,
     /// Raft timing.
@@ -261,6 +283,16 @@ impl HostStart {
         };
         join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &runtime).await?;
         self.report(|members| members.joined.insert(self.name.clone()));
+
+        if let Some(network) = &self.grains {
+            let view: Arc<dyn ControlView> = node.clone();
+            let grains = raftor::Node::builder()
+                .runtime(Arc::new(SimRuntime::new(self.seed)))
+                .cluster(id, view, network)
+                .grain::<Counter>()
+                .build();
+            self.report(|members| members.grain_nodes.insert(self.name.clone(), grains));
+        }
 
         if self.maintained {
             maintain(&*node, &runtime).await;
