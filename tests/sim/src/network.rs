@@ -37,6 +37,11 @@ use crate::typ::{
 /// The port every node listens on.
 pub const PORT: u16 = 9000;
 
+/// The largest frame either side sends or accepts, in bytes. The simulated cluster's RPCs,
+/// snapshots included, stay far below it; a larger length means a broken peer, which then
+/// fails with `InvalidData` instead of exhausting memory.
+const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+
 /// The turmoil host name of a node.
 #[must_use]
 pub fn host_name(id: NodeId) -> String {
@@ -264,14 +269,23 @@ impl RaftNetworkV2<TypeConfig> for Connection {
 /// Write `bytes` as one frame: a big-endian `u32` length, then the bytes.
 async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "frame exceeds 4 GiB"))?;
+        .ok()
+        .filter(|&len| len <= MAX_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "frame exceeds MAX_FRAME_BYTES"))?;
     stream.write_u32(len).await?;
     stream.write_all(bytes).await
 }
 
-/// Read one frame written by [`write_frame`].
+/// Read one frame written by [`write_frame`], refusing lengths over [`MAX_FRAME_BYTES`]
+/// before it allocates.
 async fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let len = stream.read_u32().await?;
+    if len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame of {len} bytes exceeds MAX_FRAME_BYTES"),
+        ));
+    }
     let len = usize::try_from(len)
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame exceeds the address space"))?;
     let mut buf = vec![0u8; len];
