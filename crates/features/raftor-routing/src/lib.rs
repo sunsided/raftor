@@ -63,7 +63,8 @@ impl Router {
     }
 
     /// Wait until this node has applied table version `version`, which a receiver reported,
-    /// then return the route to `id` from it. Returns at once if the node already has.
+    /// then return the route to `id` from the current state, which may be newer still. Returns at
+    /// once if the node already has.
     ///
     /// The wait has no bound of its own: a node cut off from the leader may never apply the
     /// version. Run it under the call's deadline (`Config::call_timeout`, ADR 0006), whose
