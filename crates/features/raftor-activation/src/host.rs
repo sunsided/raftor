@@ -122,9 +122,11 @@ impl<G: Grain> ErasedArena for Arena<G> {
         if (call.interface, call.version) != (G::INTERFACE_ID, G::VERSION) {
             tracing::debug!(
                 grain_type = G::TYPE_ID.0,
-                interface = call.interface.0,
-                version = call.version,
-                "a call for another interface version"
+                served_interface = G::INTERFACE_ID.0,
+                served_version = G::VERSION,
+                called_interface = call.interface.0,
+                called_version = call.version,
+                "grain type serves another interface version"
             );
             return Box::pin(std::future::ready(crate::wire::encode_failure(
                 CallError::VersionMismatch,
