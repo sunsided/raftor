@@ -117,7 +117,7 @@ fn tiered_crates() -> BTreeMap<String, Crate> {
 const RUNTIME_CRATE: &str = "raftor-rt";
 
 /// Paths that bypass the `Runtime` interface when they appear outside [`RUNTIME_CRATE`].
-const RUNTIME_BYPASSES: [&str; 8] = [
+const RUNTIME_BYPASSES: [&str; 9] = [
     "tokio::time",
     "tokio::spawn",
     "tokio::task::spawn",
@@ -126,6 +126,7 @@ const RUNTIME_BYPASSES: [&str; 8] = [
     "SystemTime::now",
     "rand::",
     "thread_rng",
+    "timebridge_clock",
 ];
 
 /// Every line of code under `dir`, with its file, comments cut off.

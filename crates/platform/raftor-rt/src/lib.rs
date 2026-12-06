@@ -8,8 +8,11 @@
 //! - [`SimRuntime`] for simulation: the same tokio calls, which turmoil (or tokio's paused
 //!   clock) drives, plus a seeded random sequence, so that a seed reproduces a run.
 //!
-//! Both read time through [`tokio::time::Instant`], which turmoil and `start_paused` tests
-//! control; [`std::time::Instant`] is never used.
+//! Time comes in the vocabulary of [`timebridge`]: a [`Runtime`] is a [`MonotonicClock`]
+//! whose readings are [`tokio::time::Instant`]s, which turmoil and `start_paused` tests
+//! control, and a [`WallClock`] that tells calendar time as a [`Timestamp`].
+//! [`std::time::Instant`] is never used. In simulation, wall time is [`SIM_EPOCH`] plus the
+//! simulated time since the runtime was created, so a seed fixes it too.
 
 #![forbid(unsafe_code)]
 
@@ -21,20 +24,27 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub use timebridge::ExactDuration;
+pub use timebridge::MonotonicClock;
+pub use timebridge::Timestamp;
+pub use timebridge::WallClock;
+use timebridge_clock::SystemClock;
 pub use tokio::time::Instant;
 
 use crate::rng::SplitMix64;
+
+/// The wall time at which every [`SimRuntime`] starts: 2025-01-01T00:00:00Z.
+pub const SIM_EPOCH: Timestamp = Timestamp::from_unix_seconds(1_735_689_600);
 
 /// A heap-allocated, sendable future, the unit of work a [`Runtime`] spawns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Access to time, spawning and randomness.
 ///
-/// Implementations must be cheap to call from many tasks at once.
-pub trait Runtime: Send + Sync + 'static {
-    /// The current time on this runtime's clock.
-    fn now(&self) -> Instant;
-
+/// The clock is [`MonotonicClock::read`] for elapsed time and deadlines and
+/// [`WallClock::now`] for calendar time. Implementations must be cheap to call from many
+/// tasks at once.
+pub trait Runtime: MonotonicClock<Instant = Instant> + WallClock + Send + Sync + 'static {
     /// A future that completes once `duration` has passed on this runtime's clock.
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
 
@@ -73,11 +83,26 @@ impl Default for TokioRuntime {
     }
 }
 
-impl Runtime for TokioRuntime {
-    fn now(&self) -> Instant {
+impl MonotonicClock for TokioRuntime {
+    type Instant = Instant;
+
+    fn read(&self) -> Instant {
         Instant::now()
     }
 
+    fn duration_between(&self, start: Instant, end: Instant) -> ExactDuration {
+        between(start, end)
+    }
+}
+
+impl WallClock for TokioRuntime {
+    /// The operating system's wall clock.
+    fn now(&self) -> Timestamp {
+        SystemClock.now()
+    }
+}
+
+impl Runtime for TokioRuntime {
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(duration))
     }
@@ -101,23 +126,44 @@ impl Runtime for TokioRuntime {
 pub struct SimRuntime {
     /// Random sequence derived from the seed passed to [`SimRuntime::new`].
     rng: Mutex<SplitMix64>,
+    /// The simulated instant at which wall time was [`SIM_EPOCH`].
+    origin: Instant,
 }
 
 impl SimRuntime {
-    /// Create an adapter whose random sequence is fixed by `seed`.
+    /// Create an adapter whose random sequence is fixed by `seed` and whose wall clock reads
+    /// [`SIM_EPOCH`] now.
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self {
             rng: Mutex::new(SplitMix64::new(seed)),
+            origin: Instant::now(),
         }
     }
 }
 
-impl Runtime for SimRuntime {
-    fn now(&self) -> Instant {
+impl MonotonicClock for SimRuntime {
+    type Instant = Instant;
+
+    fn read(&self) -> Instant {
         Instant::now()
     }
 
+    fn duration_between(&self, start: Instant, end: Instant) -> ExactDuration {
+        between(start, end)
+    }
+}
+
+impl WallClock for SimRuntime {
+    /// [`SIM_EPOCH`] plus the simulated time since [`SimRuntime::new`].
+    fn now(&self) -> Timestamp {
+        SIM_EPOCH
+            .checked_add(between(self.origin, Instant::now()))
+            .unwrap_or(Timestamp::MAX)
+    }
+}
+
+impl Runtime for SimRuntime {
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(duration))
     }
@@ -128,6 +174,18 @@ impl Runtime for SimRuntime {
 
     fn random_u64(&self) -> u64 {
         rng::next(&self.rng)
+    }
+}
+
+/// The signed time from `start` to `end`, saturating at [`ExactDuration::MAX`] and
+/// [`ExactDuration::MIN`], which no real interval reaches.
+fn between(start: Instant, end: Instant) -> ExactDuration {
+    let exact = |duration| ExactDuration::try_from(duration).unwrap_or(ExactDuration::MAX);
+    match end.checked_duration_since(start) {
+        Some(forward) => exact(forward),
+        None => exact(start.duration_since(end))
+            .checked_neg()
+            .unwrap_or(ExactDuration::MIN),
     }
 }
 
@@ -157,16 +215,34 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sleep_and_spawn_follow_paused_clock() {
         let rt: RuntimeRef = Arc::new(SimRuntime::new(1));
-        let start = rt.now();
+        let (start, wall) = (rt.read(), rt.now());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let sleeper = rt.clone();
         rt.spawn(Box::pin(async move {
             sleeper.sleep(Duration::from_secs(30)).await;
-            tx.send(sleeper.now()).ok();
+            tx.send(sleeper.read()).ok();
         }));
 
         let woke = rx.await.expect("spawned task ran");
 
         assert_eq!(woke - start, Duration::from_secs(30));
+        assert_eq!(
+            rt.duration_between(start, woke),
+            ExactDuration::from_secs(30)
+        );
+        assert_eq!(
+            rt.duration_between(woke, start),
+            ExactDuration::from_secs(-30)
+        );
+        assert_eq!(
+            wall.checked_add(ExactDuration::from_secs(30)),
+            Some(rt.now())
+        );
+    }
+
+    /// Simulated wall time starts at [`SIM_EPOCH`].
+    #[tokio::test(start_paused = true)]
+    async fn sim_wall_clock_starts_at_epoch() {
+        assert_eq!(SimRuntime::new(1).now(), SIM_EPOCH);
     }
 }

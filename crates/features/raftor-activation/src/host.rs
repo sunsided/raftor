@@ -306,7 +306,7 @@ impl<G: Grain> GrainRef<G> {
     {
         let runtime = self.arena.runtime().clone();
         let timeout = self.arena.config().call_timeout;
-        let control = CallControl::new(runtime.now().checked_add(timeout));
+        let control = CallControl::new(runtime.read().checked_add(timeout));
         let (deadline, token) = (control.deadline, control.token.clone());
         let (replier, reply) = tokio::sync::oneshot::channel();
         let queued = self.call(make(replier), control);
@@ -317,7 +317,7 @@ impl<G: Grain> GrainRef<G> {
         async move {
             queued.map_err(CallError::widen)?;
             let remaining =
-                deadline.map(|deadline| deadline.saturating_duration_since(runtime.now()));
+                deadline.map(|deadline| deadline.saturating_duration_since(runtime.read()));
             let result = tokio::select! {
                 biased;
                 result = reply => result,
@@ -328,7 +328,7 @@ impl<G: Grain> GrainRef<G> {
             // A dropped channel means the turn panicked, the activation failed, or the turn
             // was dropped at its deadline.
             result.unwrap_or_else(|_| {
-                let expired = deadline.is_some_and(|deadline| runtime.now() >= deadline);
+                let expired = deadline.is_some_and(|deadline| runtime.read() >= deadline);
                 Err(if expired {
                     CallError::Timeout
                 } else {
@@ -415,7 +415,7 @@ impl CallControl {
     pub(crate) async fn stopped(&self, runtime: &RuntimeRef) {
         let remaining = self
             .deadline
-            .map(|deadline| deadline.saturating_duration_since(runtime.now()));
+            .map(|deadline| deadline.saturating_duration_since(runtime.read()));
         tokio::select! {
             biased;
             () = self.token.cancelled() => {}
