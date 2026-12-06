@@ -93,6 +93,10 @@ impl Formation {
             election_timeout_max: 600,
             ..Default::default()
         };
+        assert!(
+            LEASE > Duration::from_millis(config.election_timeout_max),
+            "the lease must outlast an election (ADR 0004)"
+        );
 
         Self {
             sim,

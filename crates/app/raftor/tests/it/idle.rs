@@ -51,6 +51,12 @@ impl Ticker {
         ctx.register_timer("tick", Duration::from_secs(1));
     }
 
+    /// Keep the activation busy until the call's deadline.
+    #[method(id = 3)]
+    async fn stall(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {
+        std::future::pending::<()>().await;
+    }
+
     /// How many ticks ran.
     #[method(id = 2)]
     fn ticks(&self, ctx: &SharedContext<'_, Self>) -> u64 {

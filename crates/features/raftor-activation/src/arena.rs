@@ -333,10 +333,7 @@ impl<G: Grain> Arena<G> {
     /// Returns `false` when the timer is gone and its loop should end.
     fn fire_timer(self: &Arc<Self>, id: &GrainId, generation: u64, name: &'static str) -> bool {
         let mut inner = lock(&self.inner);
-        if inner.fenced {
-            return false;
-        }
-
+        let fenced = inner.fenced;
         let Some(entry) = inner.entries.get_mut(id) else {
             return false;
         };
@@ -344,7 +341,11 @@ impl<G: Grain> Arena<G> {
             return false;
         }
 
-        self.enqueue(entry, id.clone(), Envelope::Timer(name));
+        // While fenced the tick is skipped but the timer lives on: an activation that is
+        // still running when the lease comes back keeps its timers.
+        if !fenced {
+            self.enqueue(entry, id.clone(), Envelope::Timer(name));
+        }
 
         true
     }

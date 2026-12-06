@@ -14,6 +14,8 @@ use crate::account::Account;
 use crate::account::AccountRef;
 use crate::cluster::Bounce;
 use crate::cluster::BounceRef;
+use crate::idle::Ticker;
+use crate::idle::TickerRef;
 use crate::support::node;
 
 /// A lease the test holds or drops.
@@ -42,6 +44,7 @@ fn leased(held: bool) -> (Node, Arc<Switch>) {
         .lease(lease.clone())
         .grain::<Account>()
         .grain::<Bounce>()
+        .grain::<Ticker>()
         .build();
 
     (node, lease)
@@ -116,4 +119,26 @@ async fn queued_calls_fail_and_running_turns_end() {
     tokio::time::sleep(raftor::Config::default().cancel_grace).await;
     settle().await;
     assert_eq!(node.activation_count(), 0);
+}
+
+/// An activation still running when the lease comes back keeps its timers.
+#[tokio::test(start_paused = true)]
+async fn timers_survive_a_short_loss() {
+    let (node, lease) = leased(true);
+    let ticker: TickerRef = node.get(1);
+    ticker.start().await.unwrap();
+    let stalled = tokio::spawn({
+        let ticker = ticker.clone();
+        async move { ticker.stall().await }
+    });
+    settle().await;
+
+    lease.0.send_replace(false);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    lease.0.send_replace(true);
+    assert_eq!(stalled.await.unwrap(), Err(CallError::Timeout));
+
+    let before = ticker.ticks().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert!(ticker.ticks().await.unwrap() > before, "the timer stopped");
 }
