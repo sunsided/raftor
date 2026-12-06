@@ -166,8 +166,7 @@ tasks:
     env:
       RUSTDOCFLAGS: -D warnings --html-in-header {{.ROOT_DIR}}/docs/mermaid.html
     cmds:
-      # raftor-memstore carries broken links from its openraft origin until it is reworked.
-      - cargo doc --workspace --exclude raftor-memstore --all-features --no-deps --document-private-items
+      - cargo doc --workspace --all-features --no-deps --document-private-items
 
   coverage:
     desc: Coverage report (lcov.info, gitignored; HTML with -- --html)

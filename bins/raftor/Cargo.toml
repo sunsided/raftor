@@ -11,6 +11,8 @@ publish = false
 [[bin]]
 name = "raftor"
 path = "src/main.rs"
+# The library crate `raftor` owns the doc path `raftor/` (cargo#6313).
+doc = false
 
 [dependencies]
 raftor-telemetry.workspace = true
