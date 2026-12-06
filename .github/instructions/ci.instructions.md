@@ -12,8 +12,9 @@ applyTo: ".github/**,Taskfile.dist.yaml,**/Taskfile.dist.yaml,.pre-commit-config
   change to `task ci` and to the task that it calls. Apply this rule in the other direction
   too.
 - These jobs are CI-only and have no mirror in `task ci`: `coverage` (Codecov upload),
-  `actions-lint.yml` (`task lint:actions` runs the same tools) and `security.yml` (SBOM
-  submission on pushes to `main`).
+  `actions-lint.yml` (`task lint:actions` runs the same tools) and `security.yml` (code
+  scanning: CodeQL, clippy and zizmor as SARIF; SBOM submission on pushes to `main`). Its
+  jobs report to the Security tab and are never required status checks.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. turmoil needs it to seed tokio's
   scheduler. A `RUSTFLAGS` value replaces that file's flags, so every job or task that sets
   `RUSTFLAGS` repeats `--cfg tokio_unstable`. Do not add a global `RUSTFLAGS` to `ci.yml`.
