@@ -259,6 +259,15 @@ fn grain_impl(
                 }
             }
 
+            fn fail(request: Self::Request, error: #private::CallError) {
+                match request {
+                    #( #request::#variants { __reply, .. } => {
+                        // The caller may have stopped waiting; then nobody needs the error.
+                        __reply.send(::core::result::Result::Err(error.widen())).ok();
+                    } )*
+                }
+            }
+
             #dispatch
 
             #timer

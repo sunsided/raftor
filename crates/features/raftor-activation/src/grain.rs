@@ -81,6 +81,13 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
         Box::pin(async {})
     }
 
+    /// Answer `request` with `error` without running it, as when the node stops serving.
+    /// By default the request is dropped, which its caller sees as
+    /// [`CallError::Poisoned`]; generated grains answer with `error` itself.
+    fn fail(request: Self::Request, error: CallError) {
+        let _ = (request, error);
+    }
+
     /// Encode `request` for a call on another node; `None` for a grain declared
     /// `#[grain(local)]`, whose calls never leave the node.
     fn encode_call(request: Self::Request) -> Option<wire::EncodedCall> {

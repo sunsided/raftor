@@ -53,3 +53,15 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   Shared turns, `unconfirmed` grains and callers outside any grain send at once, and so does
   a reference kept past the turn that took it. A one-way message has no deadline and no call
   chain. `#[grain(unconfirmed)]` also releases a turn's reply before its commit.
+- 2026-12-06: Lease as built. `raftor-control::RaftLease` holds the lease while less than
+  `L` has passed since the last contact openraft reports: `last_leader_contact` on a
+  follower, `last_quorum_acked` on the leader, so a leader cut off from its quorum loses
+  its lease too. A node that never heard from a leader holds none. The domain trait
+  `raftor_domain::lease::Lease` carries it to `raftor-activation`: while it is lost, new
+  calls and timers fail with `Unavailable`, queued calls are answered with it, idle
+  activations are deactivated at once and running ones as soon as their turn ends (at the
+  latest at its deadline plus the cancellation grace). Defaults: `L` = 2 s and `D` = 3 s,
+  with Raft election timeouts below 1 s. `L + D` equals `DEAD_AFTER` in
+  `raftor-membership` (5 s); crash reassignment (ROADMAP step 5) must not move a dead
+  node's shards earlier than that. The simulation checks that a partitioned follower and
+  a partitioned leader keep the lease for at least `L / 2` and lose it within `L` more.

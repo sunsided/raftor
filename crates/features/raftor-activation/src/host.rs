@@ -16,6 +16,7 @@ use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::lease::Lease;
 use raftor_domain::quarantine;
 use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
@@ -72,6 +73,9 @@ trait ErasedArena: Send + Sync {
     /// The grain type the arena hosts.
     fn grain_type(&self) -> GrainTypeId;
 
+    /// Stop serving (`true`) or serve again (`false`); see [`Arena::fence`].
+    fn fence(&self, fenced: bool);
+
     /// Run `call`, which another node sent, and encode its reply.
     fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>>;
 }
@@ -91,6 +95,15 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn grain_type(&self) -> GrainTypeId {
         G::TYPE_ID
+    }
+
+    fn fence(&self, fenced: bool) {
+        if fenced {
+            let deactivated = Arena::fence(self);
+            tracing::info!(grain_type = G::TYPE_ID.0, deactivated, "lease lost, fenced");
+        } else {
+            Arena::unfence(self);
+        }
     }
 
     /// The call runs under the shorter of the caller's remaining time and this host's call
@@ -135,6 +148,8 @@ pub struct HostBuilder {
     interface_ids: HashSet<InterfaceId>,
     /// Where calls to grains owned by other nodes go; `None` on a single node.
     remote: Option<Arc<dyn Remote>>,
+    /// The node's Lease; `None` serves always.
+    lease: Option<Arc<dyn Lease>>,
 }
 
 impl HostBuilder {
@@ -149,6 +164,7 @@ impl HostBuilder {
             type_ids: HashSet::new(),
             interface_ids: HashSet::new(),
             remote: None,
+            lease: None,
         }
     }
 
@@ -164,6 +180,15 @@ impl HostBuilder {
     #[must_use]
     pub fn remote(mut self, remote: Arc<dyn Remote>) -> Self {
         self.remote = Some(remote);
+        self
+    }
+
+    /// Serve only while `lease` is held (ADR 0004). While it is lost, calls fail with
+    /// [`CallError::Unavailable`], queued calls are answered with it, and every activation
+    /// is deactivated as soon as it is idle; turns already running finish.
+    #[must_use]
+    pub fn lease(mut self, lease: Arc<dyn Lease>) -> Self {
+        self.lease = Some(lease);
         self
     }
 
@@ -203,6 +228,7 @@ impl HostBuilder {
             config,
             arenas,
             remote,
+            lease,
             ..
         } = self;
         let host = Arc::new_cyclic(|weak: &Weak<Host>| {
@@ -228,7 +254,32 @@ impl HostBuilder {
             Arc::clone(arena).start_sweeper();
         }
 
+        if let Some(lease) = lease {
+            if !lease.held() {
+                host.fence(true);
+            }
+            runtime.spawn(Box::pin(follow_lease(Arc::downgrade(&host), lease)));
+        }
+
         host
+    }
+}
+
+/// Fence `host` whenever `lease` is lost and unfence it when the lease is held again, for
+/// as long as the host exists.
+async fn follow_lease(host: Weak<Host>, lease: Arc<dyn Lease>) {
+    let mut held = lease.held();
+    // The lease may have changed since `build` checked it.
+    match host.upgrade() {
+        Some(host) => host.fence(!held),
+        None => return,
+    }
+
+    loop {
+        lease.until(!held).await;
+        held = !held;
+        let Some(host) = host.upgrade() else { return };
+        host.fence(!held);
     }
 }
 
@@ -299,6 +350,13 @@ impl Host {
             None => Box::pin(std::future::ready(crate::wire::encode_failure(
                 CallError::Unavailable,
             ))),
+        }
+    }
+
+    /// Stop serving (`true`) or serve again (`false`), on every arena.
+    fn fence(&self, fenced: bool) {
+        for arena in self.arenas.values() {
+            arena.fence(fenced);
         }
     }
 

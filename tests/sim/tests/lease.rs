@@ -1,0 +1,91 @@
+//! Node Leases (E4.4): a node cut off from the leader stops holding its Lease once the
+//! Lease period has passed, and holds it again after the partition heals (AC-5).
+
+use std::time::Duration;
+
+use openraft::async_runtime::WatchReceiver as _;
+
+use raftor_sim::formation::Formation;
+use raftor_sim::formation::LEASE;
+use raftor_sim::formation::Members;
+use raftor_sim::formation::static_discovery;
+
+const SEEDS: [u64; 2] = [5, 2026];
+const HOSTS: [&str; 3] = ["node-1", "node-2", "node-3"];
+
+/// Whether `host` holds its lease, as last reported.
+fn holds(members: &Members, host: &str) -> bool {
+    members.leases.get(host).copied().unwrap_or(false)
+}
+
+/// The host that leads.
+fn leader(members: &Members) -> Option<String> {
+    members.nodes.iter().find_map(|(host, node)| {
+        let metrics = node.raft().metrics().borrow_watched().clone();
+        (metrics.current_leader == Some(metrics.id)).then(|| host.clone())
+    })
+}
+
+/// Three hosts, formed until every one joined and holds its lease.
+fn formed(seed: u64) -> Formation {
+    let mut formation = Formation::new(seed);
+    for host in HOSTS {
+        formation.add(host, host == "node-1", static_discovery(&HOSTS));
+    }
+
+    let ready = formation.run_until(Duration::from_secs(60), |members| {
+        members.joined.len() == HOSTS.len() && HOSTS.iter().all(|host| holds(members, host))
+    });
+    assert!(
+        ready,
+        "seed {seed}: the cluster did not form with every lease held"
+    );
+    formation
+}
+
+/// Cut the leader (`cut_leader`) or a follower off from both peers. The host keeps its
+/// lease for less than the lease period, loses it within the period after that, and
+/// regains it once the partition heals.
+fn cut_off_host_loses_its_lease(cut_leader: bool) {
+    for seed in SEEDS {
+        let mut formation = formed(seed);
+        let leader = leader(&formation.shared.lock().unwrap())
+            .unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        let victim = HOSTS
+            .into_iter()
+            .find(|host| (*host == leader) == cut_leader)
+            .unwrap();
+        for other in HOSTS.into_iter().filter(|host| *host != victim) {
+            formation.sim.partition(victim, other);
+        }
+
+        let early = formation.run_until(LEASE.checked_div(2).unwrap_or_default(), |members| {
+            !holds(members, victim)
+        });
+        assert!(
+            !early,
+            "seed {seed}: {victim} lost its lease before the lease period"
+        );
+
+        let lost = formation.run_until(LEASE, |members| !holds(members, victim));
+        assert!(lost, "seed {seed}: {victim} kept its lease while cut off");
+
+        for other in HOSTS.into_iter().filter(|host| *host != victim) {
+            formation.sim.repair(victim, other);
+        }
+        let back = formation.run_until(Duration::from_secs(10), |members| holds(members, victim));
+        assert!(back, "seed {seed}: {victim} did not regain its lease");
+    }
+}
+
+/// A follower cut off from the leader loses its lease (AC-5).
+#[test]
+fn partitioned_follower_loses_its_lease() {
+    cut_off_host_loses_its_lease(false);
+}
+
+/// A leader cut off from its quorum loses its lease too: it renews by quorum acks.
+#[test]
+fn partitioned_leader_loses_its_lease() {
+    cut_off_host_loses_its_lease(true);
+}

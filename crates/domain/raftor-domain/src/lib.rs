@@ -13,6 +13,7 @@
 pub mod control;
 pub mod error;
 pub mod id;
+pub mod lease;
 pub mod quarantine;
 pub mod remote;
 pub mod storage;

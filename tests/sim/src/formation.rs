@@ -15,8 +15,10 @@ use std::time::Duration;
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt_tokio::TokioRuntime;
 use raftor_control::ControlStateMachine;
+use raftor_control::RaftLease;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
+use raftor_domain::lease::Lease as _;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
@@ -46,7 +48,12 @@ pub struct Members {
     pub ids: BTreeMap<String, Vec<NodeId>>,
     /// Hosts whose startup finished: they joined or founded the cluster.
     pub joined: BTreeSet<String>,
+    /// Whether each host holds its Lease ([`LEASE`]), as of its last change.
+    pub leases: BTreeMap<String, bool>,
 }
+
+/// The Lease period of every host: above the election timeout of at most 600 ms.
+pub const LEASE: Duration = Duration::from_secs(2);
 
 /// A simulated cluster whose nodes bootstrap and join on their own.
 pub struct Formation {
@@ -86,6 +93,10 @@ impl Formation {
             election_timeout_max: 600,
             ..Default::default()
         };
+        assert!(
+            LEASE > Duration::from_millis(config.election_timeout_max),
+            "the lease must outlast an election (ADR 0004)"
+        );
 
         Self {
             sim,
@@ -160,6 +171,7 @@ impl Formation {
         let mut shared = self.shared.lock().unwrap();
         shared.nodes.remove(name);
         shared.joined.remove(name);
+        shared.leases.remove(name);
     }
 
     /// Restart a crashed host from its disk.
@@ -234,6 +246,8 @@ impl HostStart {
             machine.clone(),
         )
         .await?;
+        let lease = RaftLease::new(raft.clone(), LEASE);
+        tokio::spawn(self.clone().follow(lease));
         let node = Arc::new(ControlNode::new(id, raft, machine));
         self.report(|members| members.nodes.insert(self.name.clone(), node.clone()));
         tokio::spawn(serve(listener, node.clone()));
@@ -253,6 +267,16 @@ impl HostStart {
         }
         std::future::pending::<()>().await;
         Ok(())
+    }
+
+    /// Report every change of `lease`, for as long as the host runs.
+    async fn follow(self, lease: RaftLease<TypeConfig>) {
+        let mut held = lease.held();
+        loop {
+            self.report(|members| members.leases.insert(self.name.clone(), held));
+            lease.until(!held).await;
+            held = !held;
+        }
     }
 
     /// Change the shared report.

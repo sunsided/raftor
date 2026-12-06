@@ -18,9 +18,11 @@
 
 #![forbid(unsafe_code)]
 
+mod lease;
 mod node;
 mod state_machine;
 
+pub use crate::lease::RaftLease;
 pub use crate::node::RaftControlNode;
 pub use crate::state_machine::ControlConfig;
 pub use crate::state_machine::ControlStateMachine;
