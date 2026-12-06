@@ -86,8 +86,7 @@ _Avoid_: Reminder
 
 **Reminder** _(planned)_:
 A durable call to a grain that repeats at a fixed interval. It survives Deactivation, node
-restarts and Handoffs,
-and fires at least once.
+restarts and Handoffs, and fires at least once.
 _Avoid_: Timer, scheduled job
 
 ### Turns and calls

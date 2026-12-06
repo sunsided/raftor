@@ -63,7 +63,7 @@ fn removed(members: &Members, gone: NodeId) -> bool {
 /// node-3 keeps calling a counter: every call succeeds, node-1 holds no shard when it
 /// exits, and the leader then removes it.
 #[test]
-fn stopping_a_node_fails_no_call() {
+fn a_stopping_node_hands_off_every_shard_before_it_exits() {
     for seed in SEEDS {
         let mut formation = formed(seed);
         let (leaving, id, caller) = {

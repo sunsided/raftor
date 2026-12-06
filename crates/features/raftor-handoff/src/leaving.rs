@@ -103,6 +103,6 @@ mod tests {
         assert!(plan.iter().all(|(shard, _)| *shard != first));
         let to = |node| plan.iter().filter(|(_, to)| *to == NodeId(node)).count();
         assert_eq!(to(1), 0);
-        assert!(to(2).abs_diff(to(3) + 1) <= 1, "{} and {}", to(2), to(3));
+        assert!(to(2).abs_diff(to(3)) <= 1, "{} and {}", to(2), to(3));
     }
 }

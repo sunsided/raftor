@@ -24,8 +24,8 @@ pub const LEAVE_TICK: Duration = Duration::from_millis(250);
 ///
 /// # Errors
 ///
-/// Fails when the local Raft node fails or the leader rejects the drain, such as when this
-/// node was declared dead.
+/// Fails when the local Raft node fails, when the leader rejects the drain, or when this node
+/// is declared dead before its shards are gone.
 pub async fn leave(
     node: NodeId,
     peers: &dyn PeerClient,
@@ -36,11 +36,19 @@ pub async fn leave(
     let mut waited = Duration::ZERO;
     while waited < limit {
         let state = local.current();
-        let draining = state.status(node) != Some(Status::Active);
-        if !draining {
-            request_drain(node, peers, local).await?;
-        } else if !state.shards().any(|shard| shard.involves(node)) {
-            return Ok(true);
+        match state.status(node) {
+            Some(Status::Active) => request_drain(node, peers, local).await?,
+            Some(Status::Leaving) if !state.shards().any(|shard| shard.involves(node)) => {
+                return Ok(true);
+            }
+            Some(Status::Leaving) => {}
+            Some(Status::Dead) => {
+                return Err(io::Error::other(
+                    "this node was declared dead while leaving",
+                ));
+            }
+            // The leader removed the node, which it does only once the node holds nothing.
+            None => return Ok(true),
         }
 
         runtime.sleep(LEAVE_TICK).await;
