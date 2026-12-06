@@ -22,10 +22,12 @@ mod command;
 mod shard;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::BoxFuture;
 use crate::Epoch;
 use crate::GrainId;
 use crate::Uuid;
@@ -33,6 +35,17 @@ pub use crate::control::command::Command;
 pub use crate::control::command::Rejection;
 pub use crate::control::shard::INITIAL_SHARDS;
 pub use crate::control::shard::Shard;
+
+/// Read access to the committed control-plane state, for features that act on it (routing,
+/// leases, Handoff) without depending on the crate that runs Raft.
+pub trait ControlView: Send + Sync {
+    /// The state as of the last committed command this node applied.
+    fn current(&self) -> Arc<ControlState>;
+
+    /// Completes with the state once this node has applied a command committed at a log
+    /// index above `index`.
+    fn applied_past(&self, index: u64) -> BoxFuture<'_, Arc<ControlState>>;
+}
 
 /// The identity of a node, generated on its first start and kept in its data directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

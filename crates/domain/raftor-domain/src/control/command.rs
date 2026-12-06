@@ -65,8 +65,31 @@ pub enum Command {
     },
 }
 
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bootstrap {
+                cluster_id, node, ..
+            } => write!(f, "bootstrap cluster {cluster_id} on node {}", node.0),
+            Self::Join { node } => write!(f, "join node {}", node.0),
+            Self::Leave { node } => write!(f, "leave node {}", node.0),
+            Self::Dead { node } => write!(f, "node {} dead", node.0),
+            Self::Assign { shard, owner } => {
+                write!(f, "assign shard {shard:#018x} to node {}", owner.0)
+            }
+            Self::Split { shard } => write!(f, "split shard {shard:#018x}"),
+            Self::BeginHandoff { shard, to } => {
+                write!(f, "begin handoff of shard {shard:#018x} to node {}", to.0)
+            }
+            Self::CompleteHandoff { shard } => {
+                write!(f, "complete handoff of shard {shard:#018x}")
+            }
+        }
+    }
+}
+
 /// Why a committed command left the state unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rejection {
     /// The log index is not above the last applied one: a bug in the caller.
     IndexNotIncreasing {

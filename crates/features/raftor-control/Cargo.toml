@@ -1,0 +1,24 @@
+[package]
+name = "raftor-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's control plane: the Raft state machine over membership, shards and epochs"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+futures-util.workspace = true
+openraft = { workspace = true, features = ["serde", "type-alias"] }
+postcard.workspace = true
+raftor-domain.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
+[lints]
+workspace = true

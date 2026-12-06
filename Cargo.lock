@@ -1268,6 +1268,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "raftor-control"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "openraft",
+ "postcard",
+ "raftor-domain",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "raftor-domain"
 version = "0.1.0"
 dependencies = [
@@ -1316,9 +1328,10 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "openraft",
- "openraft-memstore",
  "openraft-rt",
  "openraft-rt-tokio",
+ "raftor-control",
+ "raftor-domain",
  "raftor-raft-store",
  "serde",
  "serde_json",

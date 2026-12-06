@@ -68,3 +68,11 @@ runs out are reassigned through the crash path.
   Handoff whose target died cannot complete; the leader resolves it with `Assign`, which
   also ends any Handoff. A rejected command changes nothing but the applied index, so every
   node rejects it the same way.
+- 2026-12-06: `raftor-control` holds the Raft state machine, generic over openraft's type
+  configuration, so production and the seeded simulation share it. Other features read
+  committed state through `raftor_domain::control::ControlView`, because the tier rules
+  keep feature crates apart. The crate does not own a network: openraft's
+  `RaftNetworkFactory` is the seam, the turmoil network lives in `tests/sim`, and the
+  in-memory transport arrives with multi-node routing (ROADMAP step 4). Snapshots are
+  postcard in memory; persisting them next to the log is still open (see the amendment
+  above).

@@ -3,8 +3,10 @@
 //! A [`Cluster`] runs openraft nodes as turmoil hosts that talk over simulated TCP
 //! ([`network`]). Each node keeps its Raft log in `raftor-raft-store` (fjall) in its own
 //! directory, reopened from disk when the node restarts after a crash. Writes complete inline
-//! ([`FjallLogStore::inline_io`]). The state machine ([`state_machine`]) is in memory, kept
-//! outside the hosts so that it survives a crash too. While the
+//! ([`FjallLogStore::inline_io`]). The state machine is the control plane's own
+//! ([`ControlStateMachine`]), in memory and kept outside the hosts so that it survives a crash
+//! too. A client bootstraps the cluster and then has nodes join, so the simulation replicates
+//! real control-plane commands. While the
 //! simulation steps, the cluster checks election safety; scenarios then check convergence and
 //! that no acknowledged write is lost.
 //!
@@ -17,7 +19,6 @@
 #![forbid(unsafe_code)]
 
 pub mod network;
-pub mod state_machine;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -26,9 +27,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver;
-use openraft_memstore::ClientRequest;
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt_tokio::TokioRuntime;
+use raftor_control::ControlStateMachine;
+use raftor_domain::Uuid;
+use raftor_domain::control::Command;
+use raftor_domain::control::ControlView;
+use raftor_domain::control::Settings;
 use raftor_raft_store::FjallLogStore;
 use tempfile::TempDir;
 use turmoil::net::TcpListener;
@@ -36,23 +41,22 @@ use turmoil::net::TcpListener;
 use crate::network::Network;
 use crate::network::PORT;
 use crate::network::host_name;
-use crate::state_machine::KvStateMachine;
 pub use crate::typ::*;
 
 /// The simulation's Raft type configuration and aliases.
 pub mod typ {
-    use openraft_memstore::ClientRequest;
-    use openraft_memstore::ClientResponse;
     use openraft_rt::deterministic_rng::DeterministicRng;
     use openraft_rt_tokio::TokioRuntime;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::Rejection;
 
     openraft::declare_raft_types!(
-        /// openraft-memstore's request and response types on a runtime whose randomness
-        /// (election timeouts) comes from the seed given to `DeterministicRng::scope`, and is
-        /// passed on to every task openraft spawns.
+        /// Control-plane commands and their outcomes on a runtime whose randomness (election
+        /// timeouts) comes from the seed given to `DeterministicRng::scope`, and is passed on
+        /// to every task openraft spawns.
         pub TypeConfig:
-            D = ClientRequest,
-            R = ClientResponse,
+            D = Command,
+            R = Result<(), Rejection>,
             Node = (),
             // Standard Raft: at most one leader per term, the invariant the harness checks.
             // openraft's default, `leader_id_adv`, allows several leaders per term.
@@ -63,8 +67,7 @@ pub mod typ {
     /// A node's id; node `n` is turmoil host `node-n`.
     pub type NodeId = u64;
     /// A Raft node of the simulation.
-    pub type Raft =
-        openraft::Raft<TypeConfig, std::sync::Arc<crate::state_machine::KvStateMachine>>;
+    pub type Raft = openraft::Raft<TypeConfig, raftor_control::ControlStateMachine<TypeConfig>>;
     /// A vote.
     pub type Vote = openraft::alias::VoteOf<TypeConfig>;
     /// A log id.
@@ -91,13 +94,15 @@ pub mod typ {
 #[derive(Default)]
 pub struct Shared {
     /// State machine of every node; it outlives crashes.
-    state_machines: BTreeMap<NodeId, Arc<KvStateMachine>>,
+    state_machines: BTreeMap<NodeId, ControlStateMachine<TypeConfig>>,
     /// Raft handles of the nodes that are up.
     rafts: BTreeMap<NodeId, Arc<Raft>>,
     /// The leader seen for each term, to check election safety.
     leaders: BTreeMap<u64, NodeId>,
-    /// Keys of the writes a leader acknowledged.
-    pub acked: BTreeSet<String>,
+    /// Whether a leader acknowledged the bootstrap command.
+    pub bootstrapped: bool,
+    /// The ids of the joins a leader acknowledged.
+    pub acked: BTreeSet<u64>,
 }
 
 impl Shared {
@@ -167,7 +172,7 @@ impl Cluster {
             history: Vec::new(),
         };
         for &id in &nodes {
-            let sm = Arc::new(KvStateMachine::default());
+            let sm = ControlStateMachine::default();
             cluster.shared.lock().unwrap().state_machines.insert(id, sm);
             cluster.spawn(id, seed, config.clone());
         }
@@ -215,8 +220,9 @@ impl Cluster {
         });
     }
 
-    /// Run a client that writes `count` unique keys through whichever node leads, retrying a
-    /// key until it is acknowledged. A timed-out write may still commit; that is allowed.
+    /// Run a client that bootstraps the cluster and then has `count` nodes join, through
+    /// whichever node leads, retrying each command until it is acknowledged. A timed-out
+    /// command may still commit; its retry is then rejected, which also counts as committed.
     ///
     /// # Panics
     ///
@@ -225,26 +231,20 @@ impl Cluster {
         self.writes = usize::try_from(count).expect("write count fits in usize");
         let shared = self.shared.clone();
         self.sim.client("client", async move {
-            for serial in 0..count {
-                let req = ClientRequest {
-                    client: format!("k{serial}"),
-                    serial,
-                    status: format!("v{serial}"),
+            let bootstrap = Command::Bootstrap {
+                cluster_id: Uuid::from_u128(1),
+                node: raftor_domain::control::NodeId(1),
+                settings: Settings { voters: 3 },
+            };
+            commit(&shared, bootstrap).await;
+            shared.lock().unwrap().bootstrapped = true;
+
+            for node in JOIN_BASE..JOIN_BASE.saturating_add(count) {
+                let join = Command::Join {
+                    node: raftor_domain::control::NodeId(node),
                 };
-                loop {
-                    let leader = shared.lock().unwrap().leader();
-                    if let Some((_, raft)) = leader
-                        && let Ok(Ok(_)) = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            raft.client_write(req.clone()),
-                        )
-                        .await
-                    {
-                        shared.lock().unwrap().acked.insert(req.client.clone());
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                commit(&shared, join).await;
+                shared.lock().unwrap().acked.insert(node);
             }
             Ok(())
         });
@@ -336,7 +336,8 @@ impl Cluster {
                 .values()
                 .map(|raft| raft.metrics().borrow_watched().last_applied)
                 .collect();
-            s.acked.len() == writes
+            s.bootstrapped
+                && s.acked.len() == writes
                 && s.rafts.len() == all
                 && applied.len() == 1
                 && s.leader().is_some()
@@ -347,17 +348,38 @@ impl Cluster {
         let states: Vec<_> = shared
             .state_machines
             .values()
-            .map(|sm| sm.client_status())
+            .map(ControlView::current)
             .collect();
         for state in &states[1..] {
             assert_eq!(&states[0], state, "state machines diverged");
         }
-        for key in &shared.acked {
+        assert!(states[0].cluster_id().is_some(), "bootstrap was lost");
+        for &node in &shared.acked {
+            let member = raftor_domain::control::NodeId(node);
             assert!(
-                states[0].contains_key(key),
-                "acknowledged write {key} was lost"
+                states[0].status(member).is_some(),
+                "acknowledged join of node {node} was lost"
             );
         }
+    }
+}
+
+/// The first control-plane node id the client's joins use; far above the Raft node ids, so
+/// the joined members are visibly fake.
+const JOIN_BASE: u64 = 100;
+
+/// Propose `command` through whichever node leads until one acknowledges that it committed,
+/// accepted or rejected.
+async fn commit(shared: &Mutex<Shared>, command: Command) {
+    loop {
+        let leader = shared.lock().unwrap().leader();
+        if let Some((_, raft)) = leader
+            && let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_secs(1), raft.client_write(command)).await
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
