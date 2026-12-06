@@ -11,8 +11,8 @@
 //! log id in the `meta` keyspace.
 //!
 //! Every stored value is one [`FORMAT_VERSION`] byte followed by its postcard encoding
-//! (ADR 0008). A value with any other first byte fails to decode with `InvalidData`, so a
-//! future format change cannot be misread as the current one.
+//! (ADR 0008). The byte makes a value in another encoding, such as JSON from an earlier
+//! build, or a corrupt value, fail with `InvalidData` instead of decoding into the wrong data.
 
 #![forbid(unsafe_code)]
 #![deny(unused_crate_dependencies)]
@@ -400,7 +400,9 @@ mod meta {
 
 /// The first byte of every stored value: the version of the encoding that follows it.
 ///
-/// Version 1 is postcard. Raise it whenever the encoding of a stored value changes.
+/// Version 1 is postcard. If the encoding of a stored value ever changes: raise this, keep a
+/// decoder for every older version that a deployed node may have written, and amend ADR 0008.
+/// Today only version 1 decodes.
 pub const FORMAT_VERSION: u8 = 1;
 
 /// Encode a log index as a key: big-endian, so that the key order is the index order.
@@ -427,8 +429,8 @@ where
 
 /// Decode a value written by [`serialize`].
 ///
-/// Fails with `InvalidData` when the value is empty, carries another format version, does not
-/// decode, or has bytes left over after decoding.
+/// Fails with `InvalidData` if the value is empty, if its version is not [`FORMAT_VERSION`],
+/// if the body is not a valid postcard value, or if bytes follow that value.
 fn deserialize<T>(bytes: &[u8]) -> Result<T, io::Error>
 where
     T: DeserializeOwned,
@@ -446,7 +448,7 @@ where
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if !rest.is_empty() {
         return Err(invalid_data(format!(
-            "{} bytes left over after a stored value",
+            "{} unexpected bytes after the postcard value of a stored value",
             rest.len()
         )));
     }

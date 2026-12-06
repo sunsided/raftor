@@ -137,4 +137,14 @@ fn stored_values_carry_the_format_version() {
 
     let err = crate::deserialize::<LogIdOf<TypeConfig>>(&[]).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // The right version byte in front of a body that is not postcard, such as JSON.
+    let mut json = vec![crate::FORMAT_VERSION];
+    json.extend_from_slice(br#"{"leader_id":{"term":3,"node_id":1},"index":7}"#);
+    let err = crate::deserialize::<LogIdOf<TypeConfig>>(&json).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let err =
+        crate::deserialize::<LogIdOf<TypeConfig>>(&[crate::FORMAT_VERSION, 0xFF]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
