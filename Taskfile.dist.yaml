@@ -150,10 +150,10 @@ tasks:
       - uvx zizmor .github/
 
   doc:
-    desc: Build docs including private items, warnings as errors
+    desc: Build docs including private items, warnings as errors (mermaid diagrams rendered)
     aliases: [docs]
     env:
-      RUSTDOCFLAGS: -D warnings
+      RUSTDOCFLAGS: -D warnings --html-in-header {{.ROOT_DIR}}/docs/mermaid.html
     cmds:
       # raftor-memstore carries broken links from its openraft origin until it is reworked.
       - cargo doc --workspace --exclude raftor-memstore --all-features --no-deps --document-private-items
