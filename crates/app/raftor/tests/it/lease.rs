@@ -17,6 +17,7 @@ use crate::cluster::BounceRef;
 use crate::idle::Ticker;
 use crate::idle::TickerRef;
 use crate::support::node;
+use crate::support::settle;
 
 /// A lease the test holds or drops.
 struct Switch(watch::Sender<bool>);
@@ -48,11 +49,6 @@ fn leased(held: bool) -> (Node, Arc<Switch>) {
         .build();
 
     (node, lease)
-}
-
-/// Let the lease follower run.
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
 /// Losing the lease deactivates every activation and refuses calls (AC-5, AC-6); getting
