@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::io;
 use std::time::Duration;
 
 use raftor_domain::control::ControlNode;
@@ -59,9 +58,7 @@ pub async fn maintain(local: &dyn ControlNode, runtime: &dyn Runtime) {
 
         let silence = track_silence(&view, &mut unacked);
         let plan = plan(&view, &local.current(), &silence);
-        if let Err(error) = carry_out(local, plan).await {
-            tracing::debug!(%error, "voter maintenance failed");
-        }
+        carry_out(local, plan).await;
     }
 }
 
@@ -86,21 +83,20 @@ fn track_silence(
         .collect()
 }
 
-/// Declare the planned nodes dead, then change the voters. A failure on one node does not
-/// stop the others or the voter change; the first error is returned.
-async fn carry_out(local: &dyn ControlNode, plan: Plan) -> io::Result<()> {
-    let mut outcome = Ok(());
+/// Declare the planned nodes dead, then change the voters. Each failure is logged and
+/// stops nothing else; the next tick tries again.
+async fn carry_out(local: &dyn ControlNode, plan: Plan) {
     for node in plan.dead {
-        let declared = local.declare_dead(node).await;
-        outcome = outcome.and(declared);
+        if let Err(error) = local.declare_dead(node).await {
+            tracing::debug!(%error, node = node.0, "declaring a node dead failed");
+        }
     }
 
-    if let Some(voters) = plan.voters {
-        let changed = local.set_voters(voters).await;
-        outcome = outcome.and(changed);
+    if let Some(voters) = plan.voters
+        && let Err(error) = local.set_voters(voters).await
+    {
+        tracing::debug!(%error, "changing the voters failed");
     }
-
-    outcome
 }
 
 /// What the leader of `view` changes, given the committed `state` and how long each other
