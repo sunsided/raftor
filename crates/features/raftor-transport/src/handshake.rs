@@ -223,7 +223,8 @@ async fn receive<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Hello, Refusal>
 /// `hello`'s bytes: magic, protocol, Cluster Id, node id, kind, then the grain type count
 /// and ids, big-endian. A protocol that changes this layout keeps the magic and the
 /// protocol field first, so an old node still reads the version and refuses it cleanly.
-fn encode(hello: &Hello) -> Vec<u8> {
+#[must_use]
+pub fn encode(hello: &Hello) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&hello.protocol.to_be_bytes());
     out.extend_from_slice(hello.cluster.as_bytes());
@@ -242,8 +243,9 @@ fn encode(hello: &Hello) -> Vec<u8> {
 }
 
 /// The hello in `bytes`; `None` when they are not one. A hello of another protocol
-/// version decodes only as far as its version, so [`check`] can name the mismatch.
-fn decode(bytes: &[u8]) -> Option<Hello> {
+/// version decodes only as far as its version, so a refusal can name the mismatch.
+#[must_use]
+pub fn decode(bytes: &[u8]) -> Option<Hello> {
     let rest = bytes.strip_prefix(&MAGIC)?;
     let (protocol, rest) = rest.split_first_chunk::<2>()?;
     let protocol = u16::from_be_bytes(*protocol);
@@ -265,9 +267,15 @@ fn decode(bytes: &[u8]) -> Option<Hello> {
         2 => TrafficKind::Grain,
         _ => return None,
     };
+    // Each id takes four bytes: a count that the rest cannot hold is refused up front.
     let (count, mut rest) = rest.split_first_chunk::<4>()?;
+    let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
+    if count.checked_mul(4)? != rest.len() {
+        return None;
+    }
+
     let mut grain_types = BTreeSet::new();
-    for _ in 0..u32::from_be_bytes(*count) {
+    for _ in 0..count {
         let (id, tail) = rest.split_first_chunk::<4>()?;
         grain_types.insert(GrainTypeId(u32::from_be_bytes(*id)));
         rest = tail;

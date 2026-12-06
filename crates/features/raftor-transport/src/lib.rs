@@ -37,6 +37,8 @@ pub use crate::handshake::PROTOCOL;
 pub use crate::handshake::Refusal;
 pub use crate::handshake::TrafficKind;
 pub use crate::handshake::accept;
+pub use crate::handshake::decode as decode_hello;
+pub use crate::handshake::encode as encode_hello;
 pub use crate::handshake::initiate;
 pub use crate::message::DecodeError;
 pub use crate::message::FORMAT;
