@@ -6,6 +6,8 @@ use raftor_codec::Message;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
+use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
 
 use crate::ExclusiveContext;
@@ -20,7 +22,7 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     /// The grain type's stable id, `type_id = …`.
     const TYPE_ID: GrainTypeId;
     /// The id of the interface this type implements, `interface = …`.
-    const INTERFACE_ID: u32;
+    const INTERFACE_ID: InterfaceId;
     /// The interface version this type serves, `version = …`.
     const VERSION: u16;
     /// Whether shared turns run as parallel tasks (`#[grain(parallel)]`) instead of
@@ -36,7 +38,7 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     fn kind(request: &Self::Request) -> TurnKind;
 
     /// The stable method id of `request`, for tracing.
-    fn method_id(request: &Self::Request) -> u16;
+    fn method_id(request: &Self::Request) -> MethodId;
 
     /// Run an exclusive turn for `request`. Its reply is held until the turn's commit.
     fn exclusive<'a, 'b: 'a>(

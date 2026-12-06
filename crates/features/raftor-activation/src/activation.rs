@@ -390,7 +390,7 @@ fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
             "turn",
             grain = %id,
             grain_type = G::TYPE_ID.0,
-            method = G::method_id(request),
+            method = G::method_id(request).0,
             kind = ?G::kind(request),
         ),
         Envelope::Timer(name) => tracing::debug_span!(

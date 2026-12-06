@@ -219,7 +219,7 @@ fn grain_impl(
     quote! {
         impl #private::Grain for #name {
             const TYPE_ID: #private::GrainTypeId = #private::GrainTypeId(#type_id);
-            const INTERFACE_ID: u32 = #interface;
+            const INTERFACE_ID: #private::InterfaceId = #private::InterfaceId(#interface);
             const VERSION: u16 = #version;
             const PARALLEL: bool = #parallel;
 
@@ -232,9 +232,9 @@ fn grain_impl(
                 }
             }
 
-            fn method_id(request: &Self::Request) -> u16 {
+            fn method_id(request: &Self::Request) -> #private::MethodId {
                 match *request {
-                    #( #request::#variants { .. } => #ids, )*
+                    #( #request::#variants { .. } => #private::MethodId(#ids), )*
                 }
             }
 

@@ -33,6 +33,8 @@ use raftor_codec::Message;
 use raftor_codec::Wire;
 use raftor_domain::BoxFuture;
 use raftor_domain::GrainTypeId;
+use raftor_domain::InterfaceId;
+use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
 use raftor_rt::Instant;
 use raftor_rt::Runtime;
@@ -132,7 +134,7 @@ fn leave(kind: TurnKind) {
 
 impl Grain for Counter {
     const TYPE_ID: GrainTypeId = GrainTypeId(1);
-    const INTERFACE_ID: u32 = 1;
+    const INTERFACE_ID: InterfaceId = InterfaceId(1);
     const VERSION: u16 = 1;
     const PARALLEL: bool = false;
 
@@ -146,10 +148,10 @@ impl Grain for Counter {
         }
     }
 
-    fn method_id(request: &Request) -> u16 {
+    fn method_id(request: &Request) -> MethodId {
         match request {
-            Request::Add(_) => 1,
-            Request::Read(_) => 2,
+            Request::Add(_) => MethodId(1),
+            Request::Read(_) => MethodId(2),
         }
     }
 
@@ -164,7 +166,8 @@ impl Grain for Counter {
         Box::pin(async move {
             enter(TurnKind::Exclusive);
             shuttle::future::yield_now().await;
-            ctx.state_mut().count += 1;
+            let state = ctx.state_mut();
+            state.count = state.count.saturating_add(1);
             let count = ctx.state().count;
             leave(TurnKind::Exclusive);
 
@@ -237,7 +240,11 @@ fn racing_callers() {
         }
 
         let counter: CounterRef = host.get(7);
-        assert_eq!(counter.0.invoke(Request::Read).await, Ok(CALLERS));
+        assert_eq!(
+            counter.0.invoke(Request::Read).await,
+            Ok(CALLERS),
+            "every add was counted once"
+        );
     });
 }
 

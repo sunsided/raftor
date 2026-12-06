@@ -13,6 +13,7 @@ use raftor_domain::CallError;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
+use raftor_domain::InterfaceId;
 use raftor_domain::quarantine;
 use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
@@ -99,7 +100,7 @@ pub struct HostBuilder {
     /// Registered grain type ids, to refuse duplicates.
     type_ids: HashSet<u32>,
     /// Registered interface ids; in v1 each interface has one grain type (ADR 0008).
-    interface_ids: HashSet<u32>,
+    interface_ids: HashSet<InterfaceId>,
 }
 
 impl HostBuilder {
@@ -140,7 +141,7 @@ impl HostBuilder {
         assert!(
             self.interface_ids.insert(G::INTERFACE_ID),
             "interface id {} is implemented by two grain types",
-            G::INTERFACE_ID
+            G::INTERFACE_ID.0
         );
 
         let factory: ArenaFactory = Box::new(|host, runtime, storage, config| {

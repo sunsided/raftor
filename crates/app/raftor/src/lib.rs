@@ -86,7 +86,10 @@ pub use raftor_domain::GrainId;
 pub use raftor_domain::GrainKey;
 pub use raftor_domain::GrainStorage;
 pub use raftor_domain::GrainTypeId;
+pub use raftor_domain::InterfaceId;
+pub use raftor_domain::MethodId;
 pub use raftor_domain::StorageError;
+pub use raftor_domain::Uuid;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
@@ -216,5 +219,7 @@ pub mod __private {
     pub use raftor_domain::CallError;
     pub use raftor_domain::GrainId;
     pub use raftor_domain::GrainTypeId;
+    pub use raftor_domain::InterfaceId;
+    pub use raftor_domain::MethodId;
     pub use raftor_domain::TurnKind;
 }
