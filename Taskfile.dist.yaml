@@ -166,7 +166,7 @@ tasks:
     env:
       RUSTDOCFLAGS: -D warnings --html-in-header {{.ROOT_DIR}}/docs/mermaid.html
     cmds:
-      - cargo doc --workspace --all-features --no-deps --document-private-items
+      - cargo doc --workspace --all-features --no-deps --document-private-items --locked
 
   coverage:
     desc: Coverage report (lcov.info, gitignored; HTML with -- --html)
