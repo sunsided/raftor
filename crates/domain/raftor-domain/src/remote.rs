@@ -2,14 +2,20 @@
 //!
 //! The activation feature asks a [`Remote`] whether a grain lives elsewhere and, if so,
 //! hands it the call with its arguments already encoded. The routing feature implements
-//! [`Remote`] over a [`Transport`], which carries a call to a named node and brings back
-//! the encoded reply.
+//! [`Remote`] over a [`Transport`], which carries a [`Request`] (the call and the route its
+//! sender used) to a named node and brings back a [`Response`].
+//!
+//! The receiver runs a request only if it owns the shard under the same Epoch; otherwise it
+//! answers [`Response::Stale`] with its own table version, and the sender refreshes its
+//! route and sends once more (ADR 0003). A second rejection fails the call with
+//! [`CallError::Unavailable`], so a request reaches at most two nodes.
 
 use std::time::Duration;
 
 use crate::BoxFuture;
 use crate::CallChain;
 use crate::CallError;
+use crate::Epoch;
 use crate::GrainId;
 use crate::MethodId;
 use crate::control::NodeId;
@@ -31,6 +37,32 @@ pub struct RemoteCall {
     pub timeout: Option<Duration>,
 }
 
+/// A call and the route its sender used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The call.
+    pub call: RemoteCall,
+    /// The first hash of the shard the sender routed by.
+    pub shard: u64,
+    /// The shard's Epoch in the sender's table.
+    pub epoch: Epoch,
+    /// The version of the sender's table.
+    pub table_version: u64,
+}
+
+/// What a node answers to a [`Request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Response {
+    /// The node ran the call; the encoded reply.
+    Reply(Vec<u8>),
+    /// The node does not own the shard under the sender's Epoch; the version of its own
+    /// table, which the sender waits for before it retries.
+    Stale {
+        /// The receiver's table version.
+        table_version: u64,
+    },
+}
+
 /// Where calls to grains owned by other nodes go.
 pub trait Remote: Send + Sync {
     /// Whether another node owns `grain`, so that calls to it go through [`Remote::call`].
@@ -45,13 +77,14 @@ pub trait Remote: Send + Sync {
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>>;
 }
 
-/// Carries calls between nodes.
+/// Carries requests between nodes.
 pub trait Transport: Send + Sync {
-    /// Deliver `call` to node `to` and return the encoded reply.
+    /// Deliver `request` to node `to` and return its answer.
     ///
     /// # Errors
     ///
     /// [`CallError::Unavailable`] when `to` cannot be reached, or another [`CallError`]
     /// when delivery fails.
-    fn send(&self, to: NodeId, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>>;
+    fn send(&self, to: NodeId, request: Request)
+    -> BoxFuture<'static, Result<Response, CallError>>;
 }

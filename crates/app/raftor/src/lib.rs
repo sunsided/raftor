@@ -114,6 +114,7 @@ pub use raftor_rt::TokioRuntime;
 
 use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
+use raftor_routing::Inbound;
 use raftor_routing::Outbound;
 use raftor_routing::Router;
 
@@ -261,10 +262,12 @@ impl NodeBuilder {
         let storage = self
             .storage
             .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
-        let mut builder = HostBuilder::new(runtime, storage).config(self.config);
+        let mut builder = HostBuilder::new(runtime.clone(), storage).config(self.config);
+        let mut inbound = None;
         if let Some(cluster) = &self.cluster {
             let router = Router::new(Arc::clone(&cluster.view));
             let transport = Arc::new(cluster.network.clone());
+            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 
@@ -273,8 +276,8 @@ impl NodeBuilder {
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
-        if let Some(cluster) = &self.cluster {
-            cluster.network.attach(cluster.id, &host);
+        if let (Some(cluster), Some(inbound)) = (&self.cluster, inbound) {
+            cluster.network.attach(cluster.id, &host, inbound);
         }
 
         Node { host }

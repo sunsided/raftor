@@ -6,9 +6,9 @@
 //! to the network, and the cache is keyed by its table version, the log index of the last
 //! command ([`ControlState::last_applied`]).
 //!
-//! A request carries the route its sender used. A receiver that disagrees answers with its
-//! own, newer table version; the sender then calls [`Router::refresh`] to wait until its
-//! node has applied that version, and retries once.
+//! A request carries the route its sender used ([`Outbound`]). A receiver that disagrees
+//! ([`Inbound`]) answers with its own table version; the sender then calls
+//! [`Router::refresh`] to wait until its node has applied that version, and retries once.
 //!
 //! [`ControlState::last_applied`]: raftor_domain::control::ControlState::last_applied
 
@@ -21,8 +21,11 @@ use raftor_domain::GrainId;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 
+mod inbound;
 mod outbound;
 
+pub use crate::inbound::Inbound;
+pub use crate::inbound::ONE_WAY_WAIT;
 pub use crate::outbound::Outbound;
 
 /// Where a call to a grain goes.
@@ -64,6 +67,12 @@ impl Router {
             epoch: shard.epoch,
             table_version: state.last_applied(),
         })
+    }
+
+    /// The version of this node's table: the log index of the last command applied.
+    #[must_use]
+    pub fn current_version(&self) -> u64 {
+        self.view.current().last_applied()
     }
 
     /// Wait until this node has applied table version `version`, which a receiver reported,
