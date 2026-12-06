@@ -65,8 +65,8 @@ pub enum Response {
         /// The receiver's table version.
         table_version: u64,
     },
-    /// The node owns the shard but is handing it off to `to`; the sender retries once its
-    /// own table moved on.
+    /// The node owns the shard but is handing it off to `to`; the sender waits until its own
+    /// table moved on and sends again, as often as the call's deadline allows.
     Moving {
         /// The node receiving the shard.
         to: NodeId,

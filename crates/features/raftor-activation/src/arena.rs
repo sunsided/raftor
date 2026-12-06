@@ -509,6 +509,19 @@ impl<G: Grain> Arena<G> {
         lock(&self.inner).failures.remove(id);
     }
 
+    /// Drop the activation of `id`, whose shard this node no longer owns, before it loaded,
+    /// and answer its queued calls and the `held` ones its task took with
+    /// [`CallError::Unavailable`]. Not a failure of the grain: it gets no quarantine strike.
+    pub(crate) fn refuse_moved(&self, id: &GrainId, held: Vec<Envelope<G>>) {
+        let entry = lock(&self.inner).entries.remove(id);
+        let queued = entry.into_iter().flat_map(|entry| entry.queue);
+        for envelope in held.into_iter().chain(queued) {
+            if let Envelope::Call { request, .. } = envelope {
+                G::fail(request, CallError::Unavailable);
+            }
+        }
+    }
+
     /// Remove the activation of `id` after it failed to activate, and count the failure
     /// towards quarantine. Its queued calls are dropped, which their callers see as
     /// [`CallError::Poisoned`].

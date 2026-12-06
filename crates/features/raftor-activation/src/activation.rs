@@ -23,6 +23,7 @@ use futures_util::stream::FuturesUnordered;
 use raftor_codec::Message;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
+use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_rt::RuntimeRef;
 use tokio::sync::Notify;
@@ -73,17 +74,18 @@ impl<G: Grain> Activation<G> {
             match self.arena.next(&self.id, &mut self.body) {
                 Next::Parked => return,
                 Next::Exclusive(envelope) => {
-                    if !self.ensure_loaded().await {
+                    let Some(mut held) = self.ensure_loaded(vec![envelope]).await else {
                         return;
-                    }
+                    };
 
+                    let envelope = held.pop().expect("loading returns the turn it held");
                     self.exclusive_turn(envelope).await;
                     self.arena.finish_exclusive(&self.id);
                 }
                 Next::Shared(envelopes) => {
-                    if !self.ensure_loaded().await {
+                    let Some(envelopes) = self.ensure_loaded(envelopes).await else {
                         return;
-                    }
+                    };
 
                     self.shared_phase(envelopes).await;
                 }
@@ -91,23 +93,35 @@ impl<G: Grain> Activation<G> {
         }
     }
 
-    /// Load the body if it is not loaded. On failure the arena drops the activation and its
-    /// queue; returns whether the body is loaded.
-    async fn ensure_loaded(&mut self) -> bool {
+    /// Load the body if it is not loaded, before running the turns `held`. Returns them
+    /// once the body is loaded; `None` when loading failed and the arena dropped the
+    /// activation, its queue and `held`.
+    ///
+    /// A grain whose shard this node no longer owns, because it moved after the call was
+    /// admitted, is not loaded: it would write under the new owner's Epoch. Its calls, `held`
+    /// included, fail with [`CallError::Unavailable`], which callers may retry along the new
+    /// route, and the grain gets no quarantine strike.
+    async fn ensure_loaded(&mut self, held: Vec<Envelope<G>>) -> Option<Vec<Envelope<G>>> {
         if self.body.is_some() {
-            return true;
+            return Some(held);
         }
 
-        match load(&self.arena, &self.id).await {
+        let Some(epoch) = self.arena.host().epoch(&self.id) else {
+            tracing::debug!(grain = %self.id, "shard moved away, not activating");
+            self.arena.refuse_moved(&self.id, held);
+            return None;
+        };
+
+        match load(&self.arena, &self.id, epoch).await {
             Ok(body) => {
                 self.arena.activation_succeeded(&self.id);
                 self.body = Some(Arc::new(body));
-                true
+                Some(held)
             }
             Err(reason) => {
                 tracing::warn!(grain = %self.id, %reason, "could not activate");
                 self.arena.fail_activation(&self.id);
-                false
+                None
             }
         }
     }
@@ -332,14 +346,14 @@ async fn shared_turn<G: Grain>(
 /// # Errors
 ///
 /// Returns why activation failed: storage, decoding, the hook, or the hook's commit.
-async fn load<G: Grain>(arena: &Arc<Arena<G>>, id: &GrainId) -> Result<Body<G>, String> {
-    // The Epoch is read before the state, so a write under it is refused once a newer
-    // owner has written. A grain whose shard moved since its call was admitted is not
-    // activated: it would write under the new owner's Epoch.
-    let epoch = arena
-        .host()
-        .epoch(id)
-        .ok_or("the grain's shard moved to another node")?;
+///
+/// `epoch` is the shard's Epoch, read before the state, so that a write under it is refused
+/// once a newer owner has written.
+async fn load<G: Grain>(
+    arena: &Arc<Arena<G>>,
+    id: &GrainId,
+    epoch: Epoch,
+) -> Result<Body<G>, String> {
     let stored = arena.storage().read(id).await.map_err(|e| e.to_string())?;
     let state = match stored {
         Some(stored) => {

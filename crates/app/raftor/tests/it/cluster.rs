@@ -248,7 +248,7 @@ async fn stale_route_is_rejected_and_retried() {
 
 /// A node whose table is out of date and still names it the owner, under the Epoch before
 /// a Handoff, cannot overwrite what the new owner wrote: its activation loads the new
-/// owner's record but writes under its old Epoch, which storage refuses (E5, AC-9).
+/// owner's record but writes under its old Epoch, which storage refuses (E5, AC-1).
 #[tokio::test(start_paused = true)]
 async fn stale_owner_cannot_overwrite_the_new_owner() {
     let account = id::<Account>(7);
@@ -274,7 +274,8 @@ async fn stale_owner_cannot_overwrite_the_new_owner() {
 }
 
 /// A call that reaches a node after its grain's shard moved away, past the routing check,
-/// does not activate the grain there: it would write under the new owner's Epoch.
+/// does not activate the grain there, since it would write under the new owner's Epoch; the
+/// call fails as unavailable, which the caller may retry.
 #[tokio::test(start_paused = true)]
 async fn moved_grain_is_not_activated() {
     let account = id::<Account>(7);
@@ -297,7 +298,12 @@ async fn moved_grain_is_not_activated() {
     };
     let reply = node.call_encoded(call).await;
 
-    assert!(decode_reply::<u64, AccountError>(&reply).is_err());
+    let answer = decode_reply::<u64, AccountError>(&reply);
+    assert_eq!(
+        answer,
+        Err(CallError::Unavailable),
+        "retryable, not poisoned"
+    );
     assert_eq!(node.activation_count(), 0);
     assert_eq!(storage.read(&account).await, Ok(None));
 }

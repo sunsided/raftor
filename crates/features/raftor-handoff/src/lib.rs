@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use raftor_domain::control::ControlNode;
@@ -61,7 +62,7 @@ fn due(
     elapsed: Duration,
     drain: Duration,
 ) -> Vec<u64> {
-    let now_moving: Vec<u64> = state
+    let now_moving: BTreeSet<u64> = state
         .shards()
         .filter(|shard| shard.moving_to.is_some())
         .map(|shard| shard.first)
