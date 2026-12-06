@@ -144,9 +144,14 @@ impl Cluster {
     ///
     /// # Panics
     ///
-    /// Panics if no temporary directory can be created.
+    /// Panics if no temporary directory can be created, or if `size` is even or above 255:
+    /// every node is a voter, and the bootstrap records that count, which must be odd.
     #[must_use]
     pub fn new(seed: u64, size: u64) -> Self {
+        assert!(
+            u8::try_from(size).is_ok_and(|n| !n.is_multiple_of(2)),
+            "a cluster of {size} nodes has no odd voter count; use an odd size up to 255"
+        );
         let sim = turmoil::Builder::new()
             .simulation_duration(Duration::from_secs(600))
             .min_message_latency(Duration::from_millis(1))
@@ -231,17 +236,8 @@ impl Cluster {
     pub fn client(&mut self, count: u64) {
         self.writes = usize::try_from(count).expect("write count fits in usize");
         let shared = self.shared.clone();
-        // Every node is a voter; the setting is the largest odd count that fits.
-        let voters = u8::try_from(self.nodes.len())
-            .ok()
-            .and_then(|n| {
-                if n.is_multiple_of(2) {
-                    n.checked_sub(1)
-                } else {
-                    Some(n)
-                }
-            })
-            .expect("between 1 and 255 nodes");
+        // Every node is a voter, and `Cluster::new` admits only odd sizes up to 255.
+        let voters = u8::try_from(self.nodes.len()).expect("checked by Cluster::new");
         self.sim.client("client", async move {
             let bootstrap = Command::Bootstrap {
                 cluster_id: Uuid::from_u128(1),
