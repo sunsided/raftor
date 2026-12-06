@@ -115,9 +115,14 @@ pub fn encode_failure(error: CallError) -> Vec<u8> {
 
 /// Decode a reply written by [`encode_reply`].
 ///
+/// A field whose wire type does not fit `T` or `CallError<E>` fails the decode, as for
+/// any codec field. A field that occurs twice keeps its last value; unknown fields are
+/// skipped.
+///
 /// # Errors
 ///
-/// The error the reply carries, or [`CallError::Transport`] for a malformed reply.
+/// The error the reply carries, or [`CallError::Transport`] for a malformed reply: one
+/// that fails to decode, holds neither field, or holds both.
 pub fn decode_reply<T: Value, E: Value>(bytes: &[u8]) -> Result<T, CallError<E>> {
     let (mut value, mut error) = (None, None);
     let decoded = for_each_field(bytes, |id, wire, input| match id {
@@ -133,5 +138,55 @@ pub fn decode_reply<T: Value, E: Value>(bytes: &[u8]) -> Result<T, CallError<E>>
         (Some(value), None) => Ok(value),
         (None, Some(error)) => Err(error),
         _ => Err(CallError::Transport("malformed reply".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use raftor_domain::CallError;
+
+    use super::decode_reply;
+    use super::encode_reply;
+
+    /// Whether `bytes`, decoded as a reply, is a transport error.
+    fn is_transport<T: raftor_codec::Value, E: raftor_codec::Value>(bytes: &[u8]) -> bool {
+        matches!(decode_reply::<T, E>(bytes), Err(CallError::Transport(_)))
+    }
+
+    /// A value under the wrong wire type is malformed, never read as the result.
+    #[test]
+    fn wrong_wire_type_is_malformed() {
+        // Field 1 as length-delimited, for a varint result.
+        assert!(is_transport::<u64, Infallible>(&[0x0a, 0x01, 0x05]));
+        // Field 1 as varint, for a string and for the empty result.
+        assert!(is_transport::<String, Infallible>(&[0x08, 0x05]));
+        assert!(is_transport::<(), Infallible>(&[0x08, 0x05]));
+        // Field 2 as varint, for the error.
+        assert!(is_transport::<(), Infallible>(&[0x10, 0x05]));
+    }
+
+    /// No field, or both, is malformed.
+    #[test]
+    fn missing_or_both_fields_are_malformed() {
+        assert!(is_transport::<u64, Infallible>(&[]));
+
+        let mut both = encode_reply::<u64, Infallible>(&Ok(1));
+        both.extend(encode_reply::<u64, Infallible>(&Err(CallError::Timeout)));
+        assert!(is_transport::<u64, Infallible>(&both));
+    }
+
+    /// The empty result and an application error round-trip.
+    #[test]
+    fn round_trips() {
+        let ok = encode_reply::<(), u32>(&Ok(()));
+        assert_eq!(decode_reply::<(), u32>(&ok), Ok(()));
+
+        let app = encode_reply::<(), u32>(&Err(CallError::Application(0)));
+        assert_eq!(
+            decode_reply::<(), u32>(&app),
+            Err(CallError::Application(0))
+        );
     }
 }

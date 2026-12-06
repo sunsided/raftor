@@ -144,6 +144,9 @@ impl Node {
 
     /// Run a call that another node encoded ([`__private::wire`]) on grain `id` here, and
     /// return its encoded reply. The transport between nodes calls this.
+    ///
+    /// The call is queued before the returned future is first polled; dropping the future
+    /// cancels it, as dropping a proxy call does. Must be called inside the runtime.
     pub fn call_encoded(
         &self,
         id: GrainId,

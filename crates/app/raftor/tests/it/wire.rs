@@ -76,6 +76,23 @@ async fn zero_argument_is_sent() {
     assert_eq!(remote(&node, account(2), deposit, rx).await, Ok(0));
 }
 
+/// A reply for a caller that stopped waiting is dropped quietly.
+#[tokio::test(start_paused = true)]
+async fn reply_after_caller_left_is_dropped() {
+    let node = node().grain::<Account>().build();
+
+    let (tx, rx) = oneshot::channel::<Result<u64, CallError<AccountError>>>();
+    let call = Account::encode_call(AccountRequest::Deposit {
+        amount: 1,
+        __reply: tx,
+    })
+    .expect("Account is not local");
+    drop(rx);
+    let bytes = node.call_encoded(account(4), call.method, &call.args).await;
+
+    (call.complete)(&bytes);
+}
+
 /// An unknown method is a version mismatch, missing arguments a transport error, and an
 /// unregistered grain type unavailable.
 #[tokio::test(start_paused = true)]

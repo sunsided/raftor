@@ -263,6 +263,10 @@ impl Host {
     /// encode its reply ([`crate::wire`]). The call runs as one made here would, under this
     /// host's call timeout; a grain type not registered here answers
     /// [`CallError::Unavailable`].
+    ///
+    /// The call is queued before the returned future is first polled, as with
+    /// [`GrainRef::invoke`]: dropping the future unpolled cancels the call, but the turn may
+    /// already have started. Must be called inside the runtime.
     pub fn call_encoded(
         &self,
         id: GrainId,
