@@ -98,8 +98,6 @@ iceoryx2 is deferred (ADR 0014).
 
 ## Known gaps in existing code
 
-- `raftor-raft-store` encodes entries and metadata as JSON (from the upstream example);
-  ADR 0008 asks for postcard with a format-version byte in the Raft log.
 - `raftor-memstore` has no state machine; step 3 retires it.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
 - Release automation (crates.io, changelogs) is not set up; every crate has
