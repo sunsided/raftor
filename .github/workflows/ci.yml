@@ -1,69 +1,131 @@
+# Keep in sync with `task ci` in the Taskfile. Job `name:`s are the required status checks.
+# No global RUSTFLAGS: .cargo/config.toml sets `--cfg tokio_unstable` (turmoil needs it to
+# seed tokio's scheduler, ADR 0012), and RUSTFLAGS would replace it. clippy and rustdoc get
+# `-D warnings` explicitly instead.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  # RUSTFLAGS replaces .cargo/config.toml's rustflags, so it repeats tokio_unstable there:
-  # turmoil needs it to seed tokio's scheduler (ADR 0012).
-  RUSTFLAGS: -D warnings --cfg tokio_unstable
+  NEXTEST_NO_TESTS: warn
 
 jobs:
-  fmt:
+  branch:
+    name: branch name
+    # Runs on PRs and merge queues (detached HEAD passes) so it can be a required check.
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: sh scripts/check-branch.sh "$HEAD_REF" github
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
 
   clippy:
+    name: clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-  test:
+  style:
+    name: style (separators, README links, typos, mermaid)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
-      - name: Shuttle schedules of the activation arena
-        run: cargo test -p raftor-activation --features shuttle --test shuttle --locked
+      - name: No `// ----` separator comments
+        run: "! grep -rnE --include='*.rs' --exclude-dir=target --exclude-dir=.git '^[[:space:]]*//+[[:space:]]*[-=*#~_/]{4,}' ."
+      - name: Absolute URLs in README files
+        run: "! grep -rnoE --include='README.md' --exclude-dir=target --exclude-dir=.git --exclude-dir=review '(\\]\\(|src=\")[^)\"]*' . | grep -vE ':(\\]\\(|src=\")(https?://|#|mailto:)'"
+      - name: Typos
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+      - name: Mermaid diagrams render
+        run: python3 scripts/lint-mermaid.py
+        env:
+          MMDC: npx --yes @mermaid-js/mermaid-cli@12.2.0
+          MMDC_NO_SANDBOX: "1"
 
   doc:
+    name: rustdoc
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # raftor-memstore carries broken links from its openraft origin; it is retired in
-      # ROADMAP step 3.
-      - run: cargo doc --workspace --exclude raftor-memstore --no-deps --document-private-items --locked
+      # raftor-memstore carries broken links from its openraft origin until it is reworked.
+      - run: cargo doc --workspace --exclude raftor-memstore --all-features --no-deps --document-private-items --locked
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --locked
+      - run: cargo test --workspace --all-features --doc --locked
+      - name: Shuttle schedules of the activation arena
+        run: cargo test -p raftor-activation --test shuttle --locked
+        env:
+          RUSTFLAGS: --cfg shuttle --cfg tokio_unstable
+          CARGO_TARGET_DIR: target/shuttle

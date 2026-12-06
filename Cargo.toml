@@ -44,7 +44,7 @@ raftor-telemetry = { path = "crates/platform/raftor-telemetry" }
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)", "cfg(shuttle)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

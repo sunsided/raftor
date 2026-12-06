@@ -1,0 +1,171 @@
+# https://taskfile.dev
+# Keep `ci` in sync with .github/workflows/ci.yml: same checks, same flags.
+# .cargo/config.toml sets `--cfg tokio_unstable`; setting RUSTFLAGS replaces it, so any task
+# that sets RUSTFLAGS repeats that flag.
+version: '3'
+
+vars:
+  # Prefer cargo-nextest when installed; fall back to cargo test.
+  NEXTEST:
+    sh: cargo nextest --version >/dev/null 2>&1 && echo yes || echo no
+  # Branching model checked by lint:branch: github (main + feature/) or gitflow.
+  BRANCH_FLOW: github
+
+env:
+  # Newer nextest fails when a crate has no tests; warn instead (ignored by older versions).
+  NEXTEST_NO_TESTS: warn
+
+tasks:
+  default:
+    cmds:
+      - task --list --sort=none
+    silent: true
+
+  build:
+    desc: Build all targets in the workspace (benches included)
+    cmds:
+      - cargo build --workspace --all-targets --all-features {{.CLI_ARGS}}
+
+  test:
+    desc: Run tests (nextest if installed, cargo test otherwise), then doctests and shuttle
+    cmds:
+      - cmd: cargo nextest run --workspace --all-features {{.CLI_ARGS}}
+        if: '[ "{{.NEXTEST}}" = "yes" ]'
+      - cmd: cargo test --workspace --all-targets --all-features {{.CLI_ARGS}}
+        if: '[ "{{.NEXTEST}}" = "no" ]'
+      - task: test:doc
+      - task: test:shuttle
+
+  test:doc:
+    desc: Run doctests (nextest does not run them)
+    aliases: [test:docs]
+    cmds:
+      - cargo test --workspace --all-features --doc
+
+  test:shuttle:
+    desc: Explore schedules of the activation arena with shuttle (separate target dir)
+    env:
+      RUSTFLAGS: --cfg shuttle --cfg tokio_unstable
+      # Its own target dir, so the cfg does not invalidate the normal build cache.
+      CARGO_TARGET_DIR: '{{.ROOT_DIR}}/target/shuttle'
+    cmds:
+      - cargo test -p raftor-activation --test shuttle
+
+  test:prop:
+    desc: Run property tests with a high case count (PROPTEST_CASES, default 10000)
+    env:
+      PROPTEST_CASES: '{{.PROPTEST_CASES | default "10000"}}'
+    cmds:
+      # A nested `task` process inherits env; `task: test` would not.
+      - task test
+
+  fmt:
+    desc: Format all Rust sources
+    cmds:
+      - cargo fmt --all
+
+  fmt:check:
+    desc: Check formatting without modifying files
+    cmds:
+      - cargo fmt --all --check
+
+  lint:
+    desc: Run all linters
+    cmds:
+      - task: lint:clippy
+      - task: lint:separators
+      - task: lint:readme
+      - task: lint:typos
+      - task: lint:mermaid
+      - task: lint:actions
+
+  lint:clippy:
+    desc: Clippy (pedantic, warnings as errors)
+    cmds:
+      - cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  lint:fix:
+    desc: Auto-fix clippy findings and typos, then format (review the diff)
+    cmds:
+      - cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
+      - typos --write-changes
+      - task: fmt
+
+  lint:separators:
+    desc: Fail on `// ----` style separator comments (split the file into modules instead)
+    cmds:
+      - "! grep -rnE --include='*.rs' --exclude-dir=target --exclude-dir=.git '^[[:space:]]*//+[[:space:]]*[-=*#~_/]{4,}' ."
+
+  lint:readme:
+    desc: Fail on relative links or images in README files (crates.io needs absolute URLs)
+    cmds:
+      # `if` instead of `! a | b`: Task's shell does not negate pipelines like bash does.
+      - |
+        # docs/review/README.md is a GitHub-only index with generated relative links.
+        if grep -rnoE --include='README.md' --exclude-dir=target --exclude-dir=.git --exclude-dir=review '(\]\(|src=")[^)"]*' . \
+          | grep -vE ':(\]\(|src=")(https?://|#|mailto:)'; then
+          echo "use absolute URLs for these links (docs/readme.md)"
+          exit 1
+        fi
+
+  lint:typos:
+    desc: Spell-check code and docs
+    preconditions:
+      - sh: command -v typos
+        msg: "typos not found - cargo install --locked typos-cli"
+    cmds:
+      - typos
+
+  lint:mermaid:
+    desc: Render every mermaid diagram (Markdown and doc comments) to catch broken ones
+    env:
+      # Chromium's sandbox fails where unprivileged user namespaces are off (Ubuntu 23.10+);
+      # the diagrams rendered are the repo's own.
+      MMDC_NO_SANDBOX: "1"
+    cmds:
+      # Set MMDC to override the mermaid-cli command.
+      - python3 scripts/lint-mermaid.py
+
+  lint:branch:
+    desc: Check the branch name against the branching model (BRANCH=..., default current)
+    cmds:
+      - sh scripts/check-branch.sh "{{.BRANCH}}" "{{.BRANCH_FLOW}}"
+
+  lint:actions:
+    desc: Lint GitHub Actions workflows (actionlint + zizmor)
+    preconditions:
+      - sh: command -v uvx
+        msg: "uvx not found - https://docs.astral.sh/uv/getting-started/installation/"
+    cmds:
+      # Run through uvx, not a local install: the snap build cannot read repos outside $HOME.
+      - uvx --from actionlint-py actionlint
+      - uvx zizmor .github/
+
+  doc:
+    desc: Build docs including private items, warnings as errors
+    aliases: [docs]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    cmds:
+      # raftor-memstore carries broken links from its openraft origin until it is reworked.
+      - cargo doc --workspace --exclude raftor-memstore --all-features --no-deps --document-private-items
+
+  bench:
+    desc: "Run benchmarks (criterion flags after --: task bench -- --quick)"
+    cmds:
+      # --bench '*': only [[bench]] targets (--benches would include lib harnesses that reject criterion flags).
+      - cargo bench --workspace --bench '*' -- {{.CLI_ARGS}}
+
+  ci:
+    desc: Run the CI checks locally (mirrors .github/workflows/ci.yml)
+    cmds:
+      - task: lint:branch
+      - task: fmt:check
+      - task: lint
+      - task: doc
+      - task: test
+
+  clean:
+    desc: Remove build output
+    cmds:
+      - cargo clean

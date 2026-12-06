@@ -1,11 +1,14 @@
 //! Randomized schedule exploration of the arena and activation protocol with shuttle
-//! (ADR 0012). Run with `cargo test -p raftor-activation --features shuttle --test shuttle`.
+//! (ADR 0012). Run with `task test:shuttle`, which sets
+//! `RUSTFLAGS="--cfg shuttle --cfg tokio_unstable"` and runs this test alone.
 //!
-//! The feature swaps the arena's lock for shuttle's, so shuttle switches tasks at every lock
+//! The cfg swaps the arena's lock for shuttle's, so shuttle switches tasks at every lock
 //! and await. Callers, activation tasks and an idle sweeper that deactivates every quiet
 //! activation at once all race. Each schedule must give every call a reply, never overlap
 //! an exclusive turn with another turn, never run two activations of one grain, and lose no
 //! committed increment.
+
+#![cfg(shuttle)]
 
 use std::convert::Infallible;
 use std::sync::Arc;

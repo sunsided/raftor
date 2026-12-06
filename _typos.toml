@@ -1,0 +1,16 @@
+# https://github.com/crate-ci/typos/blob/master/docs/reference.md
+[files]
+extend-exclude = [
+  "*.lock",
+  "fuzz/corpus/**",
+  "fuzz/artifacts/**",
+  "**/proptest-regressions/**",
+  "LICENSES/**",
+  "LICENSE-*",
+]
+
+[default.extend-words]
+# Orleans' `IInvokable` interface, quoted in the research notes.
+Invokable = "Invokable"
+
+[default.extend-identifiers]
