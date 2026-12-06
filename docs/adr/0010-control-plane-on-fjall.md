@@ -76,3 +76,16 @@ runs out are reassigned through the crash path.
   in-memory transport arrives with multi-node routing (ROADMAP step 4). Snapshots are
   postcard in memory; persisting them next to the log is still open (see the amendment
   above).
+- 2026-12-06: Bootstrap and join as built. `raftor-membership` drives startup through
+  `raftor_domain::control::ControlNode`, which `raftor-control` implements over openraft
+  (`RaftControlNode`), and through a `PeerClient` that asks peers for their Cluster Id and
+  to admit the node. A node first applies its committed log; if the control state then
+  lists it, it is a member and does nothing. Otherwise it joins through the first peer that
+  reports a Cluster Id and admits it; a follower answers with the leader's address, and
+  the node asks the leader. The leader commits `Join`, then adds the node as a learner.
+  Both steps are idempotent, so a node that crashed before its `Join` or `Bootstrap` was
+  applied asks again and completes them.
+  Only the designated node founds a cluster, as its only voter, and only if no peer
+  reports one; every other node retries with backoff (100 ms doubling to 5 s), forever.
+  Raft nodes carry their address (`BasicNode`), so a joined node is reachable without a
+  fixed host list.

@@ -1307,6 +1307,7 @@ dependencies = [
  "raftor-rt",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1342,7 +1343,9 @@ dependencies = [
  "openraft-rt-tokio",
  "raftor-control",
  "raftor-domain",
+ "raftor-membership",
  "raftor-raft-store",
+ "raftor-rt",
  "serde",
  "serde_json",
  "tempfile",

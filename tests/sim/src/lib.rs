@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod formation;
 pub mod network;
 
 use std::collections::BTreeMap;
@@ -58,7 +59,7 @@ pub mod typ {
         pub TypeConfig:
             D = Command,
             R = Result<(), Rejection>,
-            Node = (),
+            Node = openraft::BasicNode,
             // Standard Raft: at most one leader per term, the invariant the harness checks.
             // openraft's default, `leader_id_adv`, allows several leaders per term.
             LeaderId = openraft::impls::leader_id_std::LeaderId<Self::Term, Self::NodeId>,
@@ -188,7 +189,16 @@ impl Cluster {
     /// Register node `id` as a turmoil host that opens its log from disk on every start.
     fn spawn(&mut self, id: NodeId, seed: u64, config: Arc<openraft::Config>) {
         let shared = self.shared.clone();
-        let voters: BTreeSet<NodeId> = self.nodes.iter().copied().collect();
+        let voters: BTreeMap<NodeId, openraft::BasicNode> = self
+            .nodes
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    openraft::BasicNode::new(format!("{}:{PORT}", host_name(id))),
+                )
+            })
+            .collect();
         let disk = self.disks.path().join(host_name(id));
         // Called again on every restart: the log is reopened from disk, the state machine in
         // `shared` carries over.
@@ -205,16 +215,22 @@ impl Cluster {
                             .await?
                             .last_log_id
                             .is_none();
-                    let raft = Arc::new(Raft::new(id, config, Network, log_store, sm).await?);
+                    let raft = Raft::new(id, config, Network, log_store, sm.clone()).await?;
+                    let node = Arc::new(network::ControlNode::new(
+                        raftor_domain::control::NodeId(id),
+                        raft.clone(),
+                        sm,
+                    ));
+                    let raft = Arc::new(raft);
                     shared.lock().unwrap().rafts.insert(id, raft.clone());
                     if id == 1 && fresh {
                         raft.initialize(voters).await?;
                     }
                     loop {
                         let (stream, _) = listener.accept().await?;
-                        let raft = raft.clone();
+                        let node = node.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = network::serve(raft, stream).await {
+                            if let Err(e) = network::serve(node, stream).await {
                                 tracing::debug!("rpc connection closed: {e}");
                             }
                         });

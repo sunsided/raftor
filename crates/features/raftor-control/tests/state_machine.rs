@@ -24,6 +24,7 @@ mod state_machine {
         TestConfig:
             D = Command,
             R = Result<(), Rejection>,
+            Node = openraft::BasicNode,
     );
 
     /// The state machine under test.

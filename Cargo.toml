@@ -44,6 +44,7 @@ raftor-activation = { path = "crates/features/raftor-activation" }
 raftor-codec = { path = "crates/platform/raftor-codec" }
 raftor-control = { path = "crates/features/raftor-control" }
 raftor-domain = { path = "crates/domain/raftor-domain" }
+raftor-membership = { path = "crates/features/raftor-membership" }
 raftor-macros = { path = "crates/app/raftor-macros" }
 raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
 raftor-rt = { path = "crates/platform/raftor-rt" }
