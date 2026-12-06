@@ -253,8 +253,8 @@ impl HostStart {
     /// Start the node: load its id, open its log, serve RPCs, then join or found the cluster
     /// and keep serving.
     async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let runtime = SimRuntime::new(self.seed);
-        let id = identity::load_or_create(&self.disk, &runtime)?;
+        let runtime = Arc::new(SimRuntime::new(self.seed));
+        let id = identity::load_or_create(&self.disk, &*runtime)?;
         self.report(|members| members.ids.entry(self.name.clone()).or_default().push(id));
 
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -281,13 +281,13 @@ impl HostStart {
             addr: format!("{}:{PORT}", self.name),
             bootstrap: self.bootstrap,
         };
-        join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &runtime).await?;
+        join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &*runtime).await?;
         self.report(|members| members.joined.insert(self.name.clone()));
 
         if let Some(network) = &self.grains {
             let view: Arc<dyn ControlView> = node.clone();
             let grains = raftor::Node::builder()
-                .runtime(Arc::new(SimRuntime::new(self.seed)))
+                .runtime(runtime.clone())
                 .cluster(id, view, network)
                 .grain::<Counter>()
                 .build();
@@ -295,7 +295,7 @@ impl HostStart {
         }
 
         if self.maintained {
-            maintain(&*node, &runtime).await;
+            maintain(&*node, &*runtime).await;
         }
         std::future::pending::<()>().await;
         Ok(())

@@ -71,7 +71,7 @@ fn call_on_non_owner_reaches_the_owner() {
         let done = formation.run_until(Duration::from_secs(10), |_| {
             result.lock().unwrap().is_some()
         });
-        assert!(done, "seed {seed}: the call did not return");
+        assert!(done, "seed {seed}: the call did not finish");
         assert_eq!(*result.lock().unwrap(), Some(Ok(5)), "seed {seed}");
 
         let counts: Vec<(&str, usize)> = HOSTS
