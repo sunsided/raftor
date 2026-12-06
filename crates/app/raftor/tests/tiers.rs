@@ -262,6 +262,30 @@ fn only_the_runtime_crate_touches_the_runtime() {
     );
 }
 
+/// Sockets from `raftor_rt::net` are for app crates, which wire the network together;
+/// features and lower tiers take streams and dialers instead (ADR 0012).
+#[test]
+fn only_app_crates_open_sockets() {
+    let mut violations = Vec::new();
+    for (name, krate) in tiered_crates() {
+        if name == RUNTIME_CRATE || krate.tier == Tier::App {
+            continue;
+        }
+
+        for (file, line) in code_lines(&krate.src) {
+            if line.contains("raftor_rt::net") {
+                violations.push(format!("{name} opens sockets in {}", file.display()));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "sockets outside the app tier:\n{}",
+        violations.join("\n")
+    );
+}
+
 /// Comments are cut, but a `//` inside a string literal is code.
 #[test]
 fn comments_are_cut_outside_strings() {

@@ -1466,6 +1466,8 @@ dependencies = [
  "raftor-macros",
  "raftor-routing",
  "raftor-rt",
+ "raftor-transport",
+ "rcgen",
  "serde_json",
  "tokio",
  "tracing",

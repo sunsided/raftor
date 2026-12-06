@@ -121,6 +121,10 @@ use raftor_routing::Outbound;
 use raftor_routing::Router;
 
 pub use crate::network::MemoryNetwork;
+pub use crate::network::Network;
+pub use crate::network::Peer;
+pub use crate::network::TcpNetwork;
+pub use raftor_transport::security;
 
 mod network;
 
@@ -191,7 +195,7 @@ struct Cluster {
     /// The node's view of the committed control state, which says who owns each grain.
     view: Arc<dyn ControlView>,
     /// How the node reaches the others.
-    network: MemoryNetwork,
+    network: Network,
 }
 
 impl NodeBuilder {
@@ -236,12 +240,12 @@ impl NodeBuilder {
         mut self,
         id: NodeId,
         view: Arc<dyn ControlView>,
-        network: &MemoryNetwork,
+        network: impl Into<Network>,
     ) -> Self {
         self.cluster = Some(Cluster {
             id,
             view,
-            network: network.clone(),
+            network: network.into(),
         });
         self
     }
@@ -286,7 +290,7 @@ impl NodeBuilder {
         let mut inbound = None;
         if let Some(cluster) = &self.cluster {
             let router = Router::new(Arc::clone(&cluster.view));
-            let transport = Arc::new(cluster.network.clone());
+            let transport = cluster.network.transport();
             inbound = Some(Inbound::new(router.clone(), cluster.id, runtime.clone()));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }

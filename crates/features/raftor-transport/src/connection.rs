@@ -94,6 +94,12 @@ impl Client {
         }
     }
 
+    /// Whether `other` is a clone of this client, on the same connection.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Send `request`, with the caller's `trace` context, and wait for its answer.
     ///
     /// # Errors
