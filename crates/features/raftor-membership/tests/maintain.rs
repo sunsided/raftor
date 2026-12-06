@@ -78,7 +78,8 @@ mod maintain {
             plan,
             Plan {
                 dead: vec![],
-                voters: Some(ids(&[1, 2, 3]))
+                voters: Some(ids(&[1, 2, 3])),
+                removed: vec![],
             }
         );
     }
@@ -117,7 +118,8 @@ mod maintain {
             plan,
             Plan {
                 dead: vec![NodeId(3)],
-                voters: Some(ids(&[1, 2, 4]))
+                voters: Some(ids(&[1, 2, 4])),
+                removed: vec![],
             }
         );
     }
@@ -135,7 +137,45 @@ mod maintain {
             plan(&view, &state, &silent),
             Plan {
                 dead: vec![],
-                voters: Some(ids(&[1]))
+                voters: Some(ids(&[1])),
+                removed: vec![],
+            }
+        );
+    }
+
+    /// A leaving voter loses its vote at once; a leaving learner that holds no shard is
+    /// removed.
+    #[test]
+    fn leaving_nodes_lose_their_vote_then_go() {
+        let mut state = state(3, &[2, 3, 4, 5]);
+        state.apply(6, Command::Drain { node: NodeId(3) }).unwrap();
+        state.apply(7, Command::Drain { node: NodeId(5) }).unwrap();
+        let view = view(&[1, 2, 3], &[4, 5]);
+
+        assert_eq!(
+            plan(&view, &state, &silence(&view)),
+            Plan {
+                dead: vec![],
+                voters: Some(ids(&[1, 2, 4])),
+                removed: vec![NodeId(5)],
+            }
+        );
+    }
+
+    /// A leaving leader hands its vote to the others, and keeps a leaving node that still
+    /// owns shards: here, the founder owns every shard.
+    #[test]
+    fn leaving_leader_steps_down() {
+        let mut state = state(3, &[2, 3, 4]);
+        state.apply(5, Command::Drain { node: NodeId(1) }).unwrap();
+        let view = view(&[1, 2, 3], &[4]);
+
+        assert_eq!(
+            plan(&view, &state, &silence(&view)),
+            Plan {
+                dead: vec![],
+                voters: Some(ids(&[2, 3, 4])),
+                removed: vec![],
             }
         );
     }

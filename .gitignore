@@ -1,2 +1,5 @@
 /target
 lcov.info
+
+# Claude Code agent worktrees
+.claude/worktrees/

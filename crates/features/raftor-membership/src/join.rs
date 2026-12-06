@@ -60,6 +60,13 @@ pub trait PeerClient: Send + Sync {
         node: NodeId,
         addr: &'a str,
     ) -> BoxFuture<'a, io::Result<Admission>>;
+
+    /// Ask the node at `peer` to drain `node`, which is leaving.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached or fails to drain the node.
+    fn drain<'a>(&'a self, peer: &'a str, node: NodeId) -> BoxFuture<'a, io::Result<Admission>>;
 }
 
 /// Who this node is and whether it may found a cluster.

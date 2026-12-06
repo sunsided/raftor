@@ -32,7 +32,8 @@ impl Shard {
     }
 
     /// Whether `node` owns the shard or is receiving it.
-    pub(crate) fn involves(&self, node: NodeId) -> bool {
+    #[must_use]
+    pub fn involves(&self, node: NodeId) -> bool {
         self.owner == node || self.moving_to == Some(node)
     }
 

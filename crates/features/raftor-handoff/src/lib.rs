@@ -25,6 +25,8 @@
 //!   fewest shards. A Handoff whose target died goes back to its owner the same way. A node
 //!   is declared dead only after it was silent for the lease period plus the drift bound
 //!   (`raftor_membership::DEAD_AFTER`), so by then it has stopped serving (ADR 0004).
+//! - **Leaving:** it begins a graceful Handoff of every shard of a node that is leaving
+//!   (`Command::Drain`), each to the active node owning the fewest shards.
 
 #![forbid(unsafe_code)]
 
@@ -36,12 +38,13 @@ use raftor_rt::Runtime;
 
 mod crash;
 mod graceful;
+mod leaving;
 
 /// How often the leader checks for Handoffs to complete and shards to reassign.
 pub const TICK: Duration = Duration::from_millis(250);
 
-/// Forever, while this node leads: give the shards of dead nodes to live ones, then
-/// complete every Handoff that has been running for `drain`.
+/// Forever, while this node leads: give the shards of dead nodes to live ones, hand off the
+/// shards of leaving nodes, then complete every Handoff that has been running for `drain`.
 ///
 /// `drain` should cover the owner's cancellation grace period, so its running turns commit
 /// before the target takes over. A node that becomes leader counts from when it first sees
@@ -57,6 +60,10 @@ pub async fn run(local: &dyn ControlNode, runtime: &dyn Runtime, drain: Duration
 
         for (shard, owner) in crash::reassignments(&local.current()) {
             crash::reassign(local, shard, owner).await;
+        }
+
+        for (shard, to) in leaving::moves(&local.current()) {
+            leaving::hand_off(local, shard, to).await;
         }
 
         let state = local.current();

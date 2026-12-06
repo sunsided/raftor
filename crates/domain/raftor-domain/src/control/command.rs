@@ -63,6 +63,12 @@ pub enum Command {
         /// The shard.
         shard: u64,
     },
+    /// Mark `node` as leaving (ADR 0010): it receives no more shards, its shards are handed
+    /// off, and it loses its vote; once it holds nothing, [`Command::Leave`] removes it.
+    Drain {
+        /// The leaving node.
+        node: NodeId,
+    },
 }
 
 impl fmt::Display for Command {
@@ -84,6 +90,7 @@ impl fmt::Display for Command {
             Self::CompleteHandoff { shard } => {
                 write!(f, "complete handoff of shard {shard:#018x}")
             }
+            Self::Drain { node } => write!(f, "drain node {}", node.0),
         }
     }
 }
@@ -132,6 +139,8 @@ pub enum Rejection {
     },
     /// The shard covers a single hash and cannot be split.
     TooSmall(u64),
+    /// The node is leaving and receives no shards.
+    LeavingNode(NodeId),
 }
 
 impl fmt::Display for Rejection {
@@ -160,6 +169,7 @@ impl fmt::Display for Rejection {
                 write!(f, "node {} already owns shard {shard:#018x}", node.0)
             }
             Self::TooSmall(shard) => write!(f, "shard {shard:#018x} covers one hash"),
+            Self::LeavingNode(node) => write!(f, "node {} is leaving", node.0),
         }
     }
 }

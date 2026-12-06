@@ -70,6 +70,8 @@ enum RpcType {
     ClusterId,
     /// Ask the node to admit another one (membership).
     Join,
+    /// Ask the node to drain another one, which is leaving (membership).
+    Drain,
 }
 
 impl RpcType {
@@ -81,6 +83,7 @@ impl RpcType {
             Self::InstallSnapshot => 3,
             Self::ClusterId => 4,
             Self::Join => 5,
+            Self::Drain => 6,
         }
     }
 
@@ -92,6 +95,7 @@ impl RpcType {
             3 => Some(Self::InstallSnapshot),
             4 => Some(Self::ClusterId),
             5 => Some(Self::Join),
+            6 => Some(Self::Drain),
             _ => None,
         }
     }
@@ -139,6 +143,36 @@ where
         .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{kind:?} to {addr} timed out")))?
 }
 
+/// The reply to a membership RPC (`ClusterId`, `Join` or `Drain`) with `payload`.
+///
+/// # Errors
+///
+/// Fails when the payload does not decode or the control node fails; any other RPC type
+/// is a bug in the caller and fails as invalid data.
+async fn membership(
+    node: &ControlNode,
+    kind: RpcType,
+    payload: &[u8],
+) -> io::Result<serde_json::Result<Vec<u8>>> {
+    Ok(match kind {
+        RpcType::ClusterId => serde_json::to_vec(&node.current().cluster_id()),
+        RpcType::Join => {
+            let req: JoinRequest = serde_json::from_slice(payload).map_err(invalid_data)?;
+            serde_json::to_vec(&node.admit(DomainNodeId(req.node), req.addr).await?)
+        }
+        RpcType::Drain => {
+            let leaving: u64 = serde_json::from_slice(payload).map_err(invalid_data)?;
+            serde_json::to_vec(&node.drain(DomainNodeId(leaving)).await?)
+        }
+        other => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{other:?} is not a membership RPC"),
+            ));
+        }
+    })
+}
+
 /// [`PeerClient`] over turmoil TCP, one connection per request.
 pub struct TcpPeers;
 
@@ -158,6 +192,14 @@ impl PeerClient for TcpPeers {
             addr: addr.to_owned(),
         };
         Box::pin(async move { request(peer, RpcType::Join, &req).await })
+    }
+
+    fn drain<'a>(
+        &'a self,
+        peer: &'a str,
+        node: DomainNodeId,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        Box::pin(async move { request(peer, RpcType::Drain, &node.0).await })
     }
 }
 
@@ -410,11 +452,8 @@ pub async fn serve(node: Arc<ControlNode>, mut stream: TcpStream) -> io::Result<
                         .map_err(io::Error::other)?,
                 )
             }
-            Some(RpcType::ClusterId) => serde_json::to_vec(&node.current().cluster_id()),
-            Some(RpcType::Join) => {
-                let req: JoinRequest = serde_json::from_slice(&payload).map_err(invalid_data)?;
-                let admission = node.admit(DomainNodeId(req.node), req.addr).await?;
-                serde_json::to_vec(&admission)
+            Some(kind @ (RpcType::ClusterId | RpcType::Join | RpcType::Drain)) => {
+                membership(&node, kind, &payload).await?
             }
             None => {
                 return Err(io::Error::new(

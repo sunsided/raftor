@@ -16,6 +16,7 @@
 mod discovery;
 pub mod identity;
 mod join;
+mod leave;
 mod maintain;
 
 pub use crate::discovery::Discovery;
@@ -27,6 +28,8 @@ pub use crate::join::MAX_BACKOFF;
 pub use crate::join::PeerClient;
 pub use crate::join::Startup;
 pub use crate::join::join_or_bootstrap;
+pub use crate::leave::LEAVE_TICK;
+pub use crate::leave::leave;
 pub use crate::maintain::DEAD_AFTER;
 pub use crate::maintain::Plan;
 pub use crate::maintain::TICK;

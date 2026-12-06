@@ -65,6 +65,17 @@ pub enum Status {
     /// The leader declared the node dead. Its shards wait for [`Command::Assign`]; it never
     /// becomes active again, since a restarted node with a fresh disk joins under a new id.
     Dead,
+    /// The node is leaving ([`Command::Drain`]): it serves what it still owns, but receives
+    /// no shards and holds no vote. [`Command::Leave`] removes it once it holds nothing.
+    Leaving,
+}
+
+impl Status {
+    /// Whether the node still serves: active or leaving, not dead.
+    #[must_use]
+    pub fn is_alive(self) -> bool {
+        matches!(self, Self::Active | Self::Leaving)
+    }
 }
 
 /// Cluster-wide settings, fixed at bootstrap.
@@ -129,6 +140,7 @@ impl ControlState {
             Command::Split { shard } => self.split(epoch, shard),
             Command::BeginHandoff { shard, to } => self.begin_handoff(shard, to),
             Command::CompleteHandoff { shard } => self.complete_handoff(epoch, shard),
+            Command::Drain { node } => self.drain(node),
         }
     }
 
@@ -239,6 +251,17 @@ impl ControlState {
         Ok(())
     }
 
+    /// Mark `node` as leaving; a node already leaving stays so.
+    fn drain(&mut self, node: NodeId) -> Result<(), Rejection> {
+        if self.require_member(node)? == Status::Dead {
+            return Err(Rejection::DeadNode(node));
+        }
+
+        self.members.insert(node, Status::Leaving);
+
+        Ok(())
+    }
+
     /// Mark `node` dead. Its shards stay assigned to it until [`Command::Assign`] moves them.
     fn declare_dead(&mut self, node: NodeId) -> Result<(), Rejection> {
         self.require_member(node)?;
@@ -276,7 +299,7 @@ impl ControlState {
     fn begin_handoff(&mut self, first: u64, to: NodeId) -> Result<(), Rejection> {
         self.require_active(to)?;
         let owner = self.shard_mut(first)?.owner;
-        self.require_active(owner)?;
+        self.require_alive(owner)?;
         let shard = self.shard_mut(first)?;
         if shard.moving_to.is_some() {
             return Err(Rejection::HandoffInProgress(first));
@@ -295,12 +318,13 @@ impl ControlState {
 
     /// Finish the Handoff of shard `first`: its target becomes the owner under `epoch`. A
     /// target that died during the Handoff cannot take over; [`Command::Assign`] resolves it.
+    /// A target that started leaving takes over and then hands the shard on.
     fn complete_handoff(&mut self, epoch: Epoch, first: u64) -> Result<(), Rejection> {
         let to = self
             .shard_mut(first)?
             .moving_to
             .ok_or(Rejection::NoHandoff(first))?;
-        self.require_active(to)?;
+        self.require_alive(to)?;
         let shard = self.shard_mut(first)?;
         shard.moving_to = None;
         shard.owner = to;
@@ -326,11 +350,20 @@ impl ControlState {
         self.status(node).ok_or(Rejection::UnknownNode(node))
     }
 
-    /// Fail unless `node` is an active member.
+    /// Fail unless `node` is an active member, which may receive shards.
     fn require_active(&self, node: NodeId) -> Result<(), Rejection> {
         match self.require_member(node)? {
             Status::Active => Ok(()),
             Status::Dead => Err(Rejection::DeadNode(node)),
+            Status::Leaving => Err(Rejection::LeavingNode(node)),
+        }
+    }
+
+    /// Fail unless `node` is a member that still serves, active or leaving.
+    fn require_alive(&self, node: NodeId) -> Result<(), Rejection> {
+        match self.require_member(node)? {
+            Status::Dead => Err(Rejection::DeadNode(node)),
+            Status::Active | Status::Leaving => Ok(()),
         }
     }
 }
