@@ -45,6 +45,9 @@ pub type Resolver =
 
 /// Every address a DNS name resolves to, on one port: a Kubernetes headless service lists
 /// each ready pod this way.
+///
+/// The name is configuration, so its answer is trusted: its size is bounded only by what the
+/// resolver returns, which for DNS is one message of at most 64 KiB.
 #[derive(Clone)]
 pub struct DnsDiscovery {
     /// The name to resolve.

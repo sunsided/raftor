@@ -40,15 +40,12 @@ pub fn load_or_create(dir: &Path, runtime: &dyn Runtime) -> io::Result<NodeId> {
 
 /// The id in a node-id file's `text`.
 fn parse(text: &str) -> io::Result<NodeId> {
-    text.trim_end_matches('\n')
-        .parse()
-        .map(NodeId)
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{NODE_ID_FILE} does not hold a node id: {error}"),
-            )
-        })
+    text.trim_end().parse().map(NodeId).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{NODE_ID_FILE} does not hold a node id: {error}"),
+        )
+    })
 }
 
 /// A random, non-zero id from `runtime`.
