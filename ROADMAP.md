@@ -13,6 +13,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots); `ControlView` for other features |
+| `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |

@@ -1,0 +1,21 @@
+[package]
+name = "raftor-membership"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's membership: node identity, peer discovery, bootstrap and join"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+raftor-domain.workspace = true
+raftor-rt.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt"] }

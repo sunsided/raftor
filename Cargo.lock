@@ -1300,6 +1300,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "raftor-membership"
+version = "0.1.0"
+dependencies = [
+ "raftor-domain",
+ "raftor-rt",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "raftor-raft-store"
 version = "0.1.0"
 dependencies = [
