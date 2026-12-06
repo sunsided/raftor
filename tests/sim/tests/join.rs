@@ -70,6 +70,15 @@ fn assert_forms(
             "seed {seed}: {joiner} is no learner (AC-6)"
         );
     }
+
+    // What `is_member` reports after a restart: every joiner holds a log entry.
+    for host in ["node-2", "node-3"] {
+        let metrics = shared.nodes[host].raft().metrics().borrow_watched().clone();
+        assert!(
+            metrics.last_log_index.is_some(),
+            "seed {seed}: {host} holds no log"
+        );
+    }
 }
 
 /// Nodes find the bootstrap node through a static seed list.

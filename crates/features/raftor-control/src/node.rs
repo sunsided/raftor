@@ -145,22 +145,22 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
     }
 
     fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>> {
+        // Join before the learner: once the node holds a log entry it counts as a member
+        // (`is_member`) and stops asking, so the Join must already be committed by then.
         Box::pin(async move {
-            if let Err(error) = self
+            let join = Command::Join { node };
+            if let Err(not_leader) = self.propose(join, &Rejection::AlreadyMember(node)).await? {
+                return Ok(not_leader);
+            }
+
+            match self
                 .raft
                 .add_learner(node.0, BasicNode::new(addr), true)
                 .await
             {
-                return not_leader(error);
+                Ok(_) => Ok(Admission::Admitted),
+                Err(error) => not_leader(error),
             }
-
-            let join = Command::Join { node };
-            Ok(
-                match self.propose(join, &Rejection::AlreadyMember(node)).await? {
-                    Ok(()) => Admission::Admitted,
-                    Err(not_leader) => not_leader,
-                },
-            )
         })
     }
 }

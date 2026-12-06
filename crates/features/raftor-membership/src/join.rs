@@ -34,11 +34,11 @@ use raftor_rt::Runtime;
 
 use crate::Discovery;
 
-/// The wait after the first failed attempt; it doubles up to [`MAX_RETRY`].
-pub const FIRST_RETRY: Duration = Duration::from_millis(100);
+/// The wait after the first failed attempt; it doubles up to [`MAX_BACKOFF`].
+pub const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 
 /// The longest wait between attempts.
-pub const MAX_RETRY: Duration = Duration::from_secs(5);
+pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Requests to other nodes during startup.
 pub trait PeerClient: Send + Sync {
@@ -92,17 +92,17 @@ pub async fn join_or_bootstrap(
         return Ok(());
     }
 
-    let mut retry = FIRST_RETRY;
+    let mut retry = FIRST_BACKOFF;
     while !attempt(startup, discovery, peers, local, runtime).await? {
         runtime.sleep(retry).await;
-        retry = retry.saturating_mul(2).min(MAX_RETRY);
+        retry = retry.saturating_mul(2).min(MAX_BACKOFF);
     }
 
     Ok(())
 }
 
-/// One round: join through the first peer that reports a cluster, or found one. Returns
-/// whether this node is now a member.
+/// One round: join through the first peer that reports a cluster and admits this node, or
+/// found one if no peer reports a cluster. Returns whether this node is now a member.
 async fn attempt(
     startup: &Startup,
     discovery: &dyn Discovery,
@@ -114,13 +114,18 @@ async fn attempt(
         tracing::debug!(%error, "discovery failed");
         Vec::new()
     });
+    let mut cluster_seen = false;
     for peer in &candidates {
         if let Ok(Some(_)) = peers.cluster_id(peer).await {
-            return Ok(join_through(startup, peers, peer).await);
+            cluster_seen = true;
+            if join_through(startup, peers, peer).await {
+                return Ok(true);
+            }
         }
     }
 
-    let Some(settings) = startup.bootstrap else {
+    // A cluster exists even if none of its nodes admitted this one: never found a second.
+    let Some(settings) = startup.bootstrap.filter(|_| !cluster_seen) else {
         return Ok(false);
     };
 

@@ -16,8 +16,8 @@ use crate::control::Settings;
 /// Implemented over openraft by `raftor-control`; used by `raftor-membership`, which may not
 /// depend on it (ADR 0011).
 pub trait ControlNode: ControlView {
-    /// Whether this node already belongs to a cluster: its Raft log holds a membership, as
-    /// after a restart.
+    /// Whether this node already belongs to a cluster: its Raft log holds an entry, which a
+    /// founder writes on bootstrap and a joiner receives once it is a learner.
     ///
     /// # Errors
     ///
@@ -38,8 +38,9 @@ pub trait ControlNode: ControlView {
         settings: Settings,
     ) -> BoxFuture<'_, io::Result<()>>;
 
-    /// Admit `node`, reachable at `addr`, as a learner and commit its join. Only the leader
-    /// admits; others answer [`Admission::NotLeader`]. Admitting a member again succeeds.
+    /// Commit the join of `node`, reachable at `addr`, then add it as a learner. Only the
+    /// leader admits; others answer [`Admission::NotLeader`]. Admitting a member again
+    /// succeeds, so a node that crashed between the two steps completes them by asking again.
     ///
     /// # Errors
     ///

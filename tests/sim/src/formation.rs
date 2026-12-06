@@ -223,6 +223,8 @@ impl HostStart {
 
         let startup = Startup {
             node: id,
+            // The turmoil host name stands in for a routable address, as in the simulation's
+            // DNS; a real node advertises an address its peers can resolve.
             addr: format!("{}:{PORT}", self.name),
             bootstrap: self.bootstrap,
         };
