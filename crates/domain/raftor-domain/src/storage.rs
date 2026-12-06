@@ -8,6 +8,9 @@ use std::fmt;
 use crate::BoxFuture;
 use crate::GrainId;
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
+
 /// A shard's ownership generation; writes under an older epoch are refused.
 ///
 /// Single-node runtimes use [`Epoch::ZERO`] until shards exist.
@@ -104,6 +107,10 @@ pub trait GrainStorage: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Etag, StorageError>>;
 
     /// Delete the record of `id` if its current version is `expected`.
+    ///
+    /// Not fenced by Epoch separately: `expected` must be the exact stored version, and any
+    /// write by a newer owner changes it, so an older owner's clear conflicts. A new owner
+    /// clears with the version it read.
     ///
     /// # Errors
     ///

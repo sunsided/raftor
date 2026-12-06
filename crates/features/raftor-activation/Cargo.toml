@@ -18,6 +18,10 @@ tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+raftor-domain = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
 # `--cfg shuttle` swaps the arena's lock for shuttle's, so `tests/shuttle.rs` can explore
 # interleavings. A cfg rather than a feature, so `--all-features` builds stay untouched.
 # Test-only: never set it in a build that serves traffic.

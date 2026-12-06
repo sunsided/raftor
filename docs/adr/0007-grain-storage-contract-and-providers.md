@@ -28,3 +28,10 @@ refuses to start a cluster of more than one node when a grain type uses it.
 - 2026-12-04: Reminders are keyed by `hash(GrainId)`, as stated here. The shard is derived
   from the hash, so a shard's reminders are one range scan, and splits move no data.
   `orleans-to-rust.md` §4.6 ("keyed by shard") was corrected.
+- 2026-12-06: Conformance suite. `raftor_domain::storage::conformance::run` (feature
+  `conformance`) checks a provider end to end: write versions, version conflicts, Epoch
+  fencing (a writer older than the stored Epoch is refused even with the right version),
+  clearing, and independence of records. Clearing is not fenced by Epoch separately: it
+  needs the exact stored version, which a newer owner's write changes. Every provider's
+  tests run it on a fresh store; the in-memory provider does. It writes only to grain
+  type `u32::MAX`.
