@@ -1,14 +1,18 @@
 //! [`RaftControlNode`]: the control plane's Raft node behind [`ControlNode`].
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 
 use openraft::BasicNode;
+use openraft::Instant as _;
 use openraft::Raft;
+use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
+use openraft::impls::ChangeMembers;
 use raftor_domain::BoxFuture;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
@@ -16,6 +20,7 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlState;
 use raftor_domain::control::ControlView;
+use raftor_domain::control::LeaderView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
@@ -91,16 +96,16 @@ impl<C: ControlConfig> RaftControlNode<C> {
     }
 
     /// Commit `command`; `repeat` is the rejection a repeat of an already committed command
-    /// gets, which counts as success. `Err(NotLeader)` when this node does not lead.
+    /// gets, if any, which counts as success. `Err(NotLeader)` when this node does not lead.
     async fn propose(
         &self,
         command: Command,
-        repeat: &Rejection,
+        repeat: Option<&Rejection>,
     ) -> io::Result<Result<(), Admission>> {
         match self.raft.client_write(command).await {
             Ok(response) => match response.data {
                 Ok(()) => Ok(Ok(())),
-                Err(rejection) if rejection == *repeat => Ok(Ok(())),
+                Err(rejection) if Some(&rejection) == repeat => Ok(Ok(())),
                 Err(rejection) => Err(io::Error::other(rejection)),
             },
             Err(error) => not_leader(error).map(Err),
@@ -159,7 +164,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
                 settings,
             };
             match self
-                .propose(bootstrap, &Rejection::AlreadyBootstrapped)
+                .propose(bootstrap, Some(&Rejection::AlreadyBootstrapped))
                 .await?
             {
                 Ok(()) => Ok(()),
@@ -174,7 +179,10 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         // Join before the learner: the learner then receives a log that holds its Join.
         Box::pin(async move {
             let join = Command::Join { node };
-            if let Err(not_leader) = self.propose(join, &Rejection::AlreadyMember(node)).await? {
+            if let Err(not_leader) = self
+                .propose(join, Some(&Rejection::AlreadyMember(node)))
+                .await?
+            {
                 return Ok(not_leader);
             }
 
@@ -185,6 +193,52 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
             {
                 Ok(_) => Ok(Admission::Admitted),
                 Err(error) => not_leader(error),
+            }
+        })
+    }
+
+    fn leader_view(&self) -> Option<LeaderView> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return None;
+        }
+
+        let membership = metrics.membership_config.membership();
+        let acks = metrics
+            .heartbeat
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(node, _)| *node != self.id.0)
+            .map(|(node, ack)| (NodeId(node), ack.map(|at| at.elapsed())))
+            .collect();
+
+        Some(LeaderView {
+            leader: self.id,
+            voters: membership.voter_ids().map(NodeId).collect(),
+            learners: membership.non_write_voter_ids().map(NodeId).collect(),
+            acks,
+        })
+    }
+
+    fn set_voters(&self, voters: BTreeSet<NodeId>) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let voters = voters.into_iter().map(|node| node.0).collect();
+            self.raft
+                .change_membership(ChangeMembers::ReplaceAllVoters(voters), true)
+                .await
+                .map_err(io::Error::other)?;
+
+            Ok(())
+        })
+    }
+
+    fn declare_dead(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            match self.propose(Command::Dead { node }, None).await? {
+                Ok(()) => Ok(()),
+                Err(_) => Err(io::Error::other(
+                    "lost leadership while declaring a node dead",
+                )),
             }
         })
     }

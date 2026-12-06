@@ -23,6 +23,7 @@ use raftor_membership::Startup;
 use raftor_membership::StaticDiscovery;
 use raftor_membership::identity;
 use raftor_membership::join_or_bootstrap;
+use raftor_membership::maintain;
 use raftor_raft_store::FjallLogStore;
 use raftor_rt::SimRuntime;
 use tempfile::TempDir;
@@ -61,6 +62,8 @@ pub struct Formation {
     disks: TempDir,
     /// Hosts added so far, which also numbers their seeds.
     hosts: u64,
+    /// Whether hosts run voter maintenance after they join.
+    maintained: bool,
 }
 
 impl Formation {
@@ -91,6 +94,17 @@ impl Formation {
             config: Arc::new(config.validate().expect("valid raft config")),
             disks: TempDir::new().expect("temporary directory"),
             hosts: 0,
+            maintained: false,
+        }
+    }
+
+    /// Like [`Formation::new`], with hosts that run voter maintenance and dead-node
+    /// detection once they joined, so learners become voters.
+    #[must_use]
+    pub fn maintained(seed: u64) -> Self {
+        Self {
+            maintained: true,
+            ..Self::new(seed)
         }
     }
 
@@ -103,6 +117,7 @@ impl Formation {
             seed: self.seed.wrapping_add(self.hosts),
             disk: self.disks.path().join(name),
             bootstrap: bootstrap.then_some(Settings { voters: 3 }),
+            maintained: self.maintained,
             discovery,
             config: self.config.clone(),
             shared: self.shared.clone(),
@@ -190,6 +205,8 @@ struct HostStart {
     disk: PathBuf,
     /// The settings to found the cluster with, on the bootstrap node only.
     bootstrap: Option<Settings>,
+    /// Whether to run voter maintenance after joining.
+    maintained: bool,
     /// Where to find peers.
     discovery: Arc<dyn Discovery>,
     /// Raft timing.
@@ -231,6 +248,9 @@ impl HostStart {
         join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &runtime).await?;
         self.report(|members| members.joined.insert(self.name.clone()));
 
+        if self.maintained {
+            maintain(&*node, &runtime).await;
+        }
         std::future::pending::<()>().await;
         Ok(())
     }

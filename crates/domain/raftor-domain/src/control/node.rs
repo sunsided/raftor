@@ -1,6 +1,9 @@
 //! What membership may ask of the control plane a node runs.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -47,6 +50,37 @@ pub trait ControlNode: ControlView {
     ///
     /// Fails when Raft fails or rejects the join for a reason other than a repeat.
     fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>>;
+
+    /// What this node sees of the Raft group while it leads; `None` when it does not.
+    fn leader_view(&self) -> Option<LeaderView>;
+
+    /// Make `voters` the voter set; every other node stays a learner.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or Raft rejects the change.
+    fn set_voters(&self, voters: BTreeSet<NodeId>) -> BoxFuture<'_, io::Result<()>>;
+
+    /// Commit that `node` is dead.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or the command is rejected.
+    fn declare_dead(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>>;
+}
+
+/// The Raft group as its leader sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaderView {
+    /// The leader, this node.
+    pub leader: NodeId,
+    /// The voters, the leader included.
+    pub voters: BTreeSet<NodeId>,
+    /// The learners.
+    pub learners: BTreeSet<NodeId>,
+    /// For every other node, how long ago it last acknowledged the leader; `None` if it has
+    /// not since this node became leader.
+    pub acks: BTreeMap<NodeId, Option<Duration>>,
 }
 
 /// The answer to a join request.
