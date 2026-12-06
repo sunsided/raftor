@@ -42,6 +42,7 @@ xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"
 
 raftor-activation = { path = "crates/features/raftor-activation" }
 raftor-codec = { path = "crates/platform/raftor-codec" }
+raftor-control = { path = "crates/features/raftor-control" }
 raftor-domain = { path = "crates/domain/raftor-domain" }
 raftor-macros = { path = "crates/app/raftor-macros" }
 raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
