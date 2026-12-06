@@ -45,7 +45,7 @@ pub(crate) fn expand(args: TokenStream, mut item: ItemImpl) -> syn::Result<Token
 
 /// Reject `impl` blocks the macro cannot turn into a grain.
 fn check_impl(item: &ItemImpl) -> syn::Result<()> {
-    if let Some((_, path, _)) = &item.trait_ {
+    if let Some((path, _)) = &item.trait_ {
         return Err(syn::Error::new(
             path.span(),
             "#[grain] goes on an inherent impl block",

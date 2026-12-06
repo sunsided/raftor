@@ -202,7 +202,10 @@ fn awaited(call: TokenStream, is_async: bool) -> TokenStream {
 /// Whether the method takes `&mut self` (`true`) or `&self` (`false`).
 fn receiver(sig: &syn::Signature) -> syn::Result<bool> {
     match sig.inputs.first() {
-        Some(FnArg::Receiver(r)) if r.reference.is_some() => Ok(r.mutability.is_some()),
+        Some(FnArg::Receiver(syn::Receiver {
+            kind: syn::ReceiverKind::Reference(_, _, mutability),
+            ..
+        })) => Ok(mutability.is_some()),
         _ => Err(syn::Error::new(
             sig.span(),
             "grain methods take `&mut self` (exclusive) or `&self` (shared), then a context",
