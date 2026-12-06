@@ -21,6 +21,10 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
         .filter(|(_, status)| *status == Status::Active)
         .map(|(node, _)| (node, 0))
         .collect();
+    if load.is_empty() {
+        return Vec::new();
+    }
+
     for shard in state.shards() {
         if let Some(count) = load.get_mut(&shard.owner) {
             *count = count.saturating_add(1);
@@ -125,8 +129,11 @@ mod tests {
                 .filter(|(_, owner)| *owner == NodeId(node))
                 .count()
         };
+        let (two, three) = (to(2), to(3));
         assert_eq!(to(1), 0);
-        assert!(to(2).abs_diff(to(3)) <= 1, "{} and {}", to(2), to(3));
+        assert_eq!(two + three, firsts(&state).len());
+        assert!(two > 0 && three > 0, "{two} and {three}");
+        assert!(two.abs_diff(three) <= 1, "{two} and {three}");
     }
 
     /// A dead owner's moving shard goes to its target; a shard moving to a dead target goes
