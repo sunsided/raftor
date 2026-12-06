@@ -149,3 +149,21 @@ fn write_len_prefixed(bytes: &[u8], buf: &mut Vec<u8>) {
     varint::write(u64::try_from(bytes.len()).expect("usize fits u64"), buf);
     buf.extend_from_slice(bytes);
 }
+
+/// No value exists, so nothing is ever encoded; decoding always fails. The error type of a
+/// grain method that cannot fail.
+impl Value for std::convert::Infallible {
+    const WIRE: Wire = Wire::Len;
+
+    fn encode_value(&self, _buf: &mut Vec<u8>) {
+        match *self {}
+    }
+
+    fn decode_value(_input: &mut &[u8]) -> Result<Self, DecodeError> {
+        Err(DecodeError::UnknownVariant(0))
+    }
+
+    fn is_default(&self) -> bool {
+        match *self {}
+    }
+}

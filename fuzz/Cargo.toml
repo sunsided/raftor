@@ -21,6 +21,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "reply"
+path = "fuzz_targets/reply.rs"
+test = false
+doc = false
+bench = false
+
 # A workspace of its own: fuzz builds need nightly and sanitizer flags.
 [workspace]
 

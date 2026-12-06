@@ -72,6 +72,8 @@ pub enum DecodeError {
     InvalidUtf8,
     /// An enum value named a variant id the reader does not know.
     UnknownVariant(u32),
+    /// A field that must be present, such as a call argument, was missing.
+    MissingField(u32),
 }
 
 impl fmt::Display for DecodeError {
@@ -84,6 +86,7 @@ impl fmt::Display for DecodeError {
             Self::OutOfRange => f.write_str("value out of range for its field"),
             Self::InvalidUtf8 => f.write_str("string field is not UTF-8"),
             Self::UnknownVariant(id) => write!(f, "unknown enum variant {id}"),
+            Self::MissingField(id) => write!(f, "required field {id} is missing"),
         }
     }
 }
@@ -150,17 +153,43 @@ pub trait Message: Default {
     /// # Errors
     ///
     /// Returns a [`DecodeError`] when `bytes` is truncated or a field is malformed.
-    fn decode(mut bytes: &[u8]) -> Result<Self, DecodeError> {
+    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut message = Self::default();
-        while !bytes.is_empty() {
-            let (id, wire) = varint::read_key(&mut bytes)?;
-            if !message.merge_field(id, wire, &mut bytes)? {
-                varint::skip(wire, &mut bytes)?;
-            }
-        }
+        for_each_field(bytes, |id, wire, input| {
+            message.merge_field(id, wire, input)
+        })?;
 
         Ok(message)
     }
+}
+
+/// Read every field of `bytes` with `merge`, which returns `Ok(false)` without consuming
+/// anything for an id it does not know; those fields are skipped.
+///
+/// # Errors
+///
+/// Returns a [`DecodeError`] when `bytes` is truncated or `merge` fails.
+#[doc(hidden)]
+pub fn for_each_field(
+    mut bytes: &[u8],
+    mut merge: impl FnMut(u32, Wire, &mut &[u8]) -> Result<bool, DecodeError>,
+) -> Result<(), DecodeError> {
+    while !bytes.is_empty() {
+        let (id, wire) = varint::read_key(&mut bytes)?;
+        if !merge(id, wire, &mut bytes)? {
+            varint::skip(wire, &mut bytes)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Append `value` as field `id` even when it holds its default, so that the reader can tell
+/// it apart from a missing field.
+#[doc(hidden)]
+pub fn encode_always<T: Value>(value: &T, id: u32, buf: &mut Vec<u8>) {
+    varint::write_key(id, T::WIRE, buf);
+    value.encode_value(buf);
 }
 
 /// A struct field: how a field type writes itself under an id and reads itself back.

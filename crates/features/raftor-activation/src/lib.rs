@@ -27,6 +27,7 @@ mod host;
 mod outbox;
 mod storage;
 mod sync;
+pub mod wire;
 
 pub use crate::context::ExclusiveContext;
 pub use crate::context::SharedContext;

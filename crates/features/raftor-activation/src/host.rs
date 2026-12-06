@@ -8,12 +8,15 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
 
+use raftor_domain::BoxFuture;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
+use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::MethodId;
 use raftor_domain::quarantine;
 use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
@@ -64,6 +67,17 @@ trait ErasedArena: Send + Sync {
 
     /// How many activations exist.
     fn activation_count(&self) -> usize;
+
+    /// The grain type the arena hosts.
+    fn grain_type(&self) -> GrainTypeId;
+
+    /// Run an encoded call from another node on grain `key`, and encode its reply.
+    fn call_encoded(
+        self: Arc<Self>,
+        key: GrainKey,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>>;
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
@@ -77,6 +91,26 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn activation_count(&self) -> usize {
         Arena::activation_count(self)
+    }
+
+    fn grain_type(&self) -> GrainTypeId {
+        G::TYPE_ID
+    }
+
+    fn call_encoded(
+        self: Arc<Self>,
+        key: GrainKey,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        let target = GrainRef {
+            arena: self,
+            id: GrainId::new(G::TYPE_ID, key),
+            chain: CallChain::root(),
+            outbox: None,
+        };
+
+        G::call_encoded(target, method, args)
     }
 }
 
@@ -162,14 +196,23 @@ impl HostBuilder {
             arenas,
             ..
         } = self;
-        let host = Arc::new_cyclic(|weak: &Weak<Host>| Host {
-            arenas: arenas
+        let host = Arc::new_cyclic(|weak: &Weak<Host>| {
+            let arenas: HashMap<TypeId, Arc<dyn ErasedArena>> = arenas
                 .into_iter()
                 .map(|(type_id, factory)| {
                     let arena = factory(weak.clone(), runtime.clone(), storage.clone(), config);
                     (type_id, arena)
                 })
-                .collect(),
+                .collect();
+            let by_grain_type = arenas
+                .values()
+                .map(|arena| (arena.grain_type(), Arc::clone(arena)))
+                .collect();
+
+            Host {
+                arenas,
+                by_grain_type,
+            }
         });
         for arena in host.arenas.values() {
             Arc::clone(arena).start_sweeper();
@@ -183,6 +226,8 @@ impl HostBuilder {
 pub struct Host {
     /// One arena per registered grain type, by Rust type.
     arenas: HashMap<TypeId, Arc<dyn ErasedArena>>,
+    /// The same arenas by grain type id, for calls from other nodes.
+    by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
 }
 
 impl Host {
@@ -223,6 +268,28 @@ impl Host {
             chain,
             outbox,
         })
+    }
+
+    /// Run a call of `method` with encoded `args` that another node sent to grain `id`, and
+    /// encode its reply ([`crate::wire`]). The call runs as one made here would, under this
+    /// host's call timeout; a grain type not registered here answers
+    /// [`CallError::Unavailable`].
+    ///
+    /// The call is queued before the returned future is first polled, as with
+    /// [`GrainRef::invoke`]: dropping the future unpolled cancels the call, but the turn may
+    /// already have started. Must be called inside the runtime.
+    pub fn call_encoded(
+        &self,
+        id: GrainId,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        match self.by_grain_type.get(&id.type_id) {
+            Some(arena) => Arc::clone(arena).call_encoded(id.key, method, args),
+            None => Box::pin(std::future::ready(crate::wire::encode_failure(
+                CallError::Unavailable,
+            ))),
+        }
     }
 
     /// How many activations exist across all grain types.

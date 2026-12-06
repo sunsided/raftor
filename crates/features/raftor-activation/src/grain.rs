@@ -11,7 +11,9 @@ use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
 
 use crate::ExclusiveContext;
+use crate::GrainRef;
 use crate::SharedContext;
+use crate::wire;
 
 /// A grain type. Implemented by `#[raftor::grain]` on the grain's `impl` block.
 ///
@@ -77,6 +79,26 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     ) -> BoxFuture<'a, ()> {
         let _ = (ctx, name);
         Box::pin(async {})
+    }
+
+    /// Encode `request` for a call on another node; `None` for a grain declared
+    /// `#[grain(local)]`, whose calls never leave the node.
+    fn encode_call(request: Self::Request) -> Option<wire::EncodedCall> {
+        let _ = request;
+        None
+    }
+
+    /// Run the call of `method` with encoded `args`, sent by another node, on `target`, and
+    /// encode its reply. A `local` grain answers [`CallError::Unavailable`].
+    fn call_encoded(
+        target: GrainRef<Self>,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        let _ = (target, method, args);
+        Box::pin(std::future::ready(wire::encode_failure(
+            CallError::Unavailable,
+        )))
     }
 }
 

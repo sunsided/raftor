@@ -1,5 +1,7 @@
 //! What a grain call can fail with (ADR 0008).
 
+mod wire;
+
 use std::convert::Infallible;
 use std::fmt;
 

@@ -87,7 +87,8 @@ iceoryx2 is deferred (ADR 0014).
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching (route lookup done: `Router`, which reads routes from the committed control
    state) over an in-memory transport. Calls and replies are serialized with
-   `raftor-codec` already here, so the TCP transport (step 6) only swaps the pipe; a
+   `raftor-codec` already here (done: generated `encode_call`/`call_encoded`,
+   `Node::call_encoded`; enums derive codec values), so the TCP transport (step 6) only swaps the pipe; a
    stale-route rejection stays internal and surfaces as `CallError::Unavailable` if the one
    retry also fails. Leases, with their period and drift bound fixed
    against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
