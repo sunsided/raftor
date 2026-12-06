@@ -196,14 +196,23 @@ impl HostBuilder {
             arenas,
             ..
         } = self;
-        let host = Arc::new_cyclic(|weak: &Weak<Host>| Host {
-            arenas: arenas
+        let host = Arc::new_cyclic(|weak: &Weak<Host>| {
+            let arenas: HashMap<TypeId, Arc<dyn ErasedArena>> = arenas
                 .into_iter()
                 .map(|(type_id, factory)| {
                     let arena = factory(weak.clone(), runtime.clone(), storage.clone(), config);
                     (type_id, arena)
                 })
-                .collect(),
+                .collect();
+            let by_grain_type = arenas
+                .values()
+                .map(|arena| (arena.grain_type(), Arc::clone(arena)))
+                .collect();
+
+            Host {
+                arenas,
+                by_grain_type,
+            }
         });
         for arena in host.arenas.values() {
             Arc::clone(arena).start_sweeper();
@@ -217,6 +226,8 @@ impl HostBuilder {
 pub struct Host {
     /// One arena per registered grain type, by Rust type.
     arenas: HashMap<TypeId, Arc<dyn ErasedArena>>,
+    /// The same arenas by grain type id, for calls from other nodes.
+    by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
 }
 
 impl Host {
@@ -273,11 +284,7 @@ impl Host {
         method: MethodId,
         args: &[u8],
     ) -> BoxFuture<'static, Vec<u8>> {
-        let arena = self
-            .arenas
-            .values()
-            .find(|arena| arena.grain_type() == id.type_id);
-        match arena {
+        match self.by_grain_type.get(&id.type_id) {
             Some(arena) => Arc::clone(arena).call_encoded(id.key, method, args),
             None => Box::pin(std::future::ready(crate::wire::encode_failure(
                 CallError::Unavailable,

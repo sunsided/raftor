@@ -4,8 +4,9 @@
 //! default value is told apart from a missing one. The generated `Grain::encode_call` writes
 //! them, and `Grain::call_encoded` reads them back on the receiving node and runs the call.
 //!
-//! A reply is a message with exactly one field: 1 holds the method's result, 2 its
-//! [`CallError`], encoded as an enum value.
+//! A reply is a message with exactly one of two fields: 1 holds the method's result, 2 its
+//! [`CallError`], encoded as an enum value. Other field ids are skipped, so later versions
+//! can add fields.
 
 use std::convert::Infallible;
 
