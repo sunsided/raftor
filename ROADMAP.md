@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-12-06 (steps 1 and 2 done; repository hardened: Taskfile, CI, High-assurance lints, fuzzing, REUSE). Next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
+Status as of 2026-12-06 (steps 1 to 4 done; repository hardened: Taskfile, CI, High-assurance lints, fuzzing, REUSE). Next steps revised 2026-12-04. Direction: [ADR 0001](docs/adr/0001-orleans-style-virtual-actors.md)
 and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 ## Current state
@@ -18,7 +18,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
-| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; seeds reproduce runs |
+| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; leases under partitions; grain nodes routed by each host's control node; seeds reproduce runs |
 | Control plane, network transport, durable grain storage | Not started |
 
 ## Next steps
@@ -84,7 +84,9 @@ iceoryx2 is deferred (ADR 0014).
    `raftor-membership`~~ (done: `join_or_bootstrap`, run by the turmoil simulation); ~~voter
    maintenance and dead-node detection~~ (done: `maintain`, run by the simulation). (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
-4. **Multi-node in one process**: ~~`raftor-routing` with epoch-checked requests and route
+4. ~~**Multi-node in one process**~~ Done 2026-12-06; the simulation runs a grain node on
+   every host, routed by that host's control node (`tests/sim/tests/routing.rs`):
+   ~~`raftor-routing` with epoch-checked requests and route
    caching~~ (done: `Router` reads routes from the committed control state; requests carry
    shard, Epoch and table version, `Inbound` rejects a mismatch with its table version,
    waiting first for a newer sender within the call's time, and `Outbound` retries once)
