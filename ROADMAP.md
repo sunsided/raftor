@@ -14,6 +14,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
+| `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -84,7 +85,11 @@ iceoryx2 is deferred (ADR 0014).
    maintenance and dead-node detection~~ (done: `maintain`, run by the simulation). (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
-   caching over an in-memory transport. Leases, with their period and drift bound fixed
+   caching (route lookup done: `Router`, which reads routes from the committed control
+   state) over an in-memory transport. Calls and replies are serialized with
+   `raftor-codec` already here, so the TCP transport (step 6) only swaps the pipe; a
+   stale-route rejection stays internal and surfaces as `CallError::Unavailable` if the one
+   retry also fails. Leases, with their period and drift bound fixed
    against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
    waiting for lease expiry (ADR 0010 amendment).
 5. **Fencing and Handoff** (ADRs 0003, 0004): epoch-conditional writes, graceful and crash

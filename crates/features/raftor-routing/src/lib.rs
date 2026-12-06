@@ -1,0 +1,74 @@
+//! Routing (ROADMAP step 4): which node owns a grain, and under which Epoch.
+//!
+//! A [`Router`] resolves a [`GrainId`] to its [`Route`] from the committed control state
+//! ([`ControlView`]). The state is an immutable snapshot that the control plane replaces
+//! after every command, so it is already the route cache: lookups take no lock and never go
+//! to the network, and the cache is keyed by its table version, the log index of the last
+//! command ([`ControlState::last_applied`]).
+//!
+//! A request carries the route its sender used. A receiver that disagrees answers with its
+//! own, newer table version; the sender then calls [`Router::refresh`] to wait until its
+//! node has applied that version, and retries once.
+//!
+//! [`ControlState::last_applied`]: raftor_domain::control::ControlState::last_applied
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use raftor_domain::Epoch;
+use raftor_domain::GrainId;
+use raftor_domain::control::ControlView;
+use raftor_domain::control::NodeId;
+
+/// Where a call to a grain goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// The Shard Owner, which runs the grain's activations.
+    pub owner: NodeId,
+    /// The first hash of the grain's shard, which names the shard.
+    pub shard: u64,
+    /// The shard's Epoch; the owner rejects requests that carry another one.
+    pub epoch: Epoch,
+    /// The table version the route was read from.
+    pub table_version: u64,
+}
+
+/// Resolves grains to routes from a node's view of the control plane.
+#[derive(Clone)]
+pub struct Router {
+    /// The committed control state.
+    view: Arc<dyn ControlView>,
+}
+
+impl Router {
+    /// A router over `view`.
+    #[must_use]
+    pub fn new(view: Arc<dyn ControlView>) -> Self {
+        Self { view }
+    }
+
+    /// The route to `id`; `None` before the cluster is bootstrapped.
+    #[must_use]
+    pub fn route(&self, id: &GrainId) -> Option<Route> {
+        let state = self.view.current();
+        let shard = state.shard_of(id)?;
+
+        Some(Route {
+            owner: shard.owner,
+            shard: shard.first,
+            epoch: shard.epoch,
+            table_version: state.last_applied(),
+        })
+    }
+
+    /// Wait until this node has applied table version `version`, which a receiver reported,
+    /// then return the route to `id` from it. Returns at once if the node already has.
+    pub async fn refresh(&self, id: &GrainId, version: u64) -> Option<Route> {
+        if self.view.current().last_applied() < version {
+            self.view.applied_past(version.saturating_sub(1)).await;
+        }
+
+        self.route(id)
+    }
+}
