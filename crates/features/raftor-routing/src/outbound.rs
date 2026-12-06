@@ -35,11 +35,12 @@ impl Outbound {
 }
 
 impl Remote for Outbound {
-    /// Before bootstrap no grain has an owner, so every grain is local.
+    /// Before bootstrap no grain has an owner, and no node may activate it: such a grain
+    /// counts as remote, so that [`Remote::call`] answers [`CallError::Unavailable`].
     fn is_remote(&self, grain: &GrainId) -> bool {
         self.router
             .route(grain)
-            .is_some_and(|route| route.owner != self.local)
+            .is_none_or(|route| route.owner != self.local)
     }
 
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {

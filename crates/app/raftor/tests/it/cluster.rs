@@ -67,11 +67,27 @@ impl Bounce {
             .await
             .map_err(|error| error.to_string())
     }
+
+    /// Never finish.
+    #[method(id = 2)]
+    async fn stall(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The id of grain `key` of type `G`.
 fn id<G: Grain>(key: u64) -> GrainId {
     GrainId::new(G::TYPE_ID, GrainKey::from_u64(key))
+}
+
+/// Node 1 of a cluster whose control state is `state`, alone on its network.
+fn single(state: ControlState) -> Node {
+    let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
+
+    node()
+        .cluster(NodeId(1), view, &MemoryNetwork::new())
+        .grain::<Account>()
+        .build()
 }
 
 /// A three-node cluster in which each grain of `owners` belongs to the given node, and the
@@ -145,4 +161,25 @@ async fn missing_owner_is_unavailable() {
     let account: AccountRef = nodes[0].get(6);
 
     assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+}
+
+/// Before bootstrap no node owns a grain, so a call fails instead of activating it here.
+#[tokio::test(start_paused = true)]
+async fn no_owner_before_bootstrap_is_unavailable() {
+    let node = single(ControlState::default());
+    let account: AccountRef = node.get(7);
+
+    assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+    assert_eq!(node.activation_count(), 0);
+}
+
+/// A call to a grain on another node that never answers times out at the caller's deadline.
+#[tokio::test(start_paused = true)]
+async fn stalled_owner_times_out() {
+    let nodes = cluster(&[(id::<Bounce>(3), 2)], &[1, 2, 3]);
+    let stalled: BounceRef = nodes[0].get(3);
+    let start = tokio::time::Instant::now();
+
+    assert_eq!(stalled.stall().await, Err(CallError::Timeout));
+    assert_eq!(start.elapsed(), raftor::Config::default().call_timeout);
 }
