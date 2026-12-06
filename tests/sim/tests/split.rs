@@ -41,8 +41,7 @@ fn formed(seed: u64) -> Formation {
 /// Two counter keys in the shard starting at `first`, one in each half it splits into.
 fn one_per_half(state: &ControlState, first: u64) -> (u64, u64) {
     let shard = state.shard(first).unwrap();
-    // The halves meet where `Shard::split` cuts: at the midpoint, inclusive below.
-    let middle = shard.first.midpoint(shard.last);
+    let middle = shard.split_point();
     let hash = |key: &u64| counter(*key).shard_hash();
     let in_shard = |key: &u64| shard.contains(hash(key));
     let lower = (0..100_000)
