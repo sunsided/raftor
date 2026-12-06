@@ -249,6 +249,9 @@ dependencies = [
  "raftor-macros",
  "raftor-routing",
  "raftor-rt",
+ "raftor-transport",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,184 @@
+//! Grain calls between nodes over TCP with mutual TLS (E6.5). A `cfg(test)` module, so
+//! helpers may unwrap.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use raftor::CallError;
+use raftor::ControlView;
+use raftor::Node;
+use raftor::NodeId;
+use raftor::Peer;
+use raftor::TcpNetwork;
+use raftor::Uuid;
+use raftor::security::Security;
+use raftor::security::Settings;
+use raftor::security::TlsFiles;
+use raftor::security::resolve;
+use rcgen::BasicConstraints;
+use rcgen::CertificateParams;
+use rcgen::IsCa;
+use rcgen::Issuer;
+use rcgen::KeyPair;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::account::Account;
+use crate::account::AccountRef;
+use crate::cluster::id;
+use crate::cluster::state;
+use crate::cluster::view;
+
+/// The name in every test node's certificate.
+const NAME: &str = "localhost";
+
+/// The cluster every test node belongs to.
+const CLUSTER: Uuid = Uuid::from_u128(1);
+
+/// A directory of PEM files, removed with its private key on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A CA and one certificate for [`NAME`] it signed, which every node presents; the
+/// mutual TLS settings that load them.
+fn tls() -> (Scratch, Security) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("raftor-node-tls-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let node_key = KeyPair::generate().unwrap();
+    let node = CertificateParams::new(vec![NAME.to_owned()])
+        .unwrap()
+        .signed_by(&node_key, &issuer)
+        .unwrap();
+
+    let files = TlsFiles {
+        ca: dir.join("ca.pem"),
+        cert: dir.join("node.pem"),
+        key: dir.join("node.key"),
+    };
+    std::fs::write(&files.ca, ca.pem()).unwrap();
+    std::fs::write(&files.cert, node.pem()).unwrap();
+    std::fs::write(&files.key, node_key.serialize_pem()).unwrap();
+    let settings = Settings {
+        mode: None,
+        tls: Some(files),
+    };
+
+    (Scratch(dir), resolve(&settings, 3).unwrap())
+}
+
+/// One node of a test cluster, serving on its own port.
+struct Running {
+    /// The node.
+    node: Node,
+    /// Its network, to serve again after a restart.
+    network: TcpNetwork,
+    /// Where it listens.
+    address: SocketAddr,
+    /// The task that serves its port.
+    serving: JoinHandle<()>,
+}
+
+/// Serve `network` on `address` on a task of its own.
+async fn serve(network: &TcpNetwork, address: SocketAddr) -> JoinHandle<()> {
+    let listener = TcpListener::bind(address).await.unwrap();
+    let network = network.clone();
+    tokio::spawn(async move { network.serve(listener).await })
+}
+
+/// Nodes 1 to 3 over TCP with mutual TLS, all with `view`, each on a port of its own.
+async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Running> {
+    let mut listeners = Vec::new();
+    for _ in 1..=3 {
+        listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let addresses: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let peers: HashMap<NodeId, Peer> = (1..)
+        .zip(&addresses)
+        .map(|(id, address)| {
+            let peer = Peer {
+                address: address.to_string(),
+                name: NAME.to_owned(),
+            };
+            (NodeId(id), peer)
+        })
+        .collect();
+
+    let mut nodes = Vec::new();
+    for ((id, listener), address) in (1..).zip(listeners).zip(addresses) {
+        let network = TcpNetwork::new(CLUSTER, security.clone(), peers.clone());
+        let node = Node::builder()
+            .cluster(NodeId(id), Arc::clone(view), &network)
+            .grain::<Account>()
+            .build();
+        let serving = {
+            let network = network.clone();
+            tokio::spawn(async move { network.serve(listener).await })
+        };
+        nodes.push(Running {
+            node,
+            network,
+            address,
+            serving,
+        });
+    }
+
+    nodes
+}
+
+/// A call made on any node runs on the Shard Owner, across TCP and mutual TLS (AC-1, in
+/// one process).
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_cross_tcp_with_mutual_tls() {
+    let (_files, security) = tls();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let nodes = cluster(&view, &security).await;
+
+    let from_first: AccountRef = nodes[0].node.get(5);
+    let from_third: AccountRef = nodes[2].node.get(5);
+    assert_eq!(from_first.deposit(3).await, Ok(3));
+    assert_eq!(from_third.deposit(4).await, Ok(7));
+    assert_eq!(from_first.balance().await, Ok(7));
+
+    let counts: Vec<usize> = nodes.iter().map(|r| r.node.activation_count()).collect();
+    assert_eq!(counts, [0, 1, 0]);
+}
+
+/// Stopping the owner's listener closes its connections. The caller's next call fails,
+/// since it may have run, and the call after it connects anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_connection_is_replaced() {
+    let (_files, security) = tls();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let mut nodes = cluster(&view, &security).await;
+    let account: AccountRef = nodes[0].node.get(5);
+    assert_eq!(account.deposit(3).await, Ok(3));
+
+    let owner = &mut nodes[1];
+    owner.serving.abort();
+    let _aborted = (&mut owner.serving).await;
+    owner.serving = serve(&owner.network, owner.address).await;
+
+    assert_eq!(account.deposit(4).await, Err(CallError::Unavailable));
+    assert_eq!(
+        account.deposit(4).await,
+        Ok(7),
+        "the owner kept its activation"
+    );
+}

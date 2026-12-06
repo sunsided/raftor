@@ -317,6 +317,13 @@ pub struct Host {
 }
 
 impl Host {
+    /// The ids of the grain types registered here, which a node states when it connects
+    /// to another (ADR 0009).
+    #[must_use]
+    pub fn grain_types(&self) -> std::collections::BTreeSet<GrainTypeId> {
+        self.by_grain_type.keys().copied().collect()
+    }
+
     /// A reference to grain `key` of type `R::Grain`, for calls from outside any grain.
     ///
     /// # Panics

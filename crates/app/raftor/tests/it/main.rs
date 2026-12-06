@@ -15,5 +15,7 @@ mod poison;
 mod quarantine;
 mod registration;
 mod support;
+#[cfg(test)]
+mod tcp;
 mod turns;
 mod wire;

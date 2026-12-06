@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+pub mod net;
 mod rng;
 
 use std::future::Future;

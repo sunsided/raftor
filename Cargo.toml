@@ -57,6 +57,7 @@ raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
 raftor-routing = { path = "crates/features/raftor-routing" }
 raftor-rt = { path = "crates/platform/raftor-rt" }
 raftor-telemetry = { path = "crates/platform/raftor-telemetry" }
+raftor-transport = { path = "crates/features/raftor-transport" }
 
 # Lints for the tiered crates (ADR 0011). Older crates opt in when they are reworked.
 [workspace.lints.rust]

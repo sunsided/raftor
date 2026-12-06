@@ -33,7 +33,7 @@ use crate::account::AccountRef;
 use crate::support::node;
 
 /// A control view whose state the test sets.
-struct View(watch::Sender<Arc<ControlState>>);
+pub(crate) struct View(watch::Sender<Arc<ControlState>>);
 
 impl ControlView for View {
     fn current(&self) -> Arc<ControlState> {
@@ -91,7 +91,7 @@ impl Bounce {
 }
 
 /// The id of grain `key` of type `G`.
-fn id<G: Grain>(key: u64) -> GrainId {
+pub(crate) fn id<G: Grain>(key: u64) -> GrainId {
     GrainId::new(G::TYPE_ID, GrainKey::from_u64(key))
 }
 
@@ -107,7 +107,7 @@ fn single(state: ControlState) -> Node {
 
 /// The control state of a three-node cluster in which each grain of `owners` was moved,
 /// in that order, to the given node.
-fn state(owners: &[(GrainId, u64)]) -> ControlState {
+pub(crate) fn state(owners: &[(GrainId, u64)]) -> ControlState {
     let mut state = ControlState::default();
     let bootstrap = Command::Bootstrap {
         cluster_id: Uuid::from_u128(1),
@@ -132,7 +132,7 @@ fn state(owners: &[(GrainId, u64)]) -> ControlState {
 }
 
 /// A view that holds `state`.
-fn view(state: ControlState) -> Arc<View> {
+pub(crate) fn view(state: ControlState) -> Arc<View> {
     Arc::new(View(watch::Sender::new(Arc::new(state))))
 }
 

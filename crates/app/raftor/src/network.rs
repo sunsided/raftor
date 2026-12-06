@@ -1,4 +1,5 @@
-//! [`MemoryNetwork`]: nodes of one process calling each other's grains (ROADMAP step 4).
+//! How nodes reach each other's grains: [`MemoryNetwork`] inside one process (ROADMAP
+//! step 4), [`TcpNetwork`] between processes (ADR 0009).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,6 +15,11 @@ use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
 use raftor_routing::Inbound;
+
+pub use crate::network::tcp::Peer;
+pub use crate::network::tcp::TcpNetwork;
+
+mod tcp;
 
 /// An in-process network: nodes built with the same network reach each other's grains.
 ///
@@ -72,12 +78,57 @@ impl Transport for MemoryNetwork {
             return Box::pin(std::future::ready(Err(CallError::Unavailable)));
         };
 
-        Box::pin(async move {
-            if let Err(refusal) = inbound.admit(&request).await {
-                return Ok(refusal);
-            }
+        Box::pin(async move { Ok(receive(&host, &inbound, request).await) })
+    }
+}
 
-            Ok(Response::Reply(host.call_encoded(request.call).await))
-        })
+/// Run `request`, which another node sent, on `host` if `inbound` admits its route, and
+/// answer it: the encoded reply, or the refusal that tells the sender to refresh its route.
+pub(crate) async fn receive(host: &Host, inbound: &Inbound, request: Request) -> Response {
+    if let Err(refusal) = inbound.admit(&request).await {
+        return refusal;
+    }
+
+    Response::Reply(host.call_encoded(request.call).await)
+}
+
+/// How a node reaches the others of its cluster; see [`NodeBuilder::cluster`].
+///
+/// [`NodeBuilder::cluster`]: crate::NodeBuilder::cluster
+#[derive(Clone)]
+pub enum Network {
+    /// Nodes of one process.
+    Memory(MemoryNetwork),
+    /// Nodes over TCP.
+    Tcp(TcpNetwork),
+}
+
+impl Network {
+    /// The sending side.
+    pub(crate) fn transport(&self) -> Arc<dyn Transport> {
+        match self {
+            Self::Memory(network) => Arc::new(network.clone()),
+            Self::Tcp(network) => Arc::new(network.clone()),
+        }
+    }
+
+    /// Serve calls for node `id` on `host`, admitting them with `inbound`.
+    pub(crate) fn attach(&self, id: NodeId, host: &Arc<Host>, inbound: Inbound) {
+        match self {
+            Self::Memory(network) => network.attach(id, host, inbound),
+            Self::Tcp(network) => network.attach(id, host, inbound),
+        }
+    }
+}
+
+impl From<&MemoryNetwork> for Network {
+    fn from(network: &MemoryNetwork) -> Self {
+        Self::Memory(network.clone())
+    }
+}
+
+impl From<&TcpNetwork> for Network {
+    fn from(network: &TcpNetwork) -> Self {
+        Self::Tcp(network.clone())
     }
 }
