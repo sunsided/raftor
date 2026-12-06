@@ -114,6 +114,14 @@ pub fn reentry_deadlocks(call: TurnKind, gate: TurnGate, exclusive_queued: bool)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallChain(Arc<[GrainId]>);
 
+impl FromIterator<GrainId> for CallChain {
+    /// The chain of `grains`, the outermost caller first: the inverse of
+    /// [`CallChain::grains`], for chains that crossed the wire.
+    fn from_iter<I: IntoIterator<Item = GrainId>>(grains: I) -> Self {
+        Self(grains.into_iter().collect())
+    }
+}
+
 impl CallChain {
     /// The chain of a call made from outside any grain.
     #[must_use]

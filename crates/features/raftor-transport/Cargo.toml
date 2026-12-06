@@ -1,0 +1,23 @@
+[package]
+name = "raftor-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's network transport: framed, pipelined messages between nodes"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+raftor-domain.workspace = true
+raftor-rt.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }

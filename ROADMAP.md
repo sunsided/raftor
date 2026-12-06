@@ -17,6 +17,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-balancing` | `run`: the leader evens out shard counts, one Handoff at a time, from the fullest node to the emptiest |
 | `raftor-handoff` | `run`: the leader ends each Handoff once its shard has been moving for the drain period, gives a dead node's shards to live nodes under new Epochs, and hands off a leaving node's shards |
 | `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner, retries a stale route once and waits out a Handoff; `Inbound` admits only requests routed by the current table and answers "moving" during a Handoff |
+| `raftor-transport` | Length-delimited frames; `Message`, a fixed binary layout of calls (route, deadline, call chain, trace context) and answers; `Client` pipelines calls on one stream, `serve` answers them concurrently |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -117,7 +118,8 @@ iceoryx2 is deferred (ADR 0014).
    `raftor-domain/tests/fencing_model.rs`, which also shows that dropping the Epoch fence
    or the output gate breaks it; a partition simulation in which a stale owner keeps
    receiving calls after its shard moved, `tests/sim/tests/fencing.rs`).
-6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
+6. **Real network** (ADR 0009): `raftor-transport` with TCP (~~framing and the message
+   header~~ done: `Message`, pipelined `Client` and `serve`), rustls, the handshake, the
    `tls`/`mesh`/`insecure_dev` modes and optional split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
    `raftor-reminders`.
