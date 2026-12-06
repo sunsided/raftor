@@ -33,6 +33,7 @@ serde = { version = "1.0.229", default-features = false, features = ["std"] }
 timebridge = "0.1.0"
 timebridge-clock = "0.1.0"
 proptest = "1.9"
+stateright = "0.31.0"
 tokio = { version = "1.47", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.40"
