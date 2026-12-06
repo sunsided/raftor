@@ -100,7 +100,7 @@ fn single(state: ControlState) -> Node {
     let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
 
     node()
-        .cluster(NodeId(1), view, &MemoryNetwork::new())
+        .cluster(NodeId(1), view, MemoryNetwork::new())
         .grain::<Account>()
         .build()
 }
@@ -283,7 +283,7 @@ async fn moved_grain_is_not_activated() {
     let moved: Arc<dyn ControlView> = view(state(&[(account.clone(), 2)]));
     let node = node()
         .storage(storage.clone())
-        .cluster(NodeId(1), moved, &MemoryNetwork::new())
+        .cluster(NodeId(1), moved, MemoryNetwork::new())
         .grain::<Account>()
         .build();
 

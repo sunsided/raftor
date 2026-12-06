@@ -53,6 +53,12 @@ use crate::network::receive;
 /// direction. A peer that stalls past it is dropped, so it cannot hold a task forever.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The first pause after a failed accept.
+const ACCEPT_PAUSE_MIN: Duration = Duration::from_millis(10);
+
+/// The longest pause between failed accepts.
+const ACCEPT_PAUSE_MAX: Duration = Duration::from_secs(1);
+
 /// Where another node listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
@@ -85,7 +91,9 @@ struct Shared {
     /// Where each other node listens.
     peers: HashMap<NodeId, Peer>,
     /// The connection to each node, once opened; each behind its own lock, so a slow
-    /// connect to one node does not hold up calls to the others.
+    /// connect to one node does not hold up calls to the others. Calls to the same node
+    /// wait for its connect, so one connect runs per node at a time; an unreachable node
+    /// holds them up to [`SETUP_TIMEOUT`], within their own call timeouts.
     clients: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Option<Client>>>>>,
     /// The node this network serves, once it is built.
     local: OnceLock<Local>,
@@ -126,17 +134,24 @@ impl TcpNetwork {
 
     /// Serve calls arriving on `listener` until the returned future is dropped, which
     /// closes every connection it accepted. A connection that arrives before the node is
-    /// built is refused.
+    /// built is refused. After a failed accept, such as when the process is out of file
+    /// descriptors, the next one waits, from 10 ms doubling up to one second.
     pub async fn serve(&self, listener: TcpListener) {
         // Dropping `open` with this future ends every connection task, which watch it.
         let (_open, closed) = watch::channel(());
+        let mut pause = ACCEPT_PAUSE_MIN;
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    pause = ACCEPT_PAUSE_MIN;
                     let connection = Arc::clone(&self.shared).connection(stream, closed.clone());
                     self.shared.runtime.spawn(Box::pin(connection));
                 }
-                Err(error) => tracing::debug!(%error, "accepting a connection failed"),
+                Err(error) => {
+                    tracing::warn!(%error, ?pause, "accepting a connection failed");
+                    self.shared.runtime.sleep(pause).await;
+                    pause = pause.saturating_mul(2).min(ACCEPT_PAUSE_MAX);
+                }
             }
         }
     }
@@ -181,9 +196,13 @@ impl Transport for TcpNetwork {
             let client = shared.client(to, &slot).await?;
             let answer = client.call(request, None).await;
             if answer == Err(CallError::Unavailable) {
-                // The connection ended: forget it, so the next call opens a new one. The
-                // call itself is not retried, since it may have run.
-                slot.lock().await.take();
+                // The connection ended: forget it, so the next call opens a new one, unless
+                // another call already replaced it. The call itself is not retried, since
+                // it may have run.
+                let mut slot = slot.lock().await;
+                if slot.as_ref().is_some_and(|current| current.same(&client)) {
+                    slot.take();
+                }
             }
 
             answer

@@ -69,16 +69,16 @@ reject mismatches.
     follow-up.
   - rustls 0.23.48 deprecates its ring provider for lacking post-quantum key exchange.
     Raftor keeps ring as decided above, behind one scoped `#[expect(deprecated)]`.
-- 2026-12-06: Grain calls over TCP as built (`raftor::TcpNetwork`, E6.5).
-  - `NodeBuilder::cluster` takes a `MemoryNetwork` or a `TcpNetwork`; both run an
+- 2026-12-06: Grain calls over TCP as built (`raftor::TcpNetwork`, issue #54).
+  - `NodeBuilder::cluster` takes a `MemoryNetwork` or a `TcpNetwork`. Both run an
     arriving call through the same check of its route.
-  - A node keeps one connection per peer, opened on the first call. A connection that
-    ended is dropped on the next failed call, and the call after it connects anew; the
-    failed call is not retried, since it may have run.
-  - The caller checks that the node it reached is the node it dialed. The acceptor serves
-    only grain traffic until Raft runs over the transport.
-  - Connecting, TLS and the handshake share a 10-second limit in either direction, so a
-    peer that stalls cannot hold a task.
-  - Over TCP a caller that stops waiting does not cancel the turn on the owner; it runs
-    to its end and its answer is dropped.
-  - Sockets come from `raftor_rt::net`, so only the runtime crate opens them (ADR 0012).
+  - A node keeps one connection per peer, opened on the first call.
+  - A call that finds the connection ended drops it. The call after it connects again.
+  - The failed call is not retried, since it may have run.
+  - The caller checks that the node it reached is the node it dialed.
+  - The acceptor serves only grain traffic until Raft runs over the transport.
+  - Each new connection has 10 seconds for TCP, TLS and the handshake, in either
+    direction. A peer that stalls cannot hold a task.
+  - Over TCP, a caller that stops waiting does not cancel the turn on the owner. The turn
+    runs to its end, and its answer is dropped.
+  - Sockets come from `raftor_rt::net`, and only app crates use it (ADR 0012).

@@ -132,3 +132,21 @@ impl From<&TcpNetwork> for Network {
         Self::Tcp(network.clone())
     }
 }
+
+impl From<MemoryNetwork> for Network {
+    fn from(network: MemoryNetwork) -> Self {
+        Self::Memory(network)
+    }
+}
+
+impl From<TcpNetwork> for Network {
+    fn from(network: TcpNetwork) -> Self {
+        Self::Tcp(network)
+    }
+}
+
+impl From<&Network> for Network {
+    fn from(network: &Network) -> Self {
+        network.clone()
+    }
+}
