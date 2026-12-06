@@ -45,8 +45,8 @@
 //!
 //! # `#[grain]`
 //!
-//! `#[raftor::grain(type_id = n, interface = n, version = n, state = Type, parallel)]` goes
-//! on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
+//! `#[raftor::grain(type_id = n, interface = n, version = n, state = Type, parallel,
+//! unconfirmed)]` goes on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
 //! defaults to `type_id`, `version` to 1 and `state` to `()`.
 //!
 //! Every function below may be `fn` or `async fn`; a turn that awaits nothing need not be
@@ -58,12 +58,18 @@
 //!   [`CallError::Application`]. Exclusive methods take `&mut ExclusiveContext<'_, Self>`,
 //!   shared methods `&SharedContext<'_, Self>`. Arguments are owned and moved, never
 //!   serialized, on a local call.
+//! - `#[method(id = n, one_way)] fn name(&mut self | &self, ctx, args…)` returns nothing.
+//!   Its proxy method queues the message and returns `Result<(), CallError>` at once. Sent
+//!   through a reference taken from an exclusive turn's context, the message waits for that
+//!   turn's commit point (output gate) and is discarded if the turn is poisoned.
 //! - `#[timer] fn name(&mut self, ctx, name: &'static str)` runs for every timer the
 //!   grain registered with [`ExclusiveContext::register_timer`].
 //! - `#[activate] fn name(&mut self, ctx) -> Result<(), String>` runs once the state is
 //!   loaded; an error or panic fails the activation.
 //! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
 //!   activation's task.
+//! - `unconfirmed` turns the output gate off: replies and one-way messages leave before the
+//!   turn's commit, so a caller may see an effect that a failed commit then undoes.
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.
@@ -86,7 +92,10 @@ pub use raftor_domain::GrainId;
 pub use raftor_domain::GrainKey;
 pub use raftor_domain::GrainStorage;
 pub use raftor_domain::GrainTypeId;
+pub use raftor_domain::InterfaceId;
+pub use raftor_domain::MethodId;
 pub use raftor_domain::StorageError;
+pub use raftor_domain::Uuid;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
@@ -180,7 +189,7 @@ impl NodeBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if two registered grain types share a type id.
+    /// Panics if two registered grain types share a type id or an interface id.
     #[must_use]
     pub fn build(self) -> Node {
         let runtime = self
@@ -216,5 +225,7 @@ pub mod __private {
     pub use raftor_domain::CallError;
     pub use raftor_domain::GrainId;
     pub use raftor_domain::GrainTypeId;
+    pub use raftor_domain::InterfaceId;
+    pub use raftor_domain::MethodId;
     pub use raftor_domain::TurnKind;
 }

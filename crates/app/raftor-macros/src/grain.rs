@@ -19,6 +19,7 @@ use syn::ItemImpl;
 use syn::spanned::Spanned;
 
 use crate::grain::args::Args;
+use crate::grain::method::Delivery;
 use crate::grain::method::Hook;
 use crate::grain::method::Method;
 
@@ -153,6 +154,21 @@ fn proxy_type(
         let (fn_name, variant) = (&method.name, &method.variant);
         let (names, types) = (&method.arg_names, &method.arg_types);
         let (ok, err) = (&method.ok, &method.err);
+        if method.delivery == Delivery::OneWay {
+            let doc = format!(
+                "Send [`{name}::{fn_name}`] to the grain without waiting for it to run. Sent \
+                 from an exclusive turn, it leaves at that turn's commit point."
+            );
+            return quote! {
+                #[doc = #doc]
+                pub fn #fn_name(&self, #( #names: #types ),*)
+                    -> ::core::result::Result<(), #private::CallError>
+                {
+                    self.0.tell(move |__reply| #request::#variant { #( #names, )* __reply })
+                }
+            };
+        }
+
         let doc = format!("Call [`{name}::{fn_name}`] on the grain.");
         quote! {
             #[doc = #doc]
@@ -208,6 +224,7 @@ fn grain_impl(
         version,
         state,
         parallel,
+        unconfirmed,
     } = args;
     let variants: Vec<_> = methods.iter().map(|m| &m.variant).collect();
     let kinds = methods.iter().map(Method::kind_tokens);
@@ -219,9 +236,10 @@ fn grain_impl(
     quote! {
         impl #private::Grain for #name {
             const TYPE_ID: #private::GrainTypeId = #private::GrainTypeId(#type_id);
-            const INTERFACE_ID: u32 = #interface;
+            const INTERFACE_ID: #private::InterfaceId = #private::InterfaceId(#interface);
             const VERSION: u16 = #version;
             const PARALLEL: bool = #parallel;
+            const UNCONFIRMED: bool = #unconfirmed;
 
             type State = #state;
             type Request = #request;
@@ -232,9 +250,9 @@ fn grain_impl(
                 }
             }
 
-            fn method_id(request: &Self::Request) -> u16 {
+            fn method_id(request: &Self::Request) -> #private::MethodId {
                 match *request {
-                    #( #request::#variants { .. } => #ids, )*
+                    #( #request::#variants { .. } => #private::MethodId(#ids), )*
                 }
             }
 

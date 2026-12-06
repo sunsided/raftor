@@ -104,8 +104,7 @@ iceoryx2 is deferred (ADR 0014).
 - Not built in step 1, to be placed in later steps:
   - per-grain-type cancellation grace periods, and deadlines that shrink along a call
     chain (a call made inside a turn gets a fresh `call_timeout`);
-  - one-way messages, so the output gate holds only replies;
-  - a system lane in the mailbox, timers declared shared, `#[grain(unconfirmed)]`, an
-    activation cap with eviction, and `Uuid` and compound Grain Keys;
+  - timers declared shared, and an activation cap with eviction;
+  - a system lane in the mailbox, which comes with Graceful Handoff (ADR 0013, amended).
 - One lock per grain type guards every activation's queue; the benchmark is the baseline to
   beat if it becomes a bottleneck.

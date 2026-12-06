@@ -34,3 +34,6 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   epoch are rejected with the newer table version, as for any stale epoch.
 - 2026-12-04: The shard hash is xxh3-64 with seed 0, chosen now, because changing it later
   remaps every grain.
+- 2026-12-06: The hash input is the grain type id as four big-endian bytes followed by the
+  Grain Key's canonical bytes (`GrainId::shard_hash`). A regression test pins two values,
+  checked against an independent xxh3 implementation.

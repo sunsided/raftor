@@ -1,0 +1,13 @@
+error: #[method] needs `id = n`
+  --> tests/ui/method_needs_id.rs:10:5
+   |
+10 |     #[method]
+   |     ^
+
+warning: unused import: `raftor::SharedContext`
+ --> tests/ui/method_needs_id.rs:3:5
+  |
+3 | use raftor::SharedContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

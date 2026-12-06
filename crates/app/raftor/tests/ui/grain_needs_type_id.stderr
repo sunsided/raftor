@@ -1,0 +1,15 @@
+error: #[grain] needs `type_id = …`
+ --> tests/ui/grain_needs_type_id.rs:8:1
+  |
+8 | #[raftor::grain(interface = 7)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `raftor::grain` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: unused import: `raftor::SharedContext`
+ --> tests/ui/grain_needs_type_id.rs:3:5
+  |
+3 | use raftor::SharedContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
