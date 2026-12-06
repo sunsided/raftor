@@ -180,7 +180,7 @@ impl NodeBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if two registered grain types share a type id.
+    /// Panics if two registered grain types share a type id or an interface id.
     #[must_use]
     pub fn build(self) -> Node {
         let runtime = self

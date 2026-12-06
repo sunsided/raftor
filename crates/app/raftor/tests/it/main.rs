@@ -9,5 +9,6 @@ mod gate;
 mod idle;
 mod poison;
 mod quarantine;
+mod registration;
 mod support;
 mod turns;

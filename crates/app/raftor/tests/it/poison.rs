@@ -40,6 +40,13 @@ impl Fragile {
         panic!("grain bug");
     }
 
+    /// Count once in memory, then refuse with the method's own error.
+    #[method(id = 4)]
+    fn refuse(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) -> Result<(), String> {
+        self.loads_seen = self.loads_seen.saturating_add(1);
+        Err("refused".into())
+    }
+
     /// Panic in a shared turn.
     #[method(id = 3)]
     #[expect(clippy::panic, reason = "the panic is the fault under test")]
@@ -75,4 +82,20 @@ async fn shared_panic_poisons() {
 
     assert_eq!(grain.explode_shared().await, Err(CallError::Poisoned));
     assert_eq!(grain.bump().await, Ok((1, 2)));
+}
+
+/// A method returning `Err` is an ordinary reply: the activation, with its in-memory fields,
+/// survives.
+#[tokio::test(start_paused = true)]
+async fn method_error_does_not_poison() {
+    let node = node().grain::<Fragile>().build();
+    let grain: FragileRef = node.get(1);
+    assert_eq!(grain.bump().await, Ok((1, 1)));
+
+    assert_eq!(
+        grain.refuse().await,
+        Err(CallError::Application("refused".to_owned()))
+    );
+
+    assert_eq!(grain.bump().await, Ok((3, 2)), "activation was reloaded");
 }

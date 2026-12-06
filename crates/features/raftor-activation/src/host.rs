@@ -98,6 +98,8 @@ pub struct HostBuilder {
     arenas: Vec<(TypeId, ArenaFactory)>,
     /// Registered grain type ids, to refuse duplicates.
     type_ids: HashSet<u32>,
+    /// Registered interface ids; in v1 each interface has one grain type (ADR 0008).
+    interface_ids: HashSet<u32>,
 }
 
 impl HostBuilder {
@@ -110,6 +112,7 @@ impl HostBuilder {
             config: Config::default(),
             arenas: Vec::new(),
             type_ids: HashSet::new(),
+            interface_ids: HashSet::new(),
         }
     }
 
@@ -124,13 +127,20 @@ impl HostBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if `G` or another type with the same `type_id` is already registered.
+    /// Panics if `G` or another type with the same `type_id` is already registered, or if
+    /// another registered type implements the same interface: in v1 each interface has
+    /// exactly one grain type (ADR 0008).
     #[must_use]
     pub fn grain<G: Grain>(mut self) -> Self {
         assert!(
             self.type_ids.insert(G::TYPE_ID.0),
             "grain type id {} registered twice",
             G::TYPE_ID.0
+        );
+        assert!(
+            self.interface_ids.insert(G::INTERFACE_ID),
+            "interface id {} is implemented by two grain types",
+            G::INTERFACE_ID
         );
 
         let factory: ArenaFactory = Box::new(|host, runtime, storage, config| {

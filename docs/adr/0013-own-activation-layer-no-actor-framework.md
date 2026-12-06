@@ -40,3 +40,11 @@ Evaluated on 2026-12-04 (versions and activity from crates.io and GitHub):
 - Raftor owns the mailbox and scheduler code. ADR 0012 asks for shuttle or loom checks on
   exactly that code.
 - ADR 0001's "Actix-style" wording was misleading and is amended.
+
+## Amendments
+
+- 2026-12-06: No system lane in the mailbox yet. Its planned contents have no messages to
+  carry in single-node v1: deactivation only removes activations that are quiet (no turn
+  running or queued), and cancellation travels on each call's `CancellationToken` (ADR
+  0006), not through the queue. The lane comes with Graceful Handoff (ROADMAP step 5),
+  the first feature that must deactivate a busy activation ahead of its queued calls.
