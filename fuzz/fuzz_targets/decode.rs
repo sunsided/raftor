@@ -6,6 +6,7 @@
 //! gives the same value.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use raftor_codec::Message as _;
