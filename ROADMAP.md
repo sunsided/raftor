@@ -14,11 +14,12 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features; `RaftLease`, the node Lease renewed by contact with the leader |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
-| `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner and retries a stale route once; `Inbound` admits only requests routed by the current table |
+| `raftor-handoff` | `complete_handoffs`: the leader ends each Handoff once its shard has been moving for the drain period |
+| `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner, retries a stale route once and waits out a Handoff; `Inbound` admits only requests routed by the current table and answers "moving" during a Handoff |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example; `MemoryNetwork` and `NodeBuilder::cluster` for nodes in one process |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
-| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; leases under partitions; grain nodes routed by each host's control node; seeds reproduce runs |
+| `tests/sim` | Three-node control plane (openraft, fjall log, `raftor-control` state machine) on turmoil, replicating bootstrap and joins under faults; leases under partitions; grain nodes routed by each host's control node; a graceful Handoff; seeds reproduce runs |
 | Control plane, network transport, durable grain storage | Not started |
 
 ## Next steps
@@ -103,7 +104,9 @@ iceoryx2 is deferred (ADR 0014).
    expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
    shards yet).
 5. **Fencing and Handoff** (ADRs 0003, 0004): ~~epoch-conditional writes~~ (done in the
-   storage contract and its conformance suite), graceful and crash
+   storage contract and its conformance suite; activations write under their shard's
+   Epoch), ~~graceful Handoff~~ (done: `raftor-handoff`, "moving" replies, drained
+   activations; `tests/sim/tests/handoff.rs`), crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.
 6. **Real network** (ADR 0009): `raftor-transport` with TCP, rustls, the handshake, the
@@ -133,7 +136,9 @@ iceoryx2 is deferred (ADR 0014).
 - A node declared dead stays dead: when it comes back, its control state lists it, so it
   neither rejoins nor regains a vote. Reviving it needs a command of its own. Until then,
   an operator wipes its data directory so it joins as a new node.
-- Activations write under `Epoch::ZERO`: nothing binds an activation to its shard's Epoch
-  yet, so the storage fence protects nothing end to end until Handoff (step 5) passes it.
+- A Handoff's drain period is fixed time, not the owner's confirmation; a turn running
+  past it is fenced by Epoch rather than awaited. A call that arrives at an activation
+  being retired, because its shard came back meanwhile, runs on the old state and fails
+  its commit if the state moved on.
 - One lock per grain type guards every activation's queue; the benchmark is the baseline to
   beat if it becomes a bottleneck.

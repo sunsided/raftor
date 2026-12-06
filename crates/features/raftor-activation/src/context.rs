@@ -27,16 +27,21 @@ pub(crate) struct Staged<S> {
     /// The version `value` was loaded from or last committed as; `None` before the first
     /// write.
     etag: Option<Etag>,
+    /// The Epoch writes go under: the shard's when the activation loaded, so a node that
+    /// lost the shard since is fenced off by the new owner's writes.
+    epoch: Epoch,
     /// Whether `value` changed since the last commit.
     dirty: bool,
 }
 
 impl<S: Message> Staged<S> {
-    /// State loaded from storage as `value`, stored as version `etag`.
-    pub(crate) fn new(value: S, etag: Option<Etag>) -> Self {
+    /// State loaded from storage as `value`, stored as version `etag`, written back under
+    /// `epoch`.
+    pub(crate) fn new(value: S, etag: Option<Etag>, epoch: Epoch) -> Self {
         Self {
             value,
             etag,
+            epoch,
             dirty: false,
         }
     }
@@ -58,7 +63,7 @@ impl<S: Message> Staged<S> {
 
         let etag = arena
             .storage()
-            .write(id, self.value.encode(), self.etag, Epoch::ZERO)
+            .write(id, self.value.encode(), self.etag, self.epoch)
             .await?;
         self.etag = Some(etag);
         self.dirty = false;

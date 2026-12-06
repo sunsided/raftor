@@ -97,6 +97,7 @@ mod routing {
                 shard,
                 epoch: Epoch(1),
                 table_version: 2,
+                moving_to: None,
             })
         );
     }
@@ -276,7 +277,10 @@ mod routing {
         assert_eq!(owner.admit(&request(route, None)).await, Ok(()));
 
         let (other, _view) = inbound(state, 2);
-        assert_eq!(other.admit(&request(route, None)).await, Err(2));
+        assert_eq!(
+            other.admit(&request(route, None)).await,
+            Err(Response::Stale { table_version: 2 })
+        );
     }
 
     /// A request routed under an Epoch the receiver has since replaced is rejected, even
@@ -289,7 +293,10 @@ mod routing {
             .unwrap();
 
         let (owner, _view) = inbound(moved(&state, 1), 1);
-        assert_eq!(owner.admit(&request(route, None)).await, Err(3));
+        assert_eq!(
+            owner.admit(&request(route, None)).await,
+            Err(Response::Stale { table_version: 3 })
+        );
     }
 
     /// A receiver behind the sender waits for the sender's table within the call's
@@ -313,7 +320,10 @@ mod routing {
 
         let (stuck, _view) = inbound(state, 2);
         let late = request(route, Some(Duration::from_secs(5)));
-        assert_eq!(stuck.admit(&late).await, Err(2));
+        assert_eq!(
+            stuck.admit(&late).await,
+            Err(Response::Stale { table_version: 2 })
+        );
     }
 
     /// A one-way message to a receiver behind the sender waits for its table too, within
@@ -347,5 +357,86 @@ mod routing {
         tokio::time::sleep(ONE_WAY_WAIT / 2).await;
         view.0.send_replace(Arc::new(state));
         assert_eq!(admitted.await.unwrap(), Ok(()));
+    }
+
+    /// `state` with a Handoff of the grain's shard to node 2 begun at index 3, and the same
+    /// Handoff completed at index 4.
+    fn handoff(state: &ControlState) -> (ControlState, ControlState) {
+        let shard = state.shard_of(&grain()).unwrap().first;
+        let mut begun = state.clone();
+        let command = Command::BeginHandoff {
+            shard,
+            to: NodeId(2),
+        };
+        begun.apply(3, command).unwrap();
+        let mut done = begun.clone();
+        done.apply(4, Command::CompleteHandoff { shard }).unwrap();
+        (begun, done)
+    }
+
+    /// While its shard moves, the owner answers "moving", naming the target (E5, AC-2).
+    #[tokio::test(start_paused = true)]
+    async fn owner_answers_moving_during_a_handoff() {
+        let (begun, _) = handoff(&founded());
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(begun.clone())))))
+            .route(&grain())
+            .unwrap();
+
+        let (owner, _view) = inbound(begun, 1);
+        let answer = owner.admit(&request(route, None)).await;
+        assert_eq!(answer, Err(Response::Moving { to: NodeId(2) }));
+    }
+
+    /// A "moving" answer makes the sender wait for its next table and send along it; it
+    /// does not use up the one retry of a stale route (E5, AC-3).
+    #[tokio::test(start_paused = true)]
+    async fn moving_answer_waits_for_the_next_table() {
+        let state = founded();
+        let (_, done) = handoff(&state);
+        let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new({
+                let view = Arc::clone(&view);
+                move |index| match index {
+                    0 => {
+                        view.0.send_replace(Arc::new(done.clone()));
+                        Response::Moving { to: NodeId(2) }
+                    }
+                    1 => Response::Stale { table_version: 4 },
+                    _ => Response::Reply(b"done".to_vec()),
+                }
+            }),
+        });
+        let outbound = Outbound::new(Router::new(view), NodeId(9), transport.clone());
+
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+        assert_eq!(
+            *transport.sends.lock().unwrap(),
+            [
+                (NodeId(1), 2, Epoch(1)),
+                (NodeId(2), 4, Epoch(4)),
+                (NodeId(2), 4, Epoch(4))
+            ]
+        );
+    }
+
+    /// A grain whose shard this node is handing off counts as remote, so its calls wait for
+    /// the Handoff instead of running here; once it ended, the new owner runs them.
+    #[test]
+    fn moving_shard_is_remote_on_its_owner() {
+        let (begun, done) = handoff(&founded());
+        let outbound = |state: ControlState, local: u64| {
+            let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
+            let transport = Arc::new(Scripted {
+                sends: Mutex::default(),
+                answer: Box::new(|_| Response::Reply(Vec::new())),
+            });
+            Outbound::new(Router::new(view), NodeId(local), transport)
+        };
+
+        assert!(outbound(begun, 1).is_remote(&grain()));
+        assert!(!outbound(done.clone(), 2).is_remote(&grain()));
+        assert_eq!(outbound(done, 2).epoch(&grain()), Epoch(4));
     }
 }

@@ -73,8 +73,8 @@ impl Transport for MemoryNetwork {
         };
 
         Box::pin(async move {
-            if let Err(table_version) = inbound.admit(&request).await {
-                return Ok(Response::Stale { table_version });
+            if let Err(refusal) = inbound.admit(&request).await {
+                return Ok(refusal);
             }
 
             Ok(Response::Reply(host.call_encoded(request.call).await))

@@ -10,6 +10,7 @@ use raftor::ExclusiveContext;
 use raftor::GrainId;
 use raftor::GrainKey;
 use raftor::MemoryNetwork;
+use raftor::MemoryStorage;
 use raftor::Node;
 use raftor::NodeId;
 use raftor::Uuid;
@@ -229,4 +230,31 @@ async fn stale_route_is_rejected_and_retried() {
 
     let counts: Vec<usize> = nodes.iter().map(Node::activation_count).collect();
     assert_eq!(counts, [0, 0, 1], "the call ran on the new owner only");
+}
+
+/// A node whose table is out of date and still names it the owner, under the Epoch before
+/// a Handoff, cannot overwrite what the new owner wrote: its activation loads the new
+/// owner's record but writes under its old Epoch, which storage refuses (E5, AC-9).
+#[tokio::test(start_paused = true)]
+async fn stale_owner_cannot_overwrite_the_new_owner() {
+    let account = id::<Account>(7);
+    let storage = Arc::new(MemoryStorage::new());
+    let network = MemoryNetwork::new();
+    let build = |node_id: u64, state: ControlState| {
+        let view: Arc<dyn ControlView> = view(state);
+        node()
+            .storage(storage.clone())
+            .cluster(NodeId(node_id), view, &network)
+            .grain::<Account>()
+            .build()
+    };
+    let stale = build(1, state(&[]));
+    let owner = build(2, state(&[(account, 2)]));
+
+    let at_owner: AccountRef = owner.get(7);
+    assert_eq!(at_owner.deposit(5).await, Ok(5));
+
+    let at_stale: AccountRef = stale.get(7);
+    assert_eq!(at_stale.deposit(5).await, Err(CallError::Poisoned));
+    assert_eq!(at_owner.balance().await, Ok(5));
 }

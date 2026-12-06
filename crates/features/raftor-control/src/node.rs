@@ -247,4 +247,31 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
             }
         })
     }
+
+    fn begin_handoff(&self, shard: u64, to: NodeId) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            match self
+                .propose(Command::BeginHandoff { shard, to }, None)
+                .await?
+            {
+                Ok(()) => Ok(()),
+                Err(_) => Err(io::Error::other("not the leader, cannot begin a Handoff")),
+            }
+        })
+    }
+
+    fn complete_handoff(&self, shard: u64) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            let command = Command::CompleteHandoff { shard };
+            match self
+                .propose(command, Some(&Rejection::NoHandoff(shard)))
+                .await?
+            {
+                Ok(()) => Ok(()),
+                Err(_) => Err(io::Error::other(
+                    "not the leader, cannot complete a Handoff",
+                )),
+            }
+        })
+    }
 }

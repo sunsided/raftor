@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
+use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Remote;
@@ -15,8 +16,8 @@ use raftor_domain::remote::Transport;
 use crate::Route;
 use crate::Router;
 
-/// Sends each call to the Shard Owner of its grain, as this node's [`Router`] sees it, and
-/// retries once on a stale route.
+/// Sends each call to the Shard Owner of its grain, as this node's [`Router`] sees it,
+/// retries once on a stale route, and waits out a Handoff.
 pub struct Outbound {
     /// Resolves grains to their owners.
     router: Router,
@@ -40,38 +41,69 @@ impl Outbound {
 
 impl Remote for Outbound {
     /// Before bootstrap no grain has an owner, and no node may activate it: such a grain
-    /// counts as remote, so that [`Remote::call`] answers [`CallError::Unavailable`].
+    /// counts as remote, so that [`Remote::call`] answers [`CallError::Unavailable`]. A
+    /// grain whose shard this node is handing off counts as remote too, so its calls wait
+    /// for the Handoff like everyone else's instead of running here.
     fn is_remote(&self, grain: &GrainId) -> bool {
         self.router
             .route(grain)
-            .is_none_or(|route| route.owner != self.local)
+            .is_none_or(|route| route.owner != self.local || route.moving_to.is_some())
     }
 
-    /// Send `call` along the current route. On [`Response::Stale`], wait until this node
-    /// has applied the receiver's table version and send once more along the route read
-    /// then; a second rejection is [`CallError::Unavailable`]. The wait has no bound of its
-    /// own: the caller's deadline cancels it.
+    fn epoch(&self, grain: &GrainId) -> Epoch {
+        self.router
+            .route(grain)
+            .map_or(Epoch::ZERO, |route| route.epoch)
+    }
+
+    /// Send `call` along the current route.
+    ///
+    /// - On [`Response::Stale`], wait until this node has applied the receiver's table
+    ///   version and send again along the route read then; a second stale answer is
+    ///   [`CallError::Unavailable`].
+    /// - On [`Response::Moving`], or when this node's own table shows the shard moving, wait
+    ///   for this node's next table and try again, as often as it takes.
+    ///
+    /// The waits have no bound of their own: the caller's deadline cancels them.
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let (router, transport) = (self.router.clone(), Arc::clone(&self.transport));
 
         Box::pin(async move {
-            let route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
-            let table_version = match send(transport.as_ref(), route, call.clone()).await? {
-                Response::Reply(reply) => return Ok(reply),
-                Response::Stale { table_version } => table_version,
-            };
+            let mut route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
+            let mut retried = false;
+            loop {
+                if route.moving_to.is_some() {
+                    route = next_table(&router, &call.grain, route).await?;
+                    continue;
+                }
 
-            tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
-            let route = router
-                .refresh(&call.grain, table_version)
-                .await
-                .ok_or(CallError::Unavailable)?;
-            match send(transport.as_ref(), route, call).await? {
-                Response::Reply(reply) => Ok(reply),
-                Response::Stale { .. } => Err(CallError::Unavailable),
+                match send(transport.as_ref(), route, call.clone()).await? {
+                    Response::Reply(reply) => return Ok(reply),
+                    Response::Moving { to } => {
+                        tracing::debug!(grain = %call.grain, ?to, "shard moving, waiting");
+                        route = next_table(&router, &call.grain, route).await?;
+                    }
+                    Response::Stale { .. } if retried => return Err(CallError::Unavailable),
+                    Response::Stale { table_version } => {
+                        tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
+                        retried = true;
+                        route = router
+                            .refresh(&call.grain, table_version)
+                            .await
+                            .ok_or(CallError::Unavailable)?;
+                    }
+                }
             }
         })
     }
+}
+
+/// The route to `grain` once this node has applied a table newer than `route`'s.
+async fn next_table(router: &Router, grain: &GrainId, route: Route) -> Result<Route, CallError> {
+    router
+        .refresh(grain, route.table_version.saturating_add(1))
+        .await
+        .ok_or(CallError::Unavailable)
 }
 
 /// Send `call` to the owner `route` names, stamped with that route.

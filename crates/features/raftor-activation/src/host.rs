@@ -11,6 +11,7 @@ use std::time::Duration;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
+use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
@@ -78,6 +79,9 @@ trait ErasedArena: Send + Sync {
 
     /// Run `call`, which another node sent, and encode its reply.
     fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>>;
+
+    /// Deactivate the grains `moved` names; see [`Arena::retire`].
+    fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize;
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
@@ -104,6 +108,10 @@ impl<G: Grain> ErasedArena for Arena<G> {
         } else {
             Arena::unfence(self);
         }
+    }
+
+    fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
+        Arena::retire(self, moved)
     }
 
     /// The call runs under the shorter of the caller's remaining time and this host's call
@@ -358,6 +366,28 @@ impl Host {
         for arena in self.arenas.values() {
             arena.fence(fenced);
         }
+    }
+
+    /// Deactivate the activations of grains this node no longer serves, as its [`Remote`]
+    /// says: idle ones at once, the others once their queued calls have run. Call it
+    /// whenever the routes change, such as when a Handoff of a shard begins. Does nothing
+    /// on a host without a [`Remote`].
+    pub fn retire_moved(&self) {
+        let Some(remote) = &self.remote else { return };
+        let moved = |grain: &GrainId| remote.is_remote(grain);
+
+        let deactivated: usize = self.arenas.values().map(|arena| arena.retire(&moved)).sum();
+        if deactivated > 0 {
+            tracing::debug!(deactivated, "retired activations of moved grains");
+        }
+    }
+
+    /// The Epoch this node writes `grain`'s state under: its shard's, as the [`Remote`]
+    /// sees it when the grain activates; [`Epoch::ZERO`] on a host without one.
+    pub(crate) fn epoch(&self, grain: &GrainId) -> Epoch {
+        self.remote
+            .as_ref()
+            .map_or(Epoch::ZERO, |remote| remote.epoch(grain))
     }
 
     /// How many activations exist across all grain types.

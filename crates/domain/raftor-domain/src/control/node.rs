@@ -68,6 +68,24 @@ pub trait ControlNode: ControlView {
     ///
     /// Fails when this node does not lead or the command is rejected.
     fn declare_dead(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>>;
+
+    /// Commit the start of a Handoff of the shard starting at `shard` to node `to`: its
+    /// owner refuses new calls to it from then on (ADR 0010).
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or the command is rejected, such as when the
+    /// shard is already moving.
+    fn begin_handoff(&self, shard: u64, to: NodeId) -> BoxFuture<'_, io::Result<()>>;
+
+    /// Commit the end of the Handoff of the shard starting at `shard`: its target owns it
+    /// under a new Epoch. Ending a Handoff that already ended succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node does not lead or the command is rejected, such as when the
+    /// target has died.
+    fn complete_handoff(&self, shard: u64) -> BoxFuture<'_, io::Result<()>>;
 }
 
 /// The Raft group as its leader sees it.
