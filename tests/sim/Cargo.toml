@@ -14,6 +14,7 @@ openraft = { workspace = true, features = ["serde", "type-alias"] }
 openraft-rt = "0.10.2"
 openraft-rt-tokio = "0.10.2"
 raftor.workspace = true
+raftor-balancing.workspace = true
 raftor-control.workspace = true
 raftor-handoff.workspace = true
 raftor-domain.workspace = true

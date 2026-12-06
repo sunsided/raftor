@@ -93,6 +93,10 @@ struct Grains {
     network: MemoryNetwork,
     /// Where they keep Grain State, as a shared database would.
     storage: Arc<MemoryStorage>,
+    /// How long a Handoff drains before the leader completes it.
+    drain: Duration,
+    /// How often the leader moves a shard to even out shard counts; `None` never does.
+    balance: Option<Duration>,
 }
 
 impl Formation {
@@ -150,6 +154,8 @@ impl Formation {
         let grains = Grains {
             network: MemoryNetwork::new(),
             storage: Arc::new(MemoryStorage::new()),
+            drain: DRAIN,
+            balance: None,
         };
         Self {
             grains: Some(grains),
@@ -162,6 +168,21 @@ impl Formation {
     #[must_use]
     pub fn maintaining(mut self) -> Self {
         self.maintained = true;
+        self
+    }
+
+    /// This formation, made [`Formation::with_grains`], with Handoffs draining for `drain`
+    /// instead of [`DRAIN`] and the leader balancing shard counts, starting a Handoff at
+    /// most every `pace`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a formation without grains.
+    #[must_use]
+    pub fn balancing(mut self, drain: Duration, pace: Duration) -> Self {
+        let grains = self.grains.as_mut().expect("a formation with grains");
+        grains.drain = drain;
+        grains.balance = Some(pace);
         self
     }
 
@@ -351,8 +372,14 @@ impl HostStart {
                 .build();
             self.report(|members| members.grain_nodes.insert(self.name.clone(), grains));
 
-            let (node, runtime) = (node.clone(), runtime.clone());
-            tokio::spawn(async move { raftor_handoff::run(&*node, &*runtime, DRAIN).await });
+            let (handoffs, runtime_ref, drain) = (node.clone(), runtime.clone(), shared.drain);
+            tokio::spawn(
+                async move { raftor_handoff::run(&*handoffs, &*runtime_ref, drain).await },
+            );
+            if let Some(pace) = shared.balance {
+                let (node, runtime) = (node.clone(), runtime.clone());
+                tokio::spawn(async move { raftor_balancing::run(&*node, &*runtime, pace).await });
+            }
         }
 
         if self.maintained {

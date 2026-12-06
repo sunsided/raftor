@@ -133,3 +133,11 @@ runs out are reassigned through the crash path.
   - A follower still in the joint configuration that added the other voters needs the
     founder for a quorum. If the founder crashes then, no leader can be elected. This is
     how Raft's joint consensus works; the simulation found it.
+- 2026-12-06: Balancing as built (`raftor_balancing::run`).
+  - While its node leads, it checks every `pace` for a move. A move takes the last shard
+    of the active node owning the most and begins its Handoff to the active node owning
+    the fewest.
+  - It starts nothing while any Handoff is in flight. That is the one-at-a-time rule, and
+    together with `pace` the rate limit.
+  - It stops once the counts differ by at most one. Ties go to the lower node id.
+  - It moves nothing while a dead node still owns shards: the crash path goes first.
