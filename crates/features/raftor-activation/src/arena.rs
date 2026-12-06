@@ -136,6 +136,9 @@ struct Inner<G: Grain> {
     failures: HashMap<GrainId, Failures<Instant>>,
     /// The generation the next activation gets.
     next_generation: u64,
+    /// Whether the node lost its Lease: no call is admitted, and every activation goes as
+    /// soon as it is idle.
+    fenced: bool,
 }
 
 /// The activations of grain type `G` on one host.
@@ -169,6 +172,7 @@ impl<G: Grain> Arena<G> {
                 entries: HashMap::new(),
                 failures: HashMap::new(),
                 next_generation: 0,
+                fenced: false,
             }),
         }
     }
@@ -221,6 +225,10 @@ impl<G: Grain> Arena<G> {
         }
 
         let mut inner = lock(&self.inner);
+        if inner.fenced {
+            return Err(CallError::Unavailable);
+        }
+
         if inner
             .failures
             .get(&id)
@@ -325,6 +333,10 @@ impl<G: Grain> Arena<G> {
     /// Returns `false` when the timer is gone and its loop should end.
     fn fire_timer(self: &Arc<Self>, id: &GrainId, generation: u64, name: &'static str) -> bool {
         let mut inner = lock(&self.inner);
+        if inner.fenced {
+            return false;
+        }
+
         let Some(entry) = inner.entries.get_mut(id) else {
             return false;
         };
@@ -348,6 +360,32 @@ impl<G: Grain> Arena<G> {
         });
 
         before.saturating_sub(inner.entries.len())
+    }
+
+    /// Stop serving: refuse new calls and timers with [`CallError::Unavailable`], answer
+    /// every queued call with it, and deactivate every idle activation. Running turns
+    /// finish; their activations go once they are idle. Returns how many were deactivated
+    /// at once.
+    pub(crate) fn fence(&self) -> usize {
+        let mut inner = lock(&self.inner);
+        inner.fenced = true;
+        for entry in inner.entries.values_mut() {
+            for envelope in entry.queue.drain(..) {
+                if let Envelope::Call { request, .. } = envelope {
+                    G::fail(request, CallError::Unavailable);
+                }
+            }
+        }
+
+        let before = inner.entries.len();
+        inner.entries.retain(|_, entry| !entry.is_quiet());
+
+        before.saturating_sub(inner.entries.len())
+    }
+
+    /// Serve again after [`Arena::fence`].
+    pub(crate) fn unfence(&self) {
+        lock(&self.inner).fenced = false;
     }
 
     /// How many activations exist, parked or running.
@@ -387,12 +425,18 @@ impl<G: Grain> Arena<G> {
     pub(crate) fn next(&self, id: &GrainId, body: &mut Option<Arc<Body<G>>>) -> Next<G> {
         let now = self.runtime.read();
         let mut inner = lock(&self.inner);
+        let fenced = inner.fenced;
         let entry = inner
             .entries
             .get_mut(id)
             .expect("a task runs only for an entry");
         drop_ended_calls(entry, now);
         let Some(head) = entry.queue.front() else {
+            if fenced {
+                inner.entries.remove(id);
+                return Next::Parked;
+            }
+
             entry.body = body.take();
             entry.scheduled = false;
             return Next::Parked;

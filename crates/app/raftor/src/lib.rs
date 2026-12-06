@@ -102,6 +102,7 @@ pub use raftor_domain::StorageError;
 pub use raftor_domain::Uuid;
 pub use raftor_domain::control::ControlView;
 pub use raftor_domain::control::NodeId;
+pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
@@ -178,6 +179,8 @@ pub struct NodeBuilder {
     grains: Vec<Registration>,
     /// This node's place in a cluster; `None` for a node on its own.
     cluster: Option<Cluster>,
+    /// The node's Lease; `None` serves always.
+    lease: Option<Arc<dyn Lease>>,
 }
 
 /// A node's place in a cluster.
@@ -242,6 +245,19 @@ impl NodeBuilder {
         self
     }
 
+    /// Serve only while `lease` is held (ADR 0004). While it is lost, calls fail with
+    /// [`CallError::Unavailable`] and every activation is deactivated once idle.
+    ///
+    /// Stored grains behind the output gate stay single-activation whatever the timing:
+    /// their writes are fenced by Epoch. Volatile grains and `unconfirmed` grains have no
+    /// write to fence, so for them the lease is the only guard, and it assumes bounded clock
+    /// drift and process pauses.
+    #[must_use]
+    pub fn lease(mut self, lease: Arc<dyn Lease>) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
     /// Register grain type `G` (ADR 0008: explicit registration, no global registry).
     #[must_use]
     pub fn grain<G: Grain>(mut self) -> Self {
@@ -263,6 +279,9 @@ impl NodeBuilder {
             .storage
             .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
         let mut builder = HostBuilder::new(runtime.clone(), storage).config(self.config);
+        if let Some(lease) = self.lease {
+            builder = builder.lease(lease);
+        }
         let mut inbound = None;
         if let Some(cluster) = &self.cluster {
             let router = Router::new(Arc::clone(&cluster.view));

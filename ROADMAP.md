@@ -12,7 +12,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
 | `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
-| `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features |
+| `raftor-control` | openraft state machine over the control-plane state (commands, rejections, postcard snapshots saved next to the log); `ControlView` for other features; `RaftLease`, the node Lease renewed by contact with the leader |
 | `raftor-membership` | Node id kept in the data directory; `Discovery` with static-list and DNS providers; `join_or_bootstrap` at startup; `maintain` on the leader: voter count and dead nodes |
 | `raftor-routing` | `Router`: a grain's Shard Owner, Epoch and table version from the committed control state; `refresh` waits for a newer version; `Outbound` sends calls for grains owned elsewhere to their owner and retries a stale route once; `Inbound` admits only requests routed by the current table |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
@@ -94,9 +94,12 @@ iceoryx2 is deferred (ADR 0014).
    replies are serialized with `raftor-codec` already here (done: generated
    `encode_call`/`call_encoded`, `Node::call_encoded`; enums derive codec values), so the
    TCP transport (step 6) only swaps the pipe; a stale-route rejection stays internal and
-   surfaces as `CallError::Unavailable` if the one retry also fails. Leases, with their
-   period and drift bound fixed against the Raft election timeout (ADR 0004 amendment),
-   and with crash reassignment waiting for lease expiry (ADR 0010 amendment).
+   surfaces as `CallError::Unavailable` if the one retry also fails. ~~Leases, with their
+   period and drift bound fixed against the Raft election timeout (ADR 0004 amendment)~~
+   (done: `RaftLease` in `raftor-control`, `HostBuilder::lease` fences the host while the
+   lease is lost; `L` = 2 s, `D` = 3 s), and with crash reassignment waiting for lease
+   expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
+   shards yet).
 5. **Fencing and Handoff** (ADRs 0003, 0004): epoch-conditional writes, graceful and crash
    Handoff, split by admin command, count-based balancing (`raftor-balancing`), drain on
    SIGTERM.
