@@ -36,8 +36,11 @@ impl Shard {
         self.owner == node || self.moving_to == Some(node)
     }
 
-    /// Shrink to the lower half of the range under `epoch` and return the upper half, with
-    /// the same owner and epoch. `None`, changing nothing, for a range of one hash.
+    /// Split the shard in two and return the upper half.
+    ///
+    /// The shard keeps the lower half of its range. Its epoch becomes `epoch`. The upper half
+    /// has the same owner and also has `epoch`. A range of one hash cannot split: the method
+    /// then returns `None` and changes nothing.
     pub(crate) fn split(&mut self, epoch: Epoch) -> Option<Self> {
         let mid = self.first.midpoint(self.last);
         let upper_first = mid.checked_add(1).filter(|&first| first <= self.last)?;

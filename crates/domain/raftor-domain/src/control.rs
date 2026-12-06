@@ -11,7 +11,7 @@
 //!
 //! ```mermaid
 //! stateDiagram-v2
-//!     [*] --> Owned: Bootstrap or Split
+//!     [*] --> Owned: Bootstrap
 //!     Owned --> Moving: BeginHandoff
 //!     Moving --> Owned: CompleteHandoff (new owner, new epoch)
 //!     Owned --> Owned: Assign or Split (new epoch)
@@ -65,8 +65,9 @@ pub struct ControlState {
     cluster: Option<(Uuid, Settings)>,
     /// Every member node.
     members: BTreeMap<NodeId, Status>,
-    /// Every shard, by the first hash it covers. Once bootstrapped, the shards tile the hash
-    /// space `0..=u64::MAX` without gaps or overlaps.
+    /// Every shard, by the first hash it covers. Only `apply` changes it: bootstrap creates
+    /// shards that tile the hash space `0..=u64::MAX`, and splits keep the tiling, without
+    /// gaps or overlaps.
     shards: BTreeMap<u64, Shard>,
 }
 
@@ -80,7 +81,8 @@ impl ControlState {
     /// # Errors
     ///
     /// [`Rejection::IndexNotIncreasing`] if `index` is not above the last applied index;
-    /// otherwise the reason `command` does not fit the current state.
+    /// [`Rejection::NotBootstrapped`] for any command but [`Command::Bootstrap`] before
+    /// bootstrap; otherwise the reason `command` does not fit the current state.
     pub fn apply(&mut self, index: u64, command: Command) -> Result<(), Rejection> {
         if index <= self.last_applied {
             return Err(Rejection::IndexNotIncreasing {
@@ -90,6 +92,10 @@ impl ControlState {
         }
 
         self.last_applied = index;
+        if !matches!(command, Command::Bootstrap { .. }) {
+            self.require_bootstrapped()?;
+        }
+
         let epoch = Epoch(index);
         match command {
             Command::Bootstrap {
@@ -190,7 +196,6 @@ impl ControlState {
 
     /// Add `node` as an active member.
     fn join(&mut self, node: NodeId) -> Result<(), Rejection> {
-        self.require_bootstrapped()?;
         if self.members.contains_key(&node) {
             return Err(Rejection::AlreadyMember(node));
         }
@@ -242,7 +247,8 @@ impl ControlState {
         }
 
         let upper = shard.split(epoch).ok_or(Rejection::TooSmall(first))?;
-        self.shards.insert(upper.first, upper);
+        let replaced = self.shards.insert(upper.first, upper);
+        debug_assert!(replaced.is_none(), "split halves overlap another shard");
 
         Ok(())
     }

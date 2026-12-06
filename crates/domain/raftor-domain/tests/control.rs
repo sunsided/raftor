@@ -365,9 +365,16 @@ mod control {
             node: FOUNDER,
             settings: Settings { voters: 4 },
         };
+        let mut fresh = ControlState::default();
+        assert_eq!(fresh.apply(1, even), Err(Rejection::EvenVoterCount(4)));
         assert_eq!(
-            ControlState::default().apply(1, even),
-            Err(Rejection::EvenVoterCount(4))
+            fresh.cluster_id(),
+            None,
+            "a rejected bootstrap sets nothing"
+        );
+        assert_eq!(
+            fresh.apply(2, Command::Split { shard: 0 }),
+            Err(Rejection::NotBootstrapped)
         );
     }
 

@@ -10,7 +10,7 @@ description = "Raftor's domain rules: ids, call errors, turn and gate rules, the
 publish = false
 
 [dependencies]
-serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["serde"] }
 xxhash-rust.workspace = true
 
