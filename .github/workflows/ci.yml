@@ -68,7 +68,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   style:
-    name: style (separators, README links, typos, mermaid)
+    name: style (separators, README links, typos, review index, mermaid)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,6 +82,8 @@ jobs:
         run: "! grep -rnoE --include='README.md' --exclude-dir=target --exclude-dir=.git --exclude-dir=review '(\\]\\(|src=\")[^)\"]*' . | grep -vE ':(\\]\\(|src=\")(https?://|#|mailto:)'"
       - name: Typos
         uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+      - name: Review index is current
+        run: python3 scripts/review-index.py --check
       - name: Mermaid diagrams render
         run: python3 scripts/lint-mermaid.py
         env:

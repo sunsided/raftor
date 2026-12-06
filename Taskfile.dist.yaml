@@ -85,6 +85,7 @@ tasks:
       - task: lint:readme
       - task: lint:typos
       - task: lint:mermaid
+      - task: lint:review
       - task: lint:actions
 
   lint:clippy:
@@ -133,6 +134,16 @@ tasks:
     cmds:
       # Set MMDC to override the mermaid-cli command.
       - python3 scripts/lint-mermaid.py
+
+  lint:review:
+    desc: Check that docs/review/ index and generated Copilot instructions are current
+    cmds:
+      - python3 scripts/review-index.py --check
+
+  review:index:
+    desc: Regenerate docs/review/README.md and .github/instructions/ from the review topics
+    cmds:
+      - python3 scripts/review-index.py
 
   lint:branch:
     desc: Check the branch name against the branching model (BRANCH=..., default current)
