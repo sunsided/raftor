@@ -79,12 +79,12 @@ runs out are reassigned through the crash path.
 - 2026-12-06: Bootstrap and join as built. `raftor-membership` drives startup through
   `raftor_domain::control::ControlNode`, which `raftor-control` implements over openraft
   (`RaftControlNode`), and through a `PeerClient` that asks peers for their Cluster Id and
-  to admit the node. A node that holds a Raft log entry is already a member and does
-  nothing. Otherwise it joins through the first peer that reports a Cluster Id and admits
-  it; a follower answers with the leader's address, and the node asks the leader. The
-  leader commits `Join`, then adds the node as a learner, in that order: once the learner
-  holds a log entry it stops asking, so the `Join` must already be committed. Both steps
-  are idempotent, so a node that crashed between them completes them by asking again.
+  to admit the node. A node first applies its committed log; if the control state then
+  lists it, it is a member and does nothing. Otherwise it joins through the first peer that
+  reports a Cluster Id and admits it; a follower answers with the leader's address, and
+  the node asks the leader. The leader commits `Join`, then adds the node as a learner.
+  Both steps are idempotent, so a node that crashed before its `Join` or `Bootstrap` was
+  applied asks again and completes them.
   Only the designated node founds a cluster, as its only voter, and only if no peer
   reports one; every other node retries with backoff (100 ms doubling to 5 s), forever.
   Raft nodes carry their address (`BasicNode`), so a joined node is reachable without a

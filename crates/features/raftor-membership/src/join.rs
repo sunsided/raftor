@@ -1,4 +1,4 @@
-//! Joining a cluster through Discovery, or founding one (ADR 0010).
+//! Join a cluster through Discovery, or found one (ADR 0010).
 //!
 //! [`join_or_bootstrap`] runs once when a node starts:
 //!
@@ -124,7 +124,7 @@ async fn attempt(
         }
     }
 
-    // A cluster exists even if none of its nodes admitted this one: never found a second.
+    // The bootstrap node founds only in a round where no peer reported a cluster.
     let Some(settings) = startup.bootstrap.filter(|_| !cluster_seen) else {
         return Ok(false);
     };

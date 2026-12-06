@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use openraft::BasicNode;
 use openraft::Raft;
+use openraft::async_runtime::WatchReceiver as _;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use raftor_domain::BoxFuture;
@@ -75,6 +76,19 @@ impl<C: ControlConfig> RaftControlNode<C> {
         Ok(())
     }
 
+    /// Wait until the state machine has applied every entry this node knows to be committed,
+    /// as a restarted node replays its log.
+    async fn apply_committed(&self) -> io::Result<()> {
+        let committed = self.raft.metrics().borrow_watched().local_committed.clone();
+        self.raft
+            .wait(None)
+            .applied_index_at_least(committed.map(|log| log.index), "replay the committed log")
+            .await
+            .map_err(io::Error::other)?;
+
+        Ok(())
+    }
+
     /// Commit `command`; `repeat` is the rejection a repeat of an already committed command
     /// gets, which counts as success. `Err(NotLeader)` when this node does not lead.
     async fn propose(
@@ -115,7 +129,18 @@ impl<C: ControlConfig> ControlView for RaftControlNode<C> {
 
 impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
     fn is_member(&self) -> BoxFuture<'_, io::Result<bool>> {
-        Box::pin(async move { self.raft.is_initialized().await.map_err(io::Error::other) })
+        Box::pin(async move {
+            if !self.raft.is_initialized().await.map_err(io::Error::other)? {
+                return Ok(false);
+            }
+
+            self.apply_committed().await?;
+
+            Ok(self
+                .current()
+                .members()
+                .any(|(member, _)| member == self.id))
+        })
     }
 
     fn found(
@@ -145,8 +170,7 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
     }
 
     fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>> {
-        // Join before the learner: once the node holds a log entry it counts as a member
-        // (`is_member`) and stops asking, so the Join must already be committed by then.
+        // Join before the learner: the learner then receives a log that holds its Join.
         Box::pin(async move {
             let join = Command::Join { node };
             if let Err(not_leader) = self.propose(join, &Rejection::AlreadyMember(node)).await? {

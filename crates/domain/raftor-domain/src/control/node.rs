@@ -16,8 +16,9 @@ use crate::control::Settings;
 /// Implemented over openraft by `raftor-control`; used by `raftor-membership`, which may not
 /// depend on it (ADR 0011).
 pub trait ControlNode: ControlView {
-    /// Whether this node already belongs to a cluster: its Raft log holds an entry, which a
-    /// founder writes on bootstrap and a joiner receives once it is a learner.
+    /// Whether this node already belongs to a cluster: once it has applied its committed log,
+    /// the control state lists it. A founder that crashed before its bootstrap committed, or
+    /// a joiner whose join is not yet applied here, is not a member and asks again.
     ///
     /// # Errors
     ///
@@ -40,7 +41,7 @@ pub trait ControlNode: ControlView {
 
     /// Commit the join of `node`, reachable at `addr`, then add it as a learner. Only the
     /// leader admits; others answer [`Admission::NotLeader`]. Admitting a member again
-    /// succeeds, so a node that crashed between the two steps completes them by asking again.
+    /// succeeds, so a node that asks again completes whatever an earlier attempt left undone.
     ///
     /// # Errors
     ///
