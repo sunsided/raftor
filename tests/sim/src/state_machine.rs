@@ -60,11 +60,19 @@ pub struct KvStateMachine {
 
 impl KvStateMachine {
     /// Each client's latest status.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while it held the state.
     pub fn client_status(&self) -> BTreeMap<String, String> {
         self.data.lock().unwrap().client_status.clone()
     }
 
     /// The last log id applied, if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while it held the state.
     pub fn last_applied(&self) -> Option<LogIdOf<TypeConfig>> {
         self.data.lock().unwrap().last_applied_log
     }
@@ -86,6 +94,10 @@ impl KvStateMachine {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's traits are async, while this state machine is in memory"
+)]
 impl RaftSnapshotBuilder<TypeConfig> for Arc<KvStateMachine> {
     type SnapshotData = Cursor<Vec<u8>>;
 
@@ -114,6 +126,10 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<KvStateMachine> {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "openraft's traits are async, while this state machine is in memory"
+)]
 impl RaftStateMachine<TypeConfig> for Arc<KvStateMachine> {
     type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = Self;
