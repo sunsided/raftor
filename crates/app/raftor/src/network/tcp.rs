@@ -1,7 +1,8 @@
-//! [`TcpNetwork`]: grain calls between processes over TCP (ADR 0009).
+//! [`TcpNetwork`]: grain calls and the control plane between processes over TCP (ADR 0009).
 //!
 //! Each connection is protected by the node's [`Security`] mode, then opens with the
-//! handshake, then carries pipelined calls ([`raftor_transport`]):
+//! handshake, then carries either pipelined grain calls ([`raftor_transport`]) or the
+//! control plane's RPCs ([`crate::RaftNetwork`], membership):
 //!
 //! ```mermaid
 //! sequenceDiagram
@@ -9,13 +10,17 @@
 //!     participant O as Owner node
 //!     C->>O: TCP connect
 //!     C->>O: TLS (mutual) unless mesh or insecure_dev
-//!     C->>O: Hello (grain traffic)
+//!     C->>O: Hello (grain or cluster traffic)
 //!     O-->>C: Hello
 //!     Note over C: checks the owner's node id
 //!     C->>O: Call (pipelined, many in flight)
 //!     O-->>C: Answer
 //! ```
 
+mod membership;
+mod setup;
+
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -25,14 +30,14 @@ use std::sync::PoisonError;
 use std::sync::Weak;
 use std::time::Duration;
 
-use openraft::Raft;
 use raftor_activation::Host;
-use raftor_activation::wire::encode_failure;
 use raftor_control::ControlConfig;
-use raftor_control::ControlStateMachine;
+use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
+use raftor_domain::GrainTypeId;
 use raftor_domain::Uuid;
+use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
@@ -41,9 +46,7 @@ use raftor_routing::Inbound;
 use raftor_rt::Runtime as _;
 use raftor_rt::TokioRuntime;
 use raftor_rt::net::TcpListener;
-use raftor_rt::net::TcpStream;
 use raftor_transport::Client;
-use raftor_transport::Handler;
 use raftor_transport::Hello;
 use raftor_transport::PROTOCOL;
 use raftor_transport::TrafficKind;
@@ -52,12 +55,7 @@ use raftor_transport::security::Stream;
 use tokio::sync::watch;
 
 use crate::network::raft::Dial;
-use crate::network::raft::serve_raft;
-use crate::network::receive;
-
-/// How long a new connection may take to connect, protect and introduce itself, in either
-/// direction. A peer that stalls past it is dropped, so it cannot hold a task forever.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::network::raft::serve_control;
 
 /// The first pause after a failed accept.
 const ACCEPT_PAUSE_MIN: Duration = Duration::from_millis(10);
@@ -65,16 +63,12 @@ const ACCEPT_PAUSE_MIN: Duration = Duration::from_millis(10);
 /// The longest pause between failed accepts.
 const ACCEPT_PAUSE_MAX: Duration = Duration::from_secs(1);
 
-/// Where another node listens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
-    /// Its address, as `host:port`.
-    pub address: String,
-    /// The name its TLS certificate carries; unused without TLS.
-    pub name: String,
-}
+/// Where node `id` listens (`host:port`), if this node knows; the host part is also the
+/// name its TLS certificate must carry. A running cluster answers from its Raft
+/// membership.
+pub type AddressBook = Arc<dyn Fn(NodeId) -> Option<String> + Send + Sync>;
 
-/// Grain calls between nodes over TCP.
+/// Grain calls and control-plane RPCs between nodes over TCP.
 ///
 /// Calls to a node go over one connection, opened on the first call and kept; one that
 /// ended is replaced on the next call. A node serves calls with [`TcpNetwork::serve`].
@@ -82,6 +76,11 @@ pub struct Peer {
 /// Unlike on [`MemoryNetwork`](crate::MemoryNetwork), a caller that stops waiting does
 /// not cancel the turn on the other node: the call runs there to its end, and its answer
 /// is dropped.
+///
+/// The node states the Cluster Id of its control view in every handshake, or none while
+/// it belongs to no cluster yet (ADR 0009). Such a fresh node reaches members only for
+/// cluster traffic, and of the control plane's RPCs it may only ask for the Cluster Id
+/// and to join.
 #[derive(Clone)]
 pub struct TcpNetwork {
     /// What the clones share.
@@ -90,36 +89,28 @@ pub struct TcpNetwork {
 
 /// The state of a [`TcpNetwork`].
 struct Shared {
-    /// The cluster's id, which every peer must share.
-    cluster: Uuid,
     /// How connections are protected.
     security: Security,
-    /// Where each other node listens.
-    peers: HashMap<NodeId, Peer>,
+    /// Where the other nodes listen.
+    addresses: AddressBook,
     /// The connection to each node, once opened; each behind its own lock, so a slow
     /// connect to one node does not hold up calls to the others. Calls to the same node
     /// wait for its connect, so one connect runs per node at a time; an unreachable node
-    /// holds them up to [`SETUP_TIMEOUT`], within their own call timeouts.
+    /// holds them up to the setup timeout, within their own call timeouts.
     clients: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Option<Client>>>>>,
     /// The node this network serves, once it is built.
     local: OnceLock<Local>,
-    /// Serves connections for cluster traffic, once Raft runs; without it they are refused.
+    /// Serves connections for cluster traffic, once the control plane runs; without it
+    /// they are refused.
     cluster_traffic: OnceLock<ClusterTraffic>,
     /// Runs the tasks of connections.
     runtime: TokioRuntime,
 }
 
-/// Serves one connection of cluster traffic, past its handshake, until it ends.
+/// Serves one connection of cluster traffic, past its handshake, until it ends. The flag
+/// says whether the peer is a member of a cluster, which decides the RPCs it may send.
 type ClusterTraffic =
-    Arc<dyn Fn(Box<dyn Stream>) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
-
-/// What an accepted connection carries, past its handshake.
-enum Accepted {
-    /// Grain calls, for the handler.
-    Grain(Box<dyn Stream>, Handler),
-    /// Raft RPCs, for the control plane.
-    Cluster(Box<dyn Stream>, ClusterTraffic),
-}
+    Arc<dyn Fn(Box<dyn Stream>, bool) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
 
 /// The node that serves calls arriving over a [`TcpNetwork`].
 struct Local {
@@ -129,19 +120,33 @@ struct Local {
     host: Weak<Host>,
     /// Its check of incoming routes.
     inbound: Inbound,
-    /// What it says about itself when a connection opens.
-    hello: Hello,
+    /// Its view of the control state, for the Cluster Id it states.
+    view: Arc<dyn ControlView>,
+    /// The grain types it registered.
+    grain_types: BTreeSet<GrainTypeId>,
+}
+
+impl Local {
+    /// What the node says about itself on a connection for `kind` traffic.
+    fn hello(&self, kind: TrafficKind) -> Hello {
+        Hello {
+            protocol: PROTOCOL,
+            cluster: self.view.current().cluster_id().unwrap_or_else(Uuid::nil),
+            node: self.id,
+            kind,
+            grain_types: self.grain_types.clone(),
+        }
+    }
 }
 
 impl TcpNetwork {
-    /// A network of the cluster `cluster`, whose other nodes listen at `peers`, with
-    /// connections protected by `security`.
+    /// A network whose other nodes listen where `addresses` says, with connections
+    /// protected by `security`.
     #[must_use]
-    pub fn new(cluster: Uuid, security: Security, peers: HashMap<NodeId, Peer>) -> Self {
+    pub fn new(security: Security, addresses: AddressBook) -> Self {
         let shared = Shared {
-            cluster,
             security,
-            peers,
+            addresses,
             clients: Mutex::default(),
             local: OnceLock::new(),
             cluster_traffic: OnceLock::new(),
@@ -151,6 +156,15 @@ impl TcpNetwork {
         Self {
             shared: Arc::new(shared),
         }
+    }
+
+    /// A network whose other nodes listen at the fixed `addresses`.
+    #[must_use]
+    pub fn with_addresses(security: Security, addresses: HashMap<NodeId, String>) -> Self {
+        Self::new(
+            security,
+            Arc::new(move |node| addresses.get(&node).cloned()),
+        )
     }
 
     /// Serve calls arriving on `listener` until the returned future is dropped, which
@@ -177,13 +191,14 @@ impl TcpNetwork {
         }
     }
 
-    /// Answer the Raft RPCs of connections that ask for cluster traffic with `raft`. Set
-    /// once; until then such connections are refused.
-    pub fn serve_raft<C: ControlConfig>(&self, raft: Raft<C, ControlStateMachine<C>>) {
-        let traffic: ClusterTraffic =
-            Arc::new(move |stream| Box::pin(serve_raft(stream, raft.clone())));
+    /// Answer cluster traffic with `control`: Raft's RPCs and membership's. Set once;
+    /// until then such connections are refused.
+    pub fn serve_control<C: ControlConfig>(&self, control: Arc<RaftControlNode<C>>) {
+        let traffic: ClusterTraffic = Arc::new(move |stream, member| {
+            Box::pin(serve_control(stream, Arc::clone(&control), member))
+        });
         if self.shared.cluster_traffic.set(traffic).is_err() {
-            tracing::warn!("a TCP network serves one Raft instance; ignored another");
+            tracing::warn!("a TCP network serves one control plane; ignored another");
         }
     }
 
@@ -196,28 +211,27 @@ impl TcpNetwork {
         Arc::new(move |target, address| {
             let shared = Arc::clone(&shared);
             Box::pin(async move {
-                let name = host_of(&address).to_owned();
-                let opening = shared.dial(NodeId(target), &address, &name, TrafficKind::Cluster);
+                let opening = shared.dial(Some(NodeId(target)), &address, TrafficKind::Cluster);
                 shared.within_setup(opening).await
             })
         })
     }
 
-    /// Serve calls for node `id` on `host`, admitting them with `inbound`. A node is
-    /// attached once, when it is built.
-    pub(crate) fn attach(&self, id: NodeId, host: &Arc<Host>, inbound: Inbound) {
-        let hello = Hello {
-            protocol: PROTOCOL,
-            cluster: self.shared.cluster,
-            node: id,
-            kind: TrafficKind::Grain,
-            grain_types: host.grain_types(),
-        };
+    /// Serve calls for node `id` on `host`, admitting them with `inbound`, and state the
+    /// Cluster Id that `view` holds. A node is attached once, when it is built.
+    pub(crate) fn attach(
+        &self,
+        id: NodeId,
+        host: &Arc<Host>,
+        inbound: Inbound,
+        view: Arc<dyn ControlView>,
+    ) {
         let local = Local {
             id,
             host: Arc::downgrade(host),
             inbound,
-            hello,
+            view,
+            grain_types: host.grain_types(),
         };
 
         if self.shared.local.set(local).is_err() {
@@ -287,151 +301,15 @@ impl Shared {
         Ok(client)
     }
 
-    /// Open a connection for grain calls to node `to`, at its address in `peers`.
+    /// Open a connection for grain calls to node `to`, at its address in the book.
     ///
     /// # Errors
     ///
-    /// As [`Shared::dial`]; also fails when `to` is not in `peers`.
+    /// As [`Shared::dial`]; also fails when the book has no address for `to`.
     async fn open(&self, to: NodeId) -> io::Result<Client> {
-        let peer = self
-            .peers
-            .get(&to)
-            .ok_or_else(|| refused("the node is unknown"))?;
-        let stream = self
-            .dial(to, &peer.address, &peer.name, TrafficKind::Grain)
-            .await?;
+        let address = (self.addresses)(to).ok_or_else(|| setup::refused("the node is unknown"))?;
+        let stream = self.dial(Some(to), &address, TrafficKind::Grain).await?;
 
         Ok(Client::new(stream, &self.runtime))
     }
-
-    /// Connect to node `to` at `address`, protect the stream for the TLS name `name`, and
-    /// run the handshake for `kind` traffic.
-    ///
-    /// # Errors
-    ///
-    /// Fails when this node is not built yet, `address` is unreachable, TLS fails, or the
-    /// handshake refuses the peer or names another node than `to`.
-    async fn dial(
-        &self,
-        to: NodeId,
-        address: &str,
-        name: &str,
-        kind: TrafficKind,
-    ) -> io::Result<Box<dyn Stream>> {
-        let local = self
-            .local
-            .get()
-            .ok_or_else(|| refused("this node is not built"))?;
-        let hello = Hello {
-            kind,
-            ..local.hello.clone()
-        };
-
-        let stream = TcpStream::connect(address).await?;
-        stream.set_nodelay(true)?;
-        let mut stream = self.security.connect(stream, name).await?;
-        let theirs = raftor_transport::initiate(&mut stream, &hello)
-            .await
-            .map_err(io::Error::other)?;
-        if theirs.node != to {
-            return Err(refused("the peer is another node than its address says"));
-        }
-
-        Ok(stream)
-    }
-
-    /// `setup`, or an error once [`SETUP_TIMEOUT`] passes first.
-    async fn within_setup<T>(&self, setup: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        tokio::select! {
-            result = setup => result,
-            () = self.runtime.sleep(SETUP_TIMEOUT) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the connection setup took too long",
-            )),
-        }
-    }
-
-    /// Protect `stream`, run the handshake as acceptor, then serve the calls on it until
-    /// the connection ends or `closed` says that the listener stopped.
-    async fn connection(self: Arc<Self>, stream: TcpStream, mut closed: watch::Receiver<()>) {
-        let served: BoxFuture<'_, io::Result<()>> =
-            match self.within_setup(self.accept(stream)).await {
-                Ok(Accepted::Grain(stream, handler)) => {
-                    Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
-                }
-                Ok(Accepted::Cluster(stream, traffic)) => traffic(stream),
-                Err(error) => {
-                    tracing::debug!(%error, "a connection was refused");
-                    return;
-                }
-            };
-
-        tokio::select! {
-            served = served => {
-                if let Err(error) = served {
-                    tracing::debug!(%error, "a connection failed");
-                }
-            }
-            _ = closed.changed() => tracing::debug!("the listener stopped; connection closed"),
-        }
-    }
-
-    /// Protect `stream` and run the handshake as acceptor; the stream and what serves the
-    /// traffic it asked for.
-    ///
-    /// # Errors
-    ///
-    /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
-    /// or the peer asks for cluster traffic while Raft is not served here.
-    async fn accept(&self, stream: TcpStream) -> io::Result<Accepted> {
-        let local = self
-            .local
-            .get()
-            .ok_or_else(|| refused("this node is not built"))?;
-        stream.set_nodelay(true)?;
-        let mut stream = self.security.accept(stream).await?;
-        let theirs = raftor_transport::accept(&mut stream, &local.hello)
-            .await
-            .map_err(io::Error::other)?;
-        match theirs.kind {
-            TrafficKind::Grain => Ok(Accepted::Grain(stream, handler(local))),
-            TrafficKind::Cluster => {
-                let traffic = self
-                    .cluster_traffic
-                    .get()
-                    .ok_or_else(|| refused("Raft is not served here"))?;
-                Ok(Accepted::Cluster(stream, Arc::clone(traffic)))
-            }
-        }
-    }
-}
-
-/// Runs each call arriving for `local` on its host, as [`receive`] does in memory.
-fn handler(local: &Local) -> Handler {
-    let (host, inbound, id) = (local.host.clone(), local.inbound.clone(), local.id);
-
-    Arc::new(move |request, _trace| {
-        let (host, inbound) = (host.upgrade(), inbound.clone());
-        Box::pin(async move {
-            let Some(host) = host else {
-                tracing::debug!(node = id.0, "a call arrived after the node stopped");
-                return Response::Reply(encode_failure(CallError::Unavailable));
-            };
-
-            receive(&host, &inbound, request).await
-        })
-    })
-}
-
-/// An error that refuses a connection for `reason`.
-fn refused(reason: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionRefused, reason)
-}
-
-/// The host part of `address`, `host:port` or `[v6]:port`.
-fn host_of(address: &str) -> &str {
-    let host = address
-        .rsplit_once(':')
-        .map_or(address, |(host, _port)| host);
-    host.trim_start_matches('[').trim_end_matches(']')
 }

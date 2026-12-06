@@ -10,8 +10,8 @@
 //!
 //! [`RaftNetwork`] opens one connection per target node through a [`Dial`], which protects
 //! it and runs the handshake for cluster traffic. Each RPC is one request frame and one
-//! reply frame; openraft sends them one at a time per connection. [`serve_raft`] answers
-//! them on the other side.
+//! reply frame; openraft sends them one at a time per connection. `serve_control` answers
+//! them on the other side, together with membership's RPCs.
 //!
 //! A request frame is the RPC's code byte followed by its postcard bytes; a reply frame is
 //! the postcard bytes of its result. A frame holds at most 16 MiB
@@ -52,7 +52,10 @@ use openraft::type_config::alias::SnapshotOf;
 use openraft::type_config::alias::VoteOf;
 use raftor_control::ControlConfig;
 use raftor_control::ControlStateMachine;
+use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
+use raftor_domain::control::ControlNode;
+use raftor_domain::control::NodeId;
 use raftor_transport::read_frame;
 use raftor_transport::security::Stream;
 use raftor_transport::write_frame;
@@ -69,13 +72,19 @@ pub type Dial =
 
 /// The RPC a request frame carries, as its first byte.
 #[derive(Clone, Copy, Debug)]
-enum RpcType {
+pub(crate) enum RpcType {
     /// Replicate log entries.
     AppendEntries,
     /// Request a vote.
     Vote,
     /// Install a full snapshot.
     InstallSnapshot,
+    /// Ask for the node's Cluster Id (membership).
+    ClusterId,
+    /// Ask the node to admit another one (membership).
+    Join,
+    /// Ask the node to drain another one, which is leaving (membership).
+    Drain,
 }
 
 impl RpcType {
@@ -85,6 +94,9 @@ impl RpcType {
             Self::AppendEntries => 1,
             Self::Vote => 2,
             Self::InstallSnapshot => 3,
+            Self::ClusterId => 4,
+            Self::Join => 5,
+            Self::Drain => 6,
         }
     }
 
@@ -94,8 +106,18 @@ impl RpcType {
             1 => Some(Self::AppendEntries),
             2 => Some(Self::Vote),
             3 => Some(Self::InstallSnapshot),
+            4 => Some(Self::ClusterId),
+            5 => Some(Self::Join),
+            6 => Some(Self::Drain),
             _ => None,
         }
+    }
+
+    /// Whether only a member of a cluster may send it. A fresh node may only ask for the
+    /// Cluster Id and to join: a wiped node keeps its id, and its vote request could carry
+    /// a higher term and depose the leader (ADR 0009).
+    fn needs_member(self) -> bool {
+        !matches!(self, Self::ClusterId | Self::Join)
     }
 }
 
@@ -231,11 +253,10 @@ impl<C: ControlConfig> RaftConnection<C> {
         ttl: Duration,
     ) -> Result<Resp, RPCError<C>>
     where
-        Req: Serialize,
+        Req: Serialize + Sync,
         Resp: DeserializeOwned,
     {
-        let payload = postcard::to_allocvec(req).map_err(|e| unreachable::<C>(&e))?;
-        let outcome = match C::timeout(ttl, self.send(kind, &payload)).await {
+        let outcome = match C::timeout(ttl, self.send(kind, req)).await {
             Ok(outcome) => outcome,
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -253,11 +274,11 @@ impl<C: ControlConfig> RaftConnection<C> {
         })
     }
 
-    /// Write one request frame, opening the connection if needed, and read the reply.
-    async fn send<Resp: DeserializeOwned>(
+    /// Send one RPC, opening the connection if needed, and read the reply.
+    async fn send<Req: Serialize + Sync, Resp: DeserializeOwned>(
         &mut self,
         kind: RpcType,
-        payload: &[u8],
+        req: &Req,
     ) -> io::Result<Resp> {
         let (target, addr, dial) = (self.target, self.addr.clone(), Arc::clone(&self.dial));
         let slot = self.stream();
@@ -265,15 +286,8 @@ impl<C: ControlConfig> RaftConnection<C> {
             Some(stream) => stream,
             None => slot.insert(dial(target, addr).await?),
         };
-        let mut frame = Vec::with_capacity(payload.len().saturating_add(1));
-        frame.push(kind.code());
-        frame.extend_from_slice(payload);
-        write_frame(stream, &frame).await?;
 
-        let reply = read_frame(stream)
-            .await?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        postcard::from_bytes(&reply).map_err(invalid_data)
+        exchange(stream, kind, req).await
     }
 }
 
@@ -322,14 +336,43 @@ impl<C: ControlConfig> RaftNetworkV2<C> for RaftConnection<C> {
     }
 }
 
-/// Answer the Raft RPCs arriving on `stream` with `raft` until the peer closes it.
+/// Send the RPC `kind` with `req` on `stream` as one frame, and read its reply frame.
 ///
 /// # Errors
 ///
-/// Fails when the stream breaks, a frame does not decode, or Raft stops.
-pub async fn serve_raft<C, S>(
+/// Fails when the stream breaks or ends, or a payload does not encode or decode.
+pub(crate) async fn exchange<S, Req, Resp>(
+    stream: &mut S,
+    kind: RpcType,
+    req: &Req,
+) -> io::Result<Resp>
+where
+    S: Stream,
+    Req: Serialize + Sync,
+    Resp: DeserializeOwned,
+{
+    let mut frame = vec![kind.code()];
+    let frame = postcard::to_extend(req, frame.split_off(0)).map_err(invalid_data)?;
+    write_frame(stream, &frame).await?;
+
+    let reply = read_frame(stream)
+        .await?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    postcard::from_bytes(&reply).map_err(invalid_data)
+}
+
+/// Answer the control plane's RPCs arriving on `stream` with `control` until the peer
+/// closes it: Raft's, and membership's. A peer that is no `member` of a cluster yet may
+/// only ask for the Cluster Id and to join.
+///
+/// # Errors
+///
+/// Fails when the stream breaks, a frame does not decode, Raft stops, or a fresh peer
+/// sends an RPC only members may send.
+pub(crate) async fn serve_control<C, S>(
     mut stream: S,
-    raft: Raft<C, ControlStateMachine<C>>,
+    control: Arc<RaftControlNode<C>>,
+    member: bool,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -342,16 +385,29 @@ where
         let kind = RpcType::from_code(code).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, format!("unknown RPC {code}"))
         })?;
+        if kind.needs_member() && !member {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("a node outside the cluster sent {kind:?}"),
+            ));
+        }
 
-        let reply = answer(&raft, kind, payload).await?;
+        let reply = match kind {
+            RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
+                answer_membership(&*control, kind, payload).await?
+            }
+            RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
+                answer_raft(control.raft(), kind, payload).await?
+            }
+        };
         write_frame(&mut stream, &reply).await?;
     }
 
     Ok(())
 }
 
-/// The reply frame to the RPC `kind` with `payload`.
-async fn answer<C>(
+/// The reply frame to the Raft RPC `kind` with `payload`.
+async fn answer_raft<C>(
     raft: &Raft<C, ControlStateMachine<C>>,
     kind: RpcType,
     payload: &[u8],
@@ -380,6 +436,40 @@ where
                 .await
                 .map_err(io::Error::other)?;
             postcard::to_allocvec(&response)
+        }
+        RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{kind:?} is no Raft RPC"),
+            ));
+        }
+    };
+
+    reply.map_err(invalid_data)
+}
+
+/// The reply frame to the membership RPC `kind` with `payload`.
+async fn answer_membership(
+    control: &dyn ControlNode,
+    kind: RpcType,
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    let reply = match kind {
+        RpcType::ClusterId => postcard::to_allocvec(&control.current().cluster_id()),
+        RpcType::Join => {
+            let (node, addr): (u64, String) =
+                postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&control.admit(NodeId(node), addr).await?)
+        }
+        RpcType::Drain => {
+            let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&control.drain(NodeId(node)).await?)
+        }
+        RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{kind:?} is no membership RPC"),
+            ));
         }
     };
 

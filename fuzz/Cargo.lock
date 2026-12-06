@@ -867,6 +867,7 @@ dependencies = [
  "raftor-control",
  "raftor-domain",
  "raftor-macros",
+ "raftor-membership",
  "raftor-routing",
  "raftor-rt",
  "raftor-transport",
@@ -933,6 +934,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "raftor-membership"
+version = "0.1.0"
+dependencies = [
+ "raftor-domain",
+ "raftor-rt",
+ "tracing",
 ]
 
 [[package]]

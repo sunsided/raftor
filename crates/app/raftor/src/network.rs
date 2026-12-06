@@ -10,6 +10,7 @@ use std::sync::Weak;
 use raftor_activation::Host;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
+use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
@@ -19,8 +20,7 @@ use raftor_routing::Inbound;
 pub use crate::network::raft::Dial;
 pub use crate::network::raft::RaftConnection;
 pub use crate::network::raft::RaftNetwork;
-pub use crate::network::raft::serve_raft;
-pub use crate::network::tcp::Peer;
+pub use crate::network::tcp::AddressBook;
 pub use crate::network::tcp::TcpNetwork;
 
 mod raft;
@@ -117,11 +117,18 @@ impl Network {
         }
     }
 
-    /// Serve calls for node `id` on `host`, admitting them with `inbound`.
-    pub(crate) fn attach(&self, id: NodeId, host: &Arc<Host>, inbound: Inbound) {
+    /// Serve calls for node `id` on `host`, admitting them with `inbound`; `view` holds
+    /// the Cluster Id the node states over TCP.
+    pub(crate) fn attach(
+        &self,
+        id: NodeId,
+        host: &Arc<Host>,
+        inbound: Inbound,
+        view: Arc<dyn ControlView>,
+    ) {
         match self {
             Self::Memory(network) => network.attach(id, host, inbound),
-            Self::Tcp(network) => network.attach(id, host, inbound),
+            Self::Tcp(network) => network.attach(id, host, inbound, view),
         }
     }
 }

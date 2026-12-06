@@ -1467,6 +1467,7 @@ dependencies = [
  "raftor-control",
  "raftor-domain",
  "raftor-macros",
+ "raftor-membership",
  "raftor-raft-store",
  "raftor-routing",
  "raftor-rt",

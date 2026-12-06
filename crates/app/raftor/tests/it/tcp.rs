@@ -12,9 +12,7 @@ use raftor::CallError;
 use raftor::ControlView;
 use raftor::Node;
 use raftor::NodeId;
-use raftor::Peer;
 use raftor::TcpNetwork;
-use raftor::Uuid;
 use raftor::security::Security;
 use raftor::security::Settings;
 use raftor::security::TlsFiles;
@@ -35,9 +33,6 @@ use crate::cluster::view;
 
 /// The name in every test node's certificate.
 pub(crate) const NAME: &str = "localhost";
-
-/// The cluster every test node belongs to.
-pub(crate) const CLUSTER: Uuid = Uuid::from_u128(1);
 
 /// A directory of PEM files, removed with its private key on drop.
 pub(crate) struct Scratch(pub(crate) PathBuf);
@@ -109,20 +104,14 @@ async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Runnin
         listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addresses: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-    let peers: HashMap<NodeId, Peer> = (1..)
+    let book: HashMap<NodeId, String> = (1..)
         .zip(&addresses)
-        .map(|(id, address)| {
-            let peer = Peer {
-                address: address.to_string(),
-                name: NAME.to_owned(),
-            };
-            (NodeId(id), peer)
-        })
+        .map(|(id, address)| (NodeId(id), format!("{NAME}:{}", address.port())))
         .collect();
 
     let mut nodes = Vec::new();
     for ((id, listener), address) in (1..).zip(listeners).zip(addresses) {
-        let network = TcpNetwork::new(CLUSTER, security.clone(), peers.clone());
+        let network = TcpNetwork::with_addresses(security.clone(), book.clone());
         let node = Node::builder()
             .cluster(NodeId(id), Arc::clone(view), &network)
             .grain::<Account>()

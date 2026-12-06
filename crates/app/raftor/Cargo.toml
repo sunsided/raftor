@@ -18,6 +18,7 @@ raftor-activation.workspace = true
 raftor-codec.workspace = true
 raftor-control.workspace = true
 raftor-domain.workspace = true
+raftor-membership.workspace = true
 raftor-macros.workspace = true
 raftor-routing.workspace = true
 raftor-rt.workspace = true
