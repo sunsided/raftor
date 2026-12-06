@@ -183,12 +183,13 @@ async fn form(members: &[Member; 3]) {
 }
 
 /// Commit the drain of node 1 on whichever of `candidates` leads, retrying while the
-/// election settles; panics if none commits within 20 seconds.
-async fn drain_on_new_leader(candidates: [&Member; 2]) {
+/// election settles; the leader that committed it. Panics if none commits within 20
+/// seconds. A follower answers `NotLeader`, so only the leader admits.
+async fn drain_on_new_leader(candidates: [&Member; 2]) -> &Member {
     for _ in 0..400 {
         for member in candidates {
             if member.control.drain(NodeId(1)).await.ok() == Some(Admission::Admitted) {
-                return;
+                return member;
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -214,11 +215,13 @@ async fn the_control_plane_runs_over_tcp() {
 
     first.serving.abort();
     first.control.raft().shutdown().await.unwrap();
-    drain_on_new_leader([second, third]).await;
+    let leader = drain_on_new_leader([second, third]).await;
 
-    let applied = second.control.current().last_applied();
+    let applied = leader.control.current().last_applied();
     eventually("the drain replicates", || {
-        third.control.current().last_applied() >= applied
+        [second, third]
+            .iter()
+            .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
 }

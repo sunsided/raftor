@@ -263,7 +263,9 @@ fn only_the_runtime_crate_touches_the_runtime() {
 }
 
 /// Whether `line` names the socket module. A text match with the limit of the module doc:
-/// an alias such as `use raftor_rt::net as sockets;` is caught at the `use` line only.
+/// it sees the `net` path only where it is written, so a module alias (`use raftor_rt::net
+/// as sockets;`) is caught at its `use` line only, and a grouped import
+/// (`use raftor_rt::{net, Runtime};`) or an item alias is not caught.
 fn opens_sockets(line: &str) -> bool {
     line.contains("raftor_rt::net")
 }

@@ -14,7 +14,9 @@
 //! them on the other side.
 //!
 //! A request frame is the RPC's code byte followed by its postcard bytes; a reply frame is
-//! the postcard bytes of its result. The codes match the simulation's, which also uses 4
+//! the postcard bytes of its result. A frame holds at most 16 MiB
+//! ([`MAX_FRAME`](raftor_transport::MAX_FRAME)): the control plane's entries and
+//! snapshots stay far below that, and an RPC past it fails and is logged as an error. The codes match the simulation's, which also uses 4
 //! to 6 for membership.
 
 use std::fmt;
@@ -59,7 +61,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// Opens a connection to Raft node `target` at `addr`, protected and past the handshake
-/// for cluster traffic, which must name `target`.
+/// for cluster traffic, which must name `target`. It returns in bounded time, as
+/// [`TcpNetwork::raft_dial`](crate::TcpNetwork::raft_dial) does, and dropping its future
+/// cancels the dial.
 pub type Dial =
     Arc<dyn Fn(u64, String) -> BoxFuture<'static, io::Result<Box<dyn Stream>>> + Send + Sync>;
 
@@ -240,7 +244,11 @@ impl<C: ControlConfig> RaftConnection<C> {
         };
 
         outcome.map_err(|e| {
+            // A timeout lands here too: the stream may hold half a frame, so it goes.
             *self.stream() = None;
+            if e.kind() == io::ErrorKind::InvalidInput {
+                tracing::error!(error = %e, ?kind, "a Raft RPC does not fit in a frame");
+            }
             unreachable::<C>(&e)
         })
     }
