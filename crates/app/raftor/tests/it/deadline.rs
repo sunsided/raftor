@@ -34,7 +34,7 @@ pub struct Slow {
     touches: u64,
 }
 
-#[raftor::grain(type_id = 50, state = SlowState)]
+#[raftor::grain(type_id = 50, state = SlowState, local)]
 impl Slow {
     /// Count a touch in memory and return the count so far.
     #[method(id = 1)]

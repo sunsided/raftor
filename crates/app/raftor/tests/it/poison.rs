@@ -21,7 +21,7 @@ pub struct Fragile {
     loads_seen: u64,
 }
 
-#[raftor::grain(type_id = 30, state = FragileState)]
+#[raftor::grain(type_id = 30, state = FragileState, local)]
 impl Fragile {
     /// Count once in memory and once in state; return both.
     #[method(id = 1)]

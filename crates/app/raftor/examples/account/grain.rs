@@ -15,16 +15,20 @@ pub struct AccountState {
 }
 
 /// Why a deposit or withdrawal was refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, raftor::Message)]
 pub enum AccountError {
     /// The deposit would push the balance past `u64::MAX` cents.
+    #[id(1)]
     BalanceOverflow {
         /// The balance at the time of the request.
+        #[id(1)]
         balance: u64,
     },
     /// The balance, in cents, is lower than the requested amount.
+    #[id(2)]
     InsufficientFunds {
         /// The balance at the time of the request.
+        #[id(1)]
         balance: u64,
     },
 }

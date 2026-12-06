@@ -272,6 +272,7 @@ version = "0.1.0"
 name = "raftor-domain"
 version = "0.1.0"
 dependencies = [
+ "raftor-codec",
  "serde",
  "uuid",
  "xxhash-rust",

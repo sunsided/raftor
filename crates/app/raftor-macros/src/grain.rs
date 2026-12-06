@@ -9,6 +9,7 @@
 
 mod args;
 mod method;
+mod wire;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -225,6 +226,7 @@ fn grain_impl(
         state,
         parallel,
         unconfirmed,
+        local,
     } = args;
     let variants: Vec<_> = methods.iter().map(|m| &m.variant).collect();
     let kinds = methods.iter().map(Method::kind_tokens);
@@ -232,6 +234,7 @@ fn grain_impl(
     let dispatch = dispatch_fns(request, methods);
     let timer = timer.map(|hook| hook.timer_fn());
     let activate = activate.map(|hook| hook.activate_fn());
+    let wire = (!local).then(|| wire::wire_fns(request, methods));
 
     quote! {
         impl #private::Grain for #name {
@@ -260,6 +263,7 @@ fn grain_impl(
 
             #timer
             #activate
+            #wire
         }
     }
 }

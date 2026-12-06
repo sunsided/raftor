@@ -73,3 +73,9 @@ application error from an infrastructure error.
   field ids and cannot tell a missing tag from variant 0), and tuple or newtype variants
   (their fields have no ids to evolve by). Grain method errors, usually enums, need this
   once calls are serialized (ROADMAP step 4).
+- 2026-12-06: Calls as bytes. A call's arguments are a message, argument `i` as field
+  `i + 1`, always written so a default value is not taken for a missing one; a reply holds
+  field 1 with the result or field 2 with a `CallError<E>`, which is a codec value encoded
+  as an enum (variant ids in declaration order from 1). Unknown method ids answer
+  `VersionMismatch`, malformed arguments `Transport`. `#[grain(local)]` skips the encoding,
+  for grains whose arguments only exist in one process; their calls never leave the node.

@@ -10,7 +10,7 @@ use crate::support::node;
 #[derive(Default)]
 pub struct Relay;
 
-#[raftor::grain(type_id = 60)]
+#[raftor::grain(type_id = 60, local)]
 impl Relay {
     /// Exclusive: call the first grain on `path` with the rest of it.
     #[method(id = 1)]

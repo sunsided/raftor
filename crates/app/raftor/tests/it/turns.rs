@@ -19,7 +19,7 @@ use crate::support::settle;
 #[derive(Default)]
 pub struct Probe;
 
-#[raftor::grain(type_id = 10)]
+#[raftor::grain(type_id = 10, local)]
 impl Probe {
     /// A shared turn that waits at `barrier`.
     #[method(id = 1)]
@@ -137,7 +137,7 @@ pub struct Parallel {
     writes: u64,
 }
 
-#[raftor::grain(type_id = 11, parallel)]
+#[raftor::grain(type_id = 11, parallel, local)]
 impl Parallel {
     /// Block the thread until `arrived` reaches `parties` or a second passes; return
     /// whether it did. Only turns running on different threads at the same time can meet.

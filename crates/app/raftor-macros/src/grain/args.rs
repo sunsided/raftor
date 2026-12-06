@@ -23,13 +23,15 @@ pub(crate) struct Args {
     pub(crate) parallel: bool,
     /// `unconfirmed`: turn the output gate off for this grain type.
     pub(crate) unconfirmed: bool,
+    /// `local`: calls never leave the node, so arguments and results need no encoding.
+    pub(crate) local: bool,
 }
 
 impl Args {
     /// Parse the attribute's arguments; `type_id` is required.
     pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
         let (mut type_id, mut interface, mut version) = (None, None, None);
-        let (mut state, mut parallel, mut unconfirmed) = (None, false, false);
+        let (mut state, mut parallel, mut unconfirmed, mut local) = (None, false, false, false);
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("type_id") {
                 type_id = Some(int(&meta)?);
@@ -44,9 +46,11 @@ impl Args {
                 parallel = true;
             } else if meta.path.is_ident("unconfirmed") {
                 unconfirmed = true;
+            } else if meta.path.is_ident("local") {
+                local = true;
             } else {
                 return Err(meta.error(
-                    "expected type_id, interface, version, state, parallel or unconfirmed",
+                    "expected type_id, interface, version, state, parallel, unconfirmed or local",
                 ));
             }
             Ok(())
@@ -63,6 +67,7 @@ impl Args {
             state: state.unwrap_or_else(|| quote!(())),
             parallel,
             unconfirmed,
+            local,
         })
     }
 }

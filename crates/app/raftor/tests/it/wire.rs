@@ -1,0 +1,95 @@
+//! Calls encoded as bytes, as another node sends them: arguments and every kind of reply
+//! survive the round trip, and bad calls fail with the right error.
+
+use raftor::__private::Grain;
+use raftor::__private::wire::decode_reply;
+use raftor::CallError;
+use raftor::GrainId;
+use raftor::GrainKey;
+use raftor::MethodId;
+use raftor::Node;
+use tokio::sync::oneshot;
+
+use crate::account::Account;
+use crate::account::AccountError;
+use crate::account::AccountRequest;
+use crate::support::node;
+
+/// Account `key`'s grain id.
+fn account(key: u64) -> GrainId {
+    GrainId::new(Account::TYPE_ID, GrainKey::from_u64(key))
+}
+
+/// Run `request` on `node` as another node would: encode it, run the bytes, decode the reply.
+async fn remote<T: Send + 'static>(
+    node: &Node,
+    id: GrainId,
+    request: AccountRequest,
+    reply: oneshot::Receiver<Result<T, CallError<AccountError>>>,
+) -> Result<T, CallError<AccountError>> {
+    let call = Account::encode_call(request).expect("Account is not local");
+    let bytes = node.call_encoded(id, call.method, &call.args).await;
+    (call.complete)(&bytes);
+
+    reply.await.expect("the reply was delivered")
+}
+
+/// Results and the method's own errors round-trip, and the call runs on the real grain.
+#[tokio::test(start_paused = true)]
+async fn results_and_errors_round_trip() {
+    let node = node().grain::<Account>().build();
+
+    let (tx, rx) = oneshot::channel();
+    let deposit = AccountRequest::Deposit {
+        amount: 7,
+        __reply: tx,
+    };
+    assert_eq!(remote(&node, account(1), deposit, rx).await, Ok(7));
+
+    let (tx, rx) = oneshot::channel();
+    let withdraw = AccountRequest::Withdraw {
+        amount: 9,
+        __reply: tx,
+    };
+    assert_eq!(
+        remote(&node, account(1), withdraw, rx).await,
+        Err(CallError::Application(AccountError::InsufficientFunds {
+            balance: 7
+        }))
+    );
+
+    let balance: crate::account::AccountRef = node.get(1);
+    assert_eq!(balance.balance().await, Ok(7));
+}
+
+/// A zero argument is sent, not mistaken for a missing one.
+#[tokio::test(start_paused = true)]
+async fn zero_argument_is_sent() {
+    let node = node().grain::<Account>().build();
+
+    let (tx, rx) = oneshot::channel();
+    let deposit = AccountRequest::Deposit {
+        amount: 0,
+        __reply: tx,
+    };
+
+    assert_eq!(remote(&node, account(2), deposit, rx).await, Ok(0));
+}
+
+/// An unknown method is a version mismatch, missing arguments a transport error, and an
+/// unregistered grain type unavailable.
+#[tokio::test(start_paused = true)]
+async fn bad_calls_fail() {
+    let node = node().grain::<Account>().build();
+    let decode = |bytes: Vec<u8>| decode_reply::<u64, AccountError>(&bytes);
+
+    let unknown = node.call_encoded(account(3), MethodId(99), &[]).await;
+    assert_eq!(decode(unknown), Err(CallError::VersionMismatch));
+
+    let missing = node.call_encoded(account(3), MethodId(1), &[]).await;
+    assert!(matches!(decode(missing), Err(CallError::Transport(_))));
+
+    let other = GrainId::new(raftor::GrainTypeId(999), GrainKey::from_u64(3));
+    let unregistered = node.call_encoded(other, MethodId(1), &[]).await;
+    assert_eq!(decode(unregistered), Err(CallError::Unavailable));
+}

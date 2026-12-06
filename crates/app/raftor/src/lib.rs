@@ -46,7 +46,7 @@
 //! # `#[grain]`
 //!
 //! `#[raftor::grain(type_id = n, interface = n, version = n, state = Type, parallel,
-//! unconfirmed)]` goes on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
+//! unconfirmed, local)]` goes on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
 //! defaults to `type_id`, `version` to 1 and `state` to `()`.
 //!
 //! Every function below may be `fn` or `async fn`; a turn that awaits nothing need not be
@@ -57,7 +57,9 @@
 //!   returning `Result<T, E>` yields `Result<T, CallError<E>>` with `E` passed through as
 //!   [`CallError::Application`]. Exclusive methods take `&mut ExclusiveContext<'_, Self>`,
 //!   shared methods `&SharedContext<'_, Self>`. Arguments are owned and moved, never
-//!   serialized, on a local call.
+//!   serialized, on a local call. A call from another node is encoded: every argument,
+//!   the result and the error type must be codec values (`#[derive(raftor::Message)]`
+//!   structs and enums, integers, `bool`, `String`, `()`), unless the grain is `local`.
 //! - `#[method(id = n, one_way)] fn name(&mut self | &self, ctx, args…)` returns nothing.
 //!   Its proxy method queues the message and returns `Result<(), CallError>` at once. Sent
 //!   through a reference taken from an exclusive turn's context, the message waits for that
@@ -70,6 +72,8 @@
 //!   activation's task.
 //! - `unconfirmed` turns the output gate off: replies and one-way messages leave before the
 //!   turn's commit, so a caller may see an effect that a failed commit then undoes.
+//! - `local` keeps every call on its node: arguments and results need not be codec values,
+//!   and a call from another node fails with [`CallError::Unavailable`].
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.
@@ -136,6 +140,17 @@ impl Node {
     #[must_use]
     pub fn activation_count(&self) -> usize {
         self.host.activation_count()
+    }
+
+    /// Run a call that another node encoded ([`__private::wire`]) on grain `id` here, and
+    /// return its encoded reply. The transport between nodes calls this.
+    pub fn call_encoded(
+        &self,
+        id: GrainId,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        self.host.call_encoded(id, method, args)
     }
 }
 
@@ -220,6 +235,7 @@ pub mod __private {
     pub use raftor_activation::Reply;
     pub use raftor_activation::SharedContext;
     pub use raftor_activation::reply;
+    pub use raftor_activation::wire;
     pub use raftor_codec as codec;
     pub use raftor_domain::BoxFuture;
     pub use raftor_domain::CallError;

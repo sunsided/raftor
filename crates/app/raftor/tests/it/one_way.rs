@@ -14,7 +14,7 @@ use crate::support::node;
 #[derive(Default)]
 pub struct Inbox;
 
-#[raftor::grain(type_id = 70)]
+#[raftor::grain(type_id = 70, local)]
 impl Inbox {
     /// Log `text`; callers do not wait.
     #[method(id = 1, one_way)]
@@ -34,7 +34,7 @@ impl Inbox {
 #[derive(Default)]
 pub struct Sender;
 
-#[raftor::grain(type_id = 71)]
+#[raftor::grain(type_id = 71, local)]
 impl Sender {
     /// Send a note, wait, persist, wait, end.
     #[method(id = 1)]
@@ -79,7 +79,7 @@ impl Sender {
 #[derive(Default)]
 pub struct EagerSender;
 
-#[raftor::grain(type_id = 72, unconfirmed)]
+#[raftor::grain(type_id = 72, unconfirmed, local)]
 impl EagerSender {
     /// Send a note, wait, end.
     #[method(id = 1)]

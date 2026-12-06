@@ -14,3 +14,4 @@ mod quarantine;
 mod registration;
 mod support;
 mod turns;
+mod wire;
