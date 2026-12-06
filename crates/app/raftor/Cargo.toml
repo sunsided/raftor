@@ -16,6 +16,7 @@ raftor-activation.workspace = true
 raftor-codec.workspace = true
 raftor-domain.workspace = true
 raftor-macros.workspace = true
+raftor-routing.workspace = true
 raftor-rt.workspace = true
 
 [dev-dependencies]

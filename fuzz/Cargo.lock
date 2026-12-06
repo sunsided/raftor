@@ -247,6 +247,7 @@ dependencies = [
  "raftor-codec",
  "raftor-domain",
  "raftor-macros",
+ "raftor-routing",
  "raftor-rt",
 ]
 
@@ -294,6 +295,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "raftor-routing"
+version = "0.1.0"
+dependencies = [
+ "raftor-domain",
 ]
 
 [[package]]

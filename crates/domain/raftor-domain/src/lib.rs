@@ -14,6 +14,7 @@ pub mod control;
 pub mod error;
 pub mod id;
 pub mod quarantine;
+pub mod remote;
 pub mod storage;
 pub mod turn;
 

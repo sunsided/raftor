@@ -16,8 +16,9 @@ use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
-use raftor_domain::MethodId;
 use raftor_domain::quarantine;
+use raftor_domain::remote::Remote;
+use raftor_domain::remote::RemoteCall;
 use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
 use tokio_util::sync::CancellationToken;
@@ -71,13 +72,8 @@ trait ErasedArena: Send + Sync {
     /// The grain type the arena hosts.
     fn grain_type(&self) -> GrainTypeId;
 
-    /// Run an encoded call from another node on grain `key`, and encode its reply.
-    fn call_encoded(
-        self: Arc<Self>,
-        key: GrainKey,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>>;
+    /// Run `call`, which another node sent, and encode its reply.
+    fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>>;
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
@@ -97,20 +93,21 @@ impl<G: Grain> ErasedArena for Arena<G> {
         G::TYPE_ID
     }
 
-    fn call_encoded(
-        self: Arc<Self>,
-        key: GrainKey,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>> {
+    /// The call runs under the shorter of the caller's remaining time and this host's call
+    /// timeout. Its reference has no [`Remote`], so the call is never sent on to a third
+    /// node.
+    fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
+        let own = self.config().call_timeout;
         let target = GrainRef {
-            arena: self,
-            id: GrainId::new(G::TYPE_ID, key),
-            chain: CallChain::root(),
+            id: call.grain,
+            chain: call.chain,
             outbox: None,
+            remote: None,
+            timeout: call.timeout.map_or(own, |timeout| timeout.min(own)),
+            arena: self,
         };
 
-        G::call_encoded(target, method, args)
+        G::call_encoded(target, call.method, &call.args)
     }
 }
 
@@ -136,6 +133,8 @@ pub struct HostBuilder {
     type_ids: HashSet<u32>,
     /// Registered interface ids; in v1 each interface has one grain type (ADR 0008).
     interface_ids: HashSet<InterfaceId>,
+    /// Where calls to grains owned by other nodes go; `None` on a single node.
+    remote: Option<Arc<dyn Remote>>,
 }
 
 impl HostBuilder {
@@ -149,6 +148,7 @@ impl HostBuilder {
             arenas: Vec::new(),
             type_ids: HashSet::new(),
             interface_ids: HashSet::new(),
+            remote: None,
         }
     }
 
@@ -156,6 +156,14 @@ impl HostBuilder {
     #[must_use]
     pub fn config(mut self, config: Config) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Send calls to grains that [`Remote::is_remote`] names to `remote` instead of
+    /// running them here.
+    #[must_use]
+    pub fn remote(mut self, remote: Arc<dyn Remote>) -> Self {
+        self.remote = Some(remote);
         self
     }
 
@@ -194,6 +202,7 @@ impl HostBuilder {
             storage,
             config,
             arenas,
+            remote,
             ..
         } = self;
         let host = Arc::new_cyclic(|weak: &Weak<Host>| {
@@ -212,6 +221,7 @@ impl HostBuilder {
             Host {
                 arenas,
                 by_grain_type,
+                remote,
             }
         });
         for arena in host.arenas.values() {
@@ -228,6 +238,8 @@ pub struct Host {
     arenas: HashMap<TypeId, Arc<dyn ErasedArena>>,
     /// The same arenas by grain type id, for calls from other nodes.
     by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
+    /// Where calls to grains owned by other nodes go; `None` on a single node.
+    remote: Option<Arc<dyn Remote>>,
 }
 
 impl Host {
@@ -263,29 +275,27 @@ impl Host {
             .expect("arenas are stored under their grain's TypeId");
 
         R::from_ref(GrainRef {
+            timeout: arena.config().call_timeout,
             arena,
             id: GrainId::new(R::Grain::TYPE_ID, key),
             chain,
             outbox,
+            remote: self.remote.clone(),
         })
     }
 
-    /// Run a call of `method` with encoded `args` that another node sent to grain `id`, and
-    /// encode its reply ([`crate::wire`]). The call runs as one made here would, under this
-    /// host's call timeout; a grain type not registered here answers
+    /// Run `call`, which another node sent, and encode its reply ([`crate::wire`]). The call
+    /// runs as one made here would, under the shorter of the caller's remaining time and
+    /// this host's call timeout, and carries the caller's call chain, so a cycle across
+    /// nodes fails with [`CallError::Deadlock`]. A grain type not registered here answers
     /// [`CallError::Unavailable`].
     ///
     /// The call is queued before the returned future is first polled, as with
     /// [`GrainRef::invoke`]: dropping the future unpolled cancels the call, but the turn may
     /// already have started. Must be called inside the runtime.
-    pub fn call_encoded(
-        &self,
-        id: GrainId,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>> {
-        match self.by_grain_type.get(&id.type_id) {
-            Some(arena) => Arc::clone(arena).call_encoded(id.key, method, args),
+    pub fn call_encoded(&self, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
+        match self.by_grain_type.get(&call.grain.type_id) {
+            Some(arena) => Arc::clone(arena).call_encoded(call),
             None => Box::pin(std::future::ready(crate::wire::encode_failure(
                 CallError::Unavailable,
             ))),
@@ -313,6 +323,12 @@ pub struct GrainRef<G: Grain> {
     /// Where one-way messages wait for the commit point of the turn that took this
     /// reference; `None` outside exclusive turns of confirmed grains.
     outbox: Option<Arc<Outbox>>,
+    /// Where calls go when another node owns the grain; `None` on a single node and for
+    /// calls that arrived from another node, which are never sent on.
+    remote: Option<Arc<dyn Remote>>,
+    /// How long a call waits for its reply: the host's call timeout, or less for a call
+    /// that arrived from another node with less time left.
+    timeout: Duration,
 }
 
 impl<G: Grain> Clone for GrainRef<G> {
@@ -322,6 +338,8 @@ impl<G: Grain> Clone for GrainRef<G> {
             id: self.id.clone(),
             chain: self.chain.clone(),
             outbox: self.outbox.clone(),
+            remote: self.remote.clone(),
+            timeout: self.timeout,
         }
     }
 }
@@ -341,8 +359,68 @@ impl<G: Grain> GrainRef<G> {
     ///
     /// [`CallError::Quarantined`] and [`CallError::Deadlock`], decided before queueing.
     fn call(&self, request: G::Request, control: CallControl) -> Result<(), CallError> {
-        self.arena
-            .send(self.id.clone(), request, self.chain.clone(), control)
+        self.dispatch(request, self.chain.clone(), control)
+    }
+
+    /// Queue `request` with `chain` here, or send it to the grain's owner if that is another
+    /// node.
+    ///
+    /// # Errors
+    ///
+    /// As [`GrainRef::call`]; [`CallError::Unavailable`] for a `local` grain owned elsewhere.
+    fn dispatch(
+        &self,
+        request: G::Request,
+        chain: CallChain,
+        control: CallControl,
+    ) -> Result<(), CallError> {
+        match &self.remote {
+            Some(remote) if remote.is_remote(&self.id) => {
+                self.send_remote(remote.as_ref(), request, chain, control)
+            }
+            _ => self.arena.send(self.id.clone(), request, chain, control),
+        }
+    }
+
+    /// Encode `request` and send it through `remote` on a task of its own, which hands the
+    /// reply to the channel inside `request`. The task stops when `control` is cancelled,
+    /// dropping the call in flight.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when the grain is `local`, so its calls cannot be encoded.
+    fn send_remote(
+        &self,
+        remote: &dyn Remote,
+        request: G::Request,
+        chain: CallChain,
+        control: CallControl,
+    ) -> Result<(), CallError> {
+        let encoded = G::encode_call(request).ok_or(CallError::Unavailable)?;
+        let runtime = self.arena.runtime();
+        let timeout = control
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(runtime.read()));
+        let reply = remote.call(RemoteCall {
+            grain: self.id.clone(),
+            method: encoded.method,
+            args: encoded.args,
+            chain,
+            timeout,
+        });
+        let complete = encoded.complete;
+        let token = control.token;
+        runtime.spawn(Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => {}
+                reply = reply => {
+                    complete(&reply.unwrap_or_else(crate::wire::encode_failure));
+                }
+            }
+        }));
+
+        Ok(())
     }
 
     /// Call the method whose request `make` builds around the reply channel, and wait for
@@ -372,7 +450,7 @@ impl<G: Grain> GrainRef<G> {
         E: Send + 'static,
     {
         let runtime = self.arena.runtime().clone();
-        let timeout = self.arena.config().call_timeout;
+        let timeout = self.timeout;
         let control = CallControl::new(runtime.read().checked_add(timeout));
         let (deadline, token) = (control.deadline, control.token.clone());
         let (replier, reply) = tokio::sync::oneshot::channel();
@@ -446,12 +524,7 @@ impl<G: Grain> GrainRef<G> {
 
     /// Queue a one-way `request`: no deadline, no call chain.
     fn send_one_way(&self, request: G::Request) -> Result<(), CallError> {
-        self.arena.send(
-            self.id.clone(),
-            request,
-            CallChain::root(),
-            CallControl::none(),
-        )
+        self.dispatch(request, CallChain::root(), CallControl::none())
     }
 }
 

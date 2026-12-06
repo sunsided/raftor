@@ -1,0 +1,148 @@
+//! Nodes of one process on a [`MemoryNetwork`]: calls run on the grain's Shard Owner, and
+//! call cycles across nodes fail as they do on one node.
+
+use std::sync::Arc;
+
+use raftor::__private::Grain;
+use raftor::CallError;
+use raftor::ControlView;
+use raftor::ExclusiveContext;
+use raftor::GrainId;
+use raftor::GrainKey;
+use raftor::MemoryNetwork;
+use raftor::Node;
+use raftor::NodeId;
+use raftor::Uuid;
+use raftor_domain::BoxFuture;
+use raftor_domain::control::Command;
+use raftor_domain::control::ControlState;
+use raftor_domain::control::Settings;
+use tokio::sync::watch;
+
+use crate::account::Account;
+use crate::account::AccountRef;
+use crate::support::node;
+
+/// A control view whose state the test sets.
+struct View(watch::Sender<Arc<ControlState>>);
+
+impl ControlView for View {
+    fn current(&self) -> Arc<ControlState> {
+        self.0.borrow().clone()
+    }
+
+    fn applied_past(&self, index: u64) -> BoxFuture<'_, Arc<ControlState>> {
+        let mut changes = self.0.subscribe();
+        Box::pin(async move {
+            changes
+                .wait_for(|state| state.last_applied() > index)
+                .await
+                .expect("the view outlives its waiters")
+                .clone()
+        })
+    }
+}
+
+/// A grain that calls another grain from an exclusive turn.
+#[derive(Default)]
+pub struct Bounce;
+
+#[raftor::grain(type_id = 80)]
+impl Bounce {
+    /// Call grain `next`, asking it to call grain `back`; `0` ends the chain.
+    #[method(id = 1)]
+    async fn forward(
+        &mut self,
+        ctx: &mut ExclusiveContext<'_, Self>,
+        next: u64,
+        back: u64,
+    ) -> Result<(), String> {
+        if next == 0 {
+            return Ok(());
+        }
+
+        let target: BounceRef = ctx.get(next);
+        target
+            .forward(back, 0)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The id of grain `key` of type `G`.
+fn id<G: Grain>(key: u64) -> GrainId {
+    GrainId::new(G::TYPE_ID, GrainKey::from_u64(key))
+}
+
+/// A three-node cluster in which each grain of `owners` belongs to the given node, and the
+/// nodes `up` of it running on one network, in that order.
+fn cluster(owners: &[(GrainId, u64)], up: &[u64]) -> Vec<Node> {
+    let mut state = ControlState::default();
+    let bootstrap = Command::Bootstrap {
+        cluster_id: Uuid::from_u128(1),
+        node: NodeId(1),
+        settings: Settings { voters: 1 },
+    };
+    let joins = [2, 3].map(|node| Command::Join { node: NodeId(node) });
+    for (index, command) in (1..).zip([bootstrap].into_iter().chain(joins)) {
+        state.apply(index, command).expect("the cluster forms");
+    }
+
+    for (index, (grain, owner)) in (4..).zip(owners) {
+        let shard = state.shard_of(grain).expect("bootstrapped").first;
+        let assign = Command::Assign {
+            shard,
+            owner: NodeId(*owner),
+        };
+        state.apply(index, assign).expect("the shard moves");
+    }
+
+    let view: Arc<dyn ControlView> = Arc::new(View(watch::Sender::new(Arc::new(state))));
+    let network = MemoryNetwork::new();
+    up.iter()
+        .map(|&node_id| {
+            node()
+                .cluster(NodeId(node_id), Arc::clone(&view), &network)
+                .grain::<Account>()
+                .grain::<Bounce>()
+                .build()
+        })
+        .collect()
+}
+
+/// A call made on any node runs on the Shard Owner, and only there (AC-1).
+#[tokio::test(start_paused = true)]
+async fn calls_run_on_the_shard_owner() {
+    let nodes = cluster(&[(id::<Account>(5), 2)], &[1, 2, 3]);
+
+    let from_first: AccountRef = nodes[0].get(5);
+    let from_third: AccountRef = nodes[2].get(5);
+    assert_eq!(from_first.deposit(3).await, Ok(3));
+    assert_eq!(from_third.deposit(4).await, Ok(7));
+    assert_eq!(from_first.balance().await, Ok(7));
+
+    let counts: Vec<usize> = nodes.iter().map(Node::activation_count).collect();
+    assert_eq!(counts, [0, 1, 0]);
+}
+
+/// A → B → A across two nodes, into A's busy exclusive turn, fails with `Deadlock` (AC-4).
+#[tokio::test(start_paused = true)]
+async fn cycle_across_nodes_deadlocks() {
+    let nodes = cluster(&[(id::<Bounce>(1), 1), (id::<Bounce>(2), 2)], &[1, 2, 3]);
+    let a: BounceRef = nodes[2].get(1);
+
+    let deadlock = CallError::<String>::Deadlock.to_string();
+    assert_eq!(a.forward(2, 1).await, Err(CallError::Application(deadlock)));
+
+    let counts: Vec<usize> = nodes.iter().map(Node::activation_count).collect();
+    assert_eq!(counts, [1, 1, 0], "A and B run on different nodes");
+}
+
+/// A call to a grain whose owner is not on the network is unavailable.
+#[tokio::test(start_paused = true)]
+async fn missing_owner_is_unavailable() {
+    let nodes = cluster(&[(id::<Account>(6), 3)], &[1, 2]);
+    let account: AccountRef = nodes[0].get(6);
+
+    assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+}

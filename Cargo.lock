@@ -1229,6 +1229,7 @@ dependencies = [
  "raftor-codec",
  "raftor-domain",
  "raftor-macros",
+ "raftor-routing",
  "raftor-rt",
  "serde_json",
  "tokio",
