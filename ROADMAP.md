@@ -8,7 +8,6 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | Part | State |
 |---|---|
 | `bins/raftor` (package `raftor-bin`) | Stub that installs telemetry |
-| `raftor-memstore` | Raft log storage only, no state machine; passes openraft's log-storage suite |
 | `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
@@ -76,8 +75,8 @@ iceoryx2 is deferred (ADR 0014).
      docker compose cluster with Toxiproxy for black-box fault tests of the real binary.
 3. **Control plane** (ADR 0010): the in-memory membership and shard-table state machine in
    `raftor-domain`, with its last snapshot persisted next to the log in fjall (ADR 0010
-   amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. Fold
-   `raftor-memstore` into `tests/sim`. (The fjall log store is done and RocksDB is gone.)
+   amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. (The
+   fjall log store is done; RocksDB and `raftor-memstore` are gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching over an in-memory transport. Leases, with their period and drift bound fixed
    against the Raft election timeout (ADR 0004 amendment), and with crash reassignment
@@ -98,7 +97,6 @@ iceoryx2 is deferred (ADR 0014).
 
 ## Known gaps in existing code
 
-- `raftor-memstore` has no state machine; step 3 retires it.
 - `RAFT_LOGSTORAGE.md` describes the retired RocksDB store and is kept for background only.
 - Release automation (crates.io, changelogs) is not set up; every crate has
   `publish = false` until an API is ready to publish.

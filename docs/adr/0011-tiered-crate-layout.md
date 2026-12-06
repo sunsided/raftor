@@ -47,7 +47,8 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   `raftor-activation` until a second provider exists. Providers are then feature-tier crates
   (`raftor-storage-fjall`, `raftor-storage-postgres`), not platform crates.
 - 2026-12-04: `raftor-memstore` and `raftor-rocksstore` stay outside the tiers until they are
-  retired (ADR 0010).
+  retired (ADR 0010). Both are retired as of 2026-12-06; every workspace crate is now tiered
+  apart from `bins/raftor` and `tests/sim`.
 - 2026-12-06: The node binary's package is `raftor-bin` (binary name `raftor`), because the
   facade crate owns the package name `raftor`. The import-rule test exists:
   `crates/app/raftor/tests/tiers.rs` checks manifest dependencies and every `raftor_*`
