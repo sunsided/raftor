@@ -133,8 +133,17 @@ const RUNTIME_BYPASSES: [&str; 8] = [
 
 /// Every line under `dir`, with its file, cut at the first `//` outside a string literal.
 ///
-/// A line scan, not a tokenizer: block comments, raw strings and a `"` in a char literal
-/// are not understood. Rustfmt-formatted code in this workspace needs none of them.
+/// A line scan, not a tokenizer, so some lines are misread:
+///
+/// - a path in a block comment, or in a string literal, counts as code, which can report a
+///   false violation;
+/// - a `"` in a char literal, or an odd number of `"` in a raw string, inverts the string
+///   tracking for the rest of the line. A `//` comment after it then counts as code, which
+///   can report a false violation; a `//` inside a later string, such as a URL, is taken
+///   for a comment and hides the rest of the line, which can miss a bypass.
+///
+/// A false violation is fixed by rewording the comment or literal. A miss needs both shapes
+/// on one line, which rustfmt-formatted code in this workspace does not contain today.
 fn code_lines(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut lines = Vec::new();
     for entry in std::fs::read_dir(dir).expect("readable src dir") {
@@ -262,6 +271,16 @@ fn comments_are_cut_outside_strings() {
     );
     assert_eq!(without_comment(r#"f("a\"//"); // c"#), r#"f("a\"//"); "#);
     assert_eq!(without_comment("/// doc"), "");
+    // Documented limits: a raw string is tracked like a plain one, and a char literal `'"'`
+    // starts a string, so the comment after it is kept.
+    assert_eq!(
+        without_comment(r##"r#"http://x"#; // c"##),
+        r##"r#"http://x"#; "##
+    );
+    assert_eq!(
+        without_comment(r#"let q = '"'; // c"#),
+        r#"let q = '"'; // c"#
+    );
 }
 
 /// The rule table itself.
