@@ -34,4 +34,14 @@ Licensed under any of
 - MIT license ([`LICENSE-MIT`](https://github.com/sunsided/raftor/blob/main/LICENSE-MIT))
 - Apache License 2.0 ([`LICENSE-APACHE`](https://github.com/sunsided/raftor/blob/main/LICENSE-APACHE))
 
-at your option.
+at your option (`EUPL-1.2 OR MIT OR Apache-2.0`). Code ported from openraft
+(`raftor-raft-store`, `tests/sim`) stays under `MIT OR Apache-2.0`.
+
+The examples (`crates/app/raftor/examples/`) are public domain
+([CC0-1.0](https://github.com/sunsided/raftor/blob/main/LICENSES/CC0-1.0.txt)), so you can
+copy them into anything. [`REUSE.toml`](https://github.com/sunsided/raftor/blob/main/REUSE.toml)
+records the license of every file.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this work by you shall be licensed as above, without any additional terms or
+conditions.
