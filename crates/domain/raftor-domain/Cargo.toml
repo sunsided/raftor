@@ -10,10 +10,12 @@ description = "Raftor's domain rules: ids, call errors, turn and gate rules, the
 publish = false
 
 [dependencies]
-uuid.workspace = true
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["serde"] }
 xxhash-rust.workspace = true
 
 [dev-dependencies]
+postcard = { workspace = true, features = ["alloc"] }
 proptest.workspace = true
 
 [lints]

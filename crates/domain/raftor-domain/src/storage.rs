@@ -11,7 +11,19 @@ use crate::GrainId;
 /// A shard's ownership generation; writes under an older epoch are refused.
 ///
 /// Single-node runtimes use [`Epoch::ZERO`] until shards exist.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct Epoch(pub u64);
 
 impl Epoch {

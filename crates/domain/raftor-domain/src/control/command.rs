@@ -1,0 +1,144 @@
+//! The commands the control-plane log carries, and why one can be rejected.
+
+use std::fmt;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::Uuid;
+use crate::control::NodeId;
+use crate::control::Settings;
+
+/// One change to the control-plane state, proposed to the leader and applied once
+/// committed. Shards are named by the first hash of their range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Found the cluster: set its id and settings, make `node` its first member and give
+    /// it every initial shard.
+    Bootstrap {
+        /// The new Cluster Id.
+        cluster_id: Uuid,
+        /// The bootstrap node.
+        node: NodeId,
+        /// The cluster's settings.
+        settings: Settings,
+    },
+    /// Add `node` as an active member.
+    Join {
+        /// The joining node.
+        node: NodeId,
+    },
+    /// Remove `node`, once it neither owns nor receives a shard.
+    Leave {
+        /// The leaving node.
+        node: NodeId,
+    },
+    /// Declare `node` dead.
+    Dead {
+        /// The node that stopped responding.
+        node: NodeId,
+    },
+    /// Give `shard` to `owner` with a new epoch, cancelling any Handoff of it. The crash
+    /// path of ADR 0010.
+    Assign {
+        /// The shard.
+        shard: u64,
+        /// Its new owner; must be active.
+        owner: NodeId,
+    },
+    /// Split `shard` in half in place, both halves with a new epoch (ADR 0003).
+    Split {
+        /// The shard.
+        shard: u64,
+    },
+    /// Start a graceful Handoff of `shard` to `to` (ADR 0010).
+    BeginHandoff {
+        /// The shard.
+        shard: u64,
+        /// The receiving node; must be active and not the owner.
+        to: NodeId,
+    },
+    /// Finish the Handoff of `shard`: the receiving node becomes owner with a new epoch.
+    CompleteHandoff {
+        /// The shard.
+        shard: u64,
+    },
+}
+
+/// Why a committed command left the state unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The log index is not above the last applied one: a bug in the caller.
+    IndexNotIncreasing {
+        /// The index given.
+        index: u64,
+        /// The last index applied.
+        last_applied: u64,
+    },
+    /// The cluster has already been bootstrapped.
+    AlreadyBootstrapped,
+    /// The cluster has not been bootstrapped yet.
+    NotBootstrapped,
+    /// A Raft group needs an odd voter count.
+    EvenVoterCount(u8),
+    /// The node is already a member.
+    AlreadyMember(NodeId),
+    /// The node is not a member.
+    UnknownNode(NodeId),
+    /// The node is dead.
+    DeadNode(NodeId),
+    /// No shard starts at this hash.
+    UnknownShard(u64),
+    /// The node still owns or receives this shard.
+    HoldsShard {
+        /// The node.
+        node: NodeId,
+        /// The shard.
+        shard: u64,
+    },
+    /// The shard is already being handed off.
+    HandoffInProgress(u64),
+    /// The shard is not being handed off.
+    NoHandoff(u64),
+    /// The node already owns the shard.
+    AlreadyOwner {
+        /// The node.
+        node: NodeId,
+        /// The shard.
+        shard: u64,
+    },
+    /// The shard covers a single hash and cannot be split.
+    TooSmall(u64),
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IndexNotIncreasing {
+                index,
+                last_applied,
+            } => write!(
+                f,
+                "index {index} is not above the last applied {last_applied}"
+            ),
+            Self::AlreadyBootstrapped => f.write_str("the cluster is already bootstrapped"),
+            Self::NotBootstrapped => f.write_str("the cluster is not bootstrapped"),
+            Self::EvenVoterCount(voters) => write!(f, "voter count {voters} is even"),
+            Self::AlreadyMember(node) => write!(f, "node {} is already a member", node.0),
+            Self::UnknownNode(node) => write!(f, "node {} is not a member", node.0),
+            Self::DeadNode(node) => write!(f, "node {} is dead", node.0),
+            Self::UnknownShard(shard) => write!(f, "no shard starts at {shard:#018x}"),
+            Self::HoldsShard { node, shard } => {
+                write!(f, "node {} still holds shard {shard:#018x}", node.0)
+            }
+            Self::HandoffInProgress(shard) => write!(f, "shard {shard:#018x} is moving"),
+            Self::NoHandoff(shard) => write!(f, "shard {shard:#018x} is not moving"),
+            Self::AlreadyOwner { node, shard } => {
+                write!(f, "node {} already owns shard {shard:#018x}", node.0)
+            }
+            Self::TooSmall(shard) => write!(f, "shard {shard:#018x} covers one hash"),
+        }
+    }
+}
+
+impl std::error::Error for Rejection {}

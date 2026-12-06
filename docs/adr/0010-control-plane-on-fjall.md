@@ -61,3 +61,10 @@ runs out are reassigned through the crash path.
   purged after snapshots, the last snapshot is persisted in the same fjall database (its own
   keyspace, written with `PersistMode::SyncAll`) before the log is purged past it. Otherwise
   a restart after a purge would lose the control-plane state.
+- 2026-12-06: State machine as built (`raftor_domain::control`). Members carry a status
+  (active or dead), not a role: voters and learners are openraft's membership configuration,
+  and a copy here could disagree with it. `Leave` removes a member once it neither owns nor
+  receives a shard; draining before that comes with SIGTERM handling (ROADMAP step 5). A
+  Handoff whose target died cannot complete; the leader resolves it with `Assign`, which
+  also ends any Handoff. A rejected command changes nothing but the applied index, so every
+  node rejects it the same way.

@@ -11,7 +11,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 | `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
-| `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy |
+| `raftor-domain` | Grain ids, `CallError`, turn admission and deadlock rules, `GrainStorage` contract, quarantine policy, control-plane state machine (membership, shard table, epochs) |
 | `raftor-activation` | Arena with task-on-demand activations, exclusive/shared/parallel turns with writer preference, staged state and output gate, poisoning, quarantine, idle deactivation, timers, in-memory storage; shuttle-checked |
 | `raftor` + `raftor-macros` | `Node::builder()`, `#[raftor::grain]`, generated `<Name>Ref` proxies, `Account` example |
 | `raftor-telemetry` | `tracing` subscriber setup; turn spans carry grain, type, method and kind |
@@ -73,9 +73,9 @@ iceoryx2 is deferred (ADR 0014).
    - Moved to step 6: OpenTelemetry export, trace context in the message header, and
      per-grain-type metrics, which need a serving node binary to be useful. With step 6: a
      docker compose cluster with Toxiproxy for black-box fault tests of the real binary.
-3. **Control plane** (ADR 0010): the in-memory membership and shard-table state machine in
-   `raftor-domain`, with its last snapshot persisted next to the log in fjall (ADR 0010
-   amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. (The
+3. **Control plane** (ADR 0010): ~~the in-memory membership and shard-table state machine in
+   `raftor-domain`~~ (done: `raftor_domain::control`), with its last snapshot persisted next
+   to the log in fjall (ADR 0010 amendment); `raftor-control`; bootstrap, Discovery and join in `raftor-membership`. (The
    fjall log store is done; RocksDB and `raftor-memstore` are gone.)
 4. **Multi-node in one process**: `raftor-routing` with epoch-checked requests and route
    caching over an in-memory transport. Leases, with their period and drift bound fixed

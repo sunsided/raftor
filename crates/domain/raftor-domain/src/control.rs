@@ -1,0 +1,317 @@
+//! The control-plane state machine (ADRs 0003 and 0010): membership, the shard table, the
+//! Cluster Id and settings.
+//!
+//! [`ControlState`] is plain data that changes only through [`ControlState::apply`], one
+//! committed Raft log entry at a time. Applying the same log to an empty state yields the
+//! same state on every node. A snapshot is the whole state, serialized with serde.
+//!
+//! Voters and learners are not tracked here: they are openraft's membership configuration.
+//! This state records which nodes belong to the cluster and whether the leader has declared
+//! them dead.
+//!
+//! ```mermaid
+//! stateDiagram-v2
+//!     [*] --> Owned: Bootstrap
+//!     Owned --> Moving: BeginHandoff
+//!     Moving --> Owned: CompleteHandoff (new owner, new epoch)
+//!     Owned --> Owned: Assign or Split (new epoch)
+//!     Moving --> Owned: Assign (new epoch)
+//! ```
+
+mod command;
+mod shard;
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::Epoch;
+use crate::GrainId;
+use crate::Uuid;
+pub use crate::control::command::Command;
+pub use crate::control::command::Rejection;
+pub use crate::control::shard::INITIAL_SHARDS;
+pub use crate::control::shard::Shard;
+
+/// The identity of a node, generated on its first start and kept in its data directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub u64);
+
+/// What the control plane knows about a member node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    /// The node serves and can receive shards.
+    Active,
+    /// The leader declared the node dead. Its shards wait for [`Command::Assign`]; it never
+    /// becomes active again, since a restarted node with a fresh disk joins under a new id.
+    Dead,
+}
+
+/// Cluster-wide settings, fixed at bootstrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// How many voters the leader keeps in the Raft group. Odd: 1 for a development node,
+    /// otherwise 3 or 5.
+    pub voters: u8,
+}
+
+/// The control plane's replicated state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlState {
+    /// The index of the last log entry applied, accepted or rejected; 0 before the first.
+    last_applied: u64,
+    /// The cluster's identity and settings; `None` until [`Command::Bootstrap`].
+    cluster: Option<(Uuid, Settings)>,
+    /// Every member node.
+    members: BTreeMap<NodeId, Status>,
+    /// Every shard, by the first hash it covers. Only `apply` changes it: bootstrap creates
+    /// shards that tile the hash space `0..=u64::MAX`, and splits keep the tiling, without
+    /// gaps or overlaps.
+    shards: BTreeMap<u64, Shard>,
+}
+
+impl ControlState {
+    /// Apply `command`, committed at log `index`.
+    ///
+    /// An accepted command that assigns a shard gives it the epoch `index`, so epochs grow
+    /// with the log across the whole cluster (ADR 0003). A rejected command changes nothing
+    /// but [`ControlState::last_applied`]; every node rejects it the same way.
+    ///
+    /// # Errors
+    ///
+    /// [`Rejection::IndexNotIncreasing`] if `index` is not above the last applied index;
+    /// [`Rejection::NotBootstrapped`] for any command but [`Command::Bootstrap`] before
+    /// bootstrap; otherwise the reason `command` does not fit the current state.
+    pub fn apply(&mut self, index: u64, command: Command) -> Result<(), Rejection> {
+        if index <= self.last_applied {
+            return Err(Rejection::IndexNotIncreasing {
+                index,
+                last_applied: self.last_applied,
+            });
+        }
+
+        self.last_applied = index;
+        if !matches!(command, Command::Bootstrap { .. }) {
+            self.require_bootstrapped()?;
+        }
+
+        let epoch = Epoch(index);
+        match command {
+            Command::Bootstrap {
+                cluster_id,
+                node,
+                settings,
+            } => self.bootstrap(epoch, cluster_id, node, settings),
+            Command::Join { node } => self.join(node),
+            Command::Leave { node } => self.leave(node),
+            Command::Dead { node } => self.declare_dead(node),
+            Command::Assign { shard, owner } => self.assign(epoch, shard, owner),
+            Command::Split { shard } => self.split(epoch, shard),
+            Command::BeginHandoff { shard, to } => self.begin_handoff(shard, to),
+            Command::CompleteHandoff { shard } => self.complete_handoff(epoch, shard),
+        }
+    }
+
+    /// The index of the last log entry applied; 0 before the first.
+    #[must_use]
+    pub fn last_applied(&self) -> u64 {
+        self.last_applied
+    }
+
+    /// The Cluster Id; `None` before bootstrap.
+    #[must_use]
+    pub fn cluster_id(&self) -> Option<Uuid> {
+        self.cluster.map(|(id, _)| id)
+    }
+
+    /// The cluster's settings; `None` before bootstrap.
+    #[must_use]
+    pub fn settings(&self) -> Option<Settings> {
+        self.cluster.map(|(_, settings)| settings)
+    }
+
+    /// Every member node and its status, by id.
+    pub fn members(&self) -> impl Iterator<Item = (NodeId, Status)> + '_ {
+        self.members.iter().map(|(node, status)| (*node, *status))
+    }
+
+    /// The status of `node`; `None` if it is not a member.
+    #[must_use]
+    pub fn status(&self, node: NodeId) -> Option<Status> {
+        self.members.get(&node).copied()
+    }
+
+    /// Every shard, in hash order.
+    pub fn shards(&self) -> impl Iterator<Item = &Shard> + '_ {
+        self.shards.values()
+    }
+
+    /// The shard whose range starts at `first`.
+    #[must_use]
+    pub fn shard(&self, first: u64) -> Option<&Shard> {
+        self.shards.get(&first)
+    }
+
+    /// The shard covering `hash`; `None` only before bootstrap.
+    #[must_use]
+    pub fn shard_of_hash(&self, hash: u64) -> Option<&Shard> {
+        self.shards
+            .range(..=hash)
+            .next_back()
+            .map(|(_, shard)| shard)
+            .filter(|shard| shard.contains(hash))
+    }
+
+    /// The shard grain `id` belongs to; `None` only before bootstrap.
+    #[must_use]
+    pub fn shard_of(&self, id: &GrainId) -> Option<&Shard> {
+        self.shard_of_hash(id.shard_hash())
+    }
+
+    /// Found the cluster: its id, its settings, `node` as first member and the initial
+    /// shards, all owned by `node`.
+    fn bootstrap(
+        &mut self,
+        epoch: Epoch,
+        cluster_id: Uuid,
+        node: NodeId,
+        settings: Settings,
+    ) -> Result<(), Rejection> {
+        if self.cluster.is_some() {
+            return Err(Rejection::AlreadyBootstrapped);
+        }
+        if settings.voters.is_multiple_of(2) {
+            return Err(Rejection::EvenVoterCount(settings.voters));
+        }
+
+        self.cluster = Some((cluster_id, settings));
+        self.members.insert(node, Status::Active);
+        self.shards = shard::initial(node, epoch)
+            .map(|shard| (shard.first, shard))
+            .collect();
+
+        Ok(())
+    }
+
+    /// Add `node` as an active member.
+    fn join(&mut self, node: NodeId) -> Result<(), Rejection> {
+        if self.members.contains_key(&node) {
+            return Err(Rejection::AlreadyMember(node));
+        }
+
+        self.members.insert(node, Status::Active);
+
+        Ok(())
+    }
+
+    /// Remove `node`, which must neither own nor be receiving a shard.
+    fn leave(&mut self, node: NodeId) -> Result<(), Rejection> {
+        self.require_member(node)?;
+        if let Some(shard) = self.shards.values().find(|shard| shard.involves(node)) {
+            return Err(Rejection::HoldsShard {
+                node,
+                shard: shard.first,
+            });
+        }
+
+        self.members.remove(&node);
+
+        Ok(())
+    }
+
+    /// Mark `node` dead. Its shards stay assigned to it until [`Command::Assign`] moves them.
+    fn declare_dead(&mut self, node: NodeId) -> Result<(), Rejection> {
+        self.require_member(node)?;
+        self.members.insert(node, Status::Dead);
+
+        Ok(())
+    }
+
+    /// Give shard `first` to `owner` under `epoch`, ending any Handoff of it.
+    fn assign(&mut self, epoch: Epoch, first: u64, owner: NodeId) -> Result<(), Rejection> {
+        self.require_active(owner)?;
+        let shard = self.shard_mut(first)?;
+        shard.owner = owner;
+        shard.epoch = epoch;
+        shard.moving_to = None;
+
+        Ok(())
+    }
+
+    /// Split shard `first` in half; both halves stay with its owner under `epoch`.
+    fn split(&mut self, epoch: Epoch, first: u64) -> Result<(), Rejection> {
+        let shard = self.shard_mut(first)?;
+        if shard.moving_to.is_some() {
+            return Err(Rejection::HandoffInProgress(first));
+        }
+
+        let upper = shard.split(epoch).ok_or(Rejection::TooSmall(first))?;
+        let replaced = self.shards.insert(upper.first, upper);
+        debug_assert!(replaced.is_none(), "split halves overlap another shard");
+
+        Ok(())
+    }
+
+    /// Start moving shard `first` to `to`.
+    fn begin_handoff(&mut self, first: u64, to: NodeId) -> Result<(), Rejection> {
+        self.require_active(to)?;
+        let owner = self.shard_mut(first)?.owner;
+        self.require_active(owner)?;
+        let shard = self.shard_mut(first)?;
+        if shard.moving_to.is_some() {
+            return Err(Rejection::HandoffInProgress(first));
+        }
+        if owner == to {
+            return Err(Rejection::AlreadyOwner {
+                node: to,
+                shard: first,
+            });
+        }
+
+        shard.moving_to = Some(to);
+
+        Ok(())
+    }
+
+    /// Finish the Handoff of shard `first`: its target becomes the owner under `epoch`. A
+    /// target that died during the Handoff cannot take over; [`Command::Assign`] resolves it.
+    fn complete_handoff(&mut self, epoch: Epoch, first: u64) -> Result<(), Rejection> {
+        let to = self
+            .shard_mut(first)?
+            .moving_to
+            .ok_or(Rejection::NoHandoff(first))?;
+        self.require_active(to)?;
+        let shard = self.shard_mut(first)?;
+        shard.moving_to = None;
+        shard.owner = to;
+        shard.epoch = epoch;
+
+        Ok(())
+    }
+
+    /// The shard starting at `first`, for a change.
+    fn shard_mut(&mut self, first: u64) -> Result<&mut Shard, Rejection> {
+        self.shards
+            .get_mut(&first)
+            .ok_or(Rejection::UnknownShard(first))
+    }
+
+    /// Fail unless the cluster has been bootstrapped.
+    fn require_bootstrapped(&self) -> Result<(), Rejection> {
+        self.cluster.map(|_| ()).ok_or(Rejection::NotBootstrapped)
+    }
+
+    /// Fail unless `node` is a member.
+    fn require_member(&self, node: NodeId) -> Result<Status, Rejection> {
+        self.status(node).ok_or(Rejection::UnknownNode(node))
+    }
+
+    /// Fail unless `node` is an active member.
+    fn require_active(&self, node: NodeId) -> Result<(), Rejection> {
+        match self.require_member(node)? {
+            Status::Active => Ok(()),
+            Status::Dead => Err(Rejection::DeadNode(node)),
+        }
+    }
+}

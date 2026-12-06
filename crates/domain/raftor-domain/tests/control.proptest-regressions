@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5e3a69a0595bf143a447e4562f8e8f7038916fa10dd4565df40ac2cc8aa95eb2 # shrinks to ops = [Join, Begin(0, 91916059144891141), Dead(1047732943363392989)], probes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1749931064590, 17779067548426536682, 16331708362748134360, 16577756010292749056, 15811243507926010316]
