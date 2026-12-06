@@ -29,6 +29,7 @@ mod routing {
     use raftor_domain::remote::Response;
     use raftor_domain::remote::Transport;
     use raftor_routing::Inbound;
+    use raftor_routing::ONE_WAY_WAIT;
     use raftor_routing::Outbound;
     use raftor_routing::Route;
     use raftor_routing::Router;
@@ -257,12 +258,7 @@ mod routing {
         let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
         let runtime = Arc::new(SimRuntime::new(1));
         (
-            Inbound::new(
-                Router::new(view.clone()),
-                NodeId(local),
-                runtime,
-                Duration::from_secs(5),
-            ),
+            Inbound::new(Router::new(view.clone()), NodeId(local), runtime),
             view,
         )
     }
@@ -321,7 +317,8 @@ mod routing {
     }
 
     /// A one-way message to a receiver behind the sender waits for its table too, within
-    /// the one-way wait.
+    /// [`ONE_WAY_WAIT`], and a message that names no owner on the receiver yet is admitted
+    /// once the receiver has applied it.
     #[tokio::test(start_paused = true)]
     async fn one_way_message_waits_for_the_senders_table() {
         let state = founded();
@@ -330,13 +327,25 @@ mod routing {
             .route(&grain())
             .unwrap();
 
-        let (behind, view) = inbound(state, 2);
+        let (behind, view) = inbound(state.clone(), 2);
         let admitted = tokio::spawn({
             let request = request(route, None);
             async move { behind.admit(&request).await }
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         view.0.send_replace(Arc::new(newer));
+        assert_eq!(admitted.await.unwrap(), Ok(()));
+
+        let first = Router::new(Arc::new(View(watch::Sender::new(Arc::new(state.clone())))))
+            .route(&grain())
+            .unwrap();
+        let (unbootstrapped, view) = inbound(ControlState::default(), 1);
+        let admitted = tokio::spawn({
+            let request = request(first, None);
+            async move { unbootstrapped.admit(&request).await }
+        });
+        tokio::time::sleep(ONE_WAY_WAIT / 2).await;
+        view.0.send_replace(Arc::new(state));
         assert_eq!(admitted.await.unwrap(), Ok(()));
     }
 }

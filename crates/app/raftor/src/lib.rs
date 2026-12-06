@@ -267,8 +267,7 @@ impl NodeBuilder {
         if let Some(cluster) = &self.cluster {
             let router = Router::new(Arc::clone(&cluster.view));
             let transport = Arc::new(cluster.network.clone());
-            let wait = self.config.call_timeout;
-            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime, wait));
+            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 

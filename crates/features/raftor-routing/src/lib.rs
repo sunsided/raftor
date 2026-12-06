@@ -25,6 +25,7 @@ mod inbound;
 mod outbound;
 
 pub use crate::inbound::Inbound;
+pub use crate::inbound::ONE_WAY_WAIT;
 pub use crate::outbound::Outbound;
 
 /// Where a call to a grain goes.
