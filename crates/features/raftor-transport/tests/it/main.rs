@@ -8,4 +8,6 @@ mod handshake;
 #[cfg(test)]
 mod message;
 #[cfg(test)]
+mod security;
+#[cfg(test)]
 mod tcp;

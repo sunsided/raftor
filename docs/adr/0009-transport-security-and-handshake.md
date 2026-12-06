@@ -51,3 +51,13 @@ reject mismatches.
   - In v1 every node registers the same grain types; the sets must be equal.
   - A later protocol keeps the magic and the version first, so an older node still reads
     the version and refuses it cleanly.
+- 2026-12-06: Security modes as built (`raftor_transport::security`).
+  - `resolve` checks the settings against the cluster size at startup: no mode means
+    `tls`, and `tls` without its CA, certificate and key is an error, never a fallback
+    to plaintext. Only a setting that names `mesh` runs without Raftor TLS.
+    `insecure_dev` with more than one node is refused.
+  - `tls` loads one CA as the only trust root on both sides: every node presents its
+    certificate and accepts only peers whose certificate that CA signed. Outgoing
+    connections check the peer's certificate against the name they dial.
+  - rustls 0.23.48 deprecates its ring provider for lacking post-quantum key exchange.
+    Raftor keeps ring as decided above, behind one scoped `#[expect(deprecated)]`.
