@@ -46,6 +46,9 @@ const STALE: u8 = 3;
 /// The kind byte of a [`Response::Moving`].
 const MOVING: u8 = 4;
 
+/// The fewest bytes a grain takes: its type id and key length.
+const MIN_GRAIN: usize = 6;
+
 /// The flag bit for a deadline.
 const HAS_DEADLINE: u8 = 1;
 /// The flag bit for a trace context.
@@ -229,7 +232,12 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
         Some(Duration::from_micros(input.u64()?))
     };
 
+    // Each grain takes at least its type id and key length: a count that the rest cannot
+    // hold is refused before it drives any work.
     let count = input.u16()?;
+    if usize::from(count).saturating_mul(MIN_GRAIN) > input.0.len() {
+        return Err(DecodeError::Truncated);
+    }
     let chain = (0..count)
         .map(|_| decode_grain(input))
         .collect::<Result<CallChain, _>>()?;
@@ -263,14 +271,18 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
 
 /// Append the answer `response` to call `id` to `out`.
 fn encode_answer(id: u64, response: &Response, out: &mut Vec<u8>) {
-    let (kind, body) = match response {
-        Response::Reply(bytes) => (REPLY, bytes.clone()),
-        Response::Stale { table_version } => (STALE, table_version.to_be_bytes().to_vec()),
-        Response::Moving { to } => (MOVING, to.0.to_be_bytes().to_vec()),
+    let kind = match response {
+        Response::Reply(_) => REPLY,
+        Response::Stale { .. } => STALE,
+        Response::Moving { .. } => MOVING,
     };
     out.push(kind);
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&body);
+    match response {
+        Response::Reply(bytes) => out.extend_from_slice(bytes),
+        Response::Stale { table_version } => out.extend_from_slice(&table_version.to_be_bytes()),
+        Response::Moving { to } => out.extend_from_slice(&to.0.to_be_bytes()),
+    }
 }
 
 /// Append `grain` to `out`: type id, key length, key.

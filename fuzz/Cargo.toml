@@ -13,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 raftor = { path = "../crates/app/raftor" }
 raftor-codec = { path = "../crates/platform/raftor-codec" }
+raftor-transport = { path = "../crates/features/raftor-transport" }
 
 [[bin]]
 name = "decode"
@@ -24,6 +25,13 @@ bench = false
 [[bin]]
 name = "reply"
 path = "fuzz_targets/reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
 test = false
 doc = false
 bench = false

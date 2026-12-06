@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 raftor-domain.workspace = true
 raftor-rt.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
 tracing.workspace = true
 
 [lints]

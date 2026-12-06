@@ -105,3 +105,36 @@ proptest! {
         }
     }
 }
+
+/// A call chain count that the rest of the message cannot hold is refused up front,
+/// before it drives any work.
+#[test]
+fn an_impossible_chain_count_is_refused() {
+    let request = Request {
+        call: RemoteCall {
+            grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(Vec::new())),
+            method: MethodId(1),
+            args: Vec::new(),
+            chain: CallChain::root(),
+            timeout: None,
+        },
+        shard: 0,
+        epoch: Epoch(0),
+        table_version: 0,
+    };
+    let mut bytes = Message::Call {
+        id: 0,
+        request,
+        trace: None,
+    }
+    .encode()
+    .unwrap();
+    // The chain count is the last field: no deadline, no trace, no arguments follow.
+    let count = bytes.len() - 2;
+    bytes[count..].copy_from_slice(&u16::MAX.to_be_bytes());
+
+    assert_eq!(
+        Message::decode(&bytes),
+        Err(raftor_transport::DecodeError::Truncated)
+    );
+}

@@ -25,6 +25,7 @@ mod message;
 
 pub use crate::connection::Client;
 pub use crate::connection::Handler;
+pub use crate::connection::MAX_IN_FLIGHT;
 pub use crate::connection::serve;
 pub use crate::frame::MAX_FRAME;
 pub use crate::frame::read_frame;

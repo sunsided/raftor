@@ -16,6 +16,8 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 
 use crate::frame::read_frame;
@@ -23,21 +25,51 @@ use crate::frame::write_frame;
 use crate::message::Message;
 use crate::message::TraceContext;
 
-/// The calls waiting for an answer, by id.
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
+/// The most calls one connection runs at once on the receiving side. Past it, [`serve`]
+/// stops reading until a call finishes, so a fast sender cannot spawn without bound.
+pub const MAX_IN_FLIGHT: usize = 1024;
 
-/// The calling side of a connection. Cheap to clone; clones share the connection.
-///
-/// A task reads answers and hands each to the call with its id. When the connection ends,
-/// every call in flight fails with [`CallError::Unavailable`].
-#[derive(Clone)]
-pub struct Client {
+/// The calls waiting for an answer on one connection.
+#[derive(Default)]
+struct Waiting {
+    /// The answer channels, by call id.
+    calls: HashMap<u64, oneshot::Sender<Response>>,
+    /// Whether the connection ended; no call may wait any more.
+    closed: bool,
+}
+
+/// [`Waiting`], shared by the callers and the task that reads answers.
+type Pending = Arc<Mutex<Waiting>>;
+
+/// Lock `pending`; a panic elsewhere does not stop answers.
+fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, Waiting> {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the clones of one [`Client`] share. Dropping it, with the last clone, stops the
+/// task that reads answers, which closes the stream.
+struct Shared {
     /// The write side; one frame at a time.
-    writer: Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
     /// The calls waiting for an answer.
     pending: Pending,
     /// The next call id.
-    next_id: Arc<AtomicU64>,
+    next_id: AtomicU64,
+    /// Held only to be dropped: that tells the reading task to stop.
+    _stop: oneshot::Sender<()>,
+}
+
+/// The calling side of a connection. Cheap to clone; clones share the connection, which
+/// closes when the last clone drops.
+///
+/// A task reads answers and hands each to the call with its id. When the connection ends,
+/// every call in flight, and every later call, fails with [`CallError::Unavailable`].
+#[derive(Clone)]
+pub struct Client {
+    /// The connection.
+    shared: Arc<Shared>,
 }
 
 impl Client {
@@ -48,12 +80,17 @@ impl Client {
     ) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         let pending = Pending::default();
-        runtime.spawn(Box::pin(read_answers(reader, pending.clone())));
+        let (stop, stopped) = oneshot::channel();
+        runtime.spawn(Box::pin(read_answers(reader, pending.clone(), stopped)));
 
-        Self {
-            writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
+        let shared = Shared {
+            writer: tokio::sync::Mutex::new(Box::new(writer)),
             pending,
-            next_id: Arc::new(AtomicU64::new(0)),
+            next_id: AtomicU64::new(0),
+            _stop: stop,
+        };
+        Self {
+            shared: Arc::new(shared),
         }
     }
 
@@ -61,43 +98,51 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`CallError::Unavailable`] when the connection fails or ends before the answer
-    /// arrives; [`CallError::Transport`] when the request cannot be encoded.
+    /// [`CallError::Unavailable`] when the connection has ended, or fails or ends before
+    /// the answer arrives; [`CallError::Transport`] when the request cannot be encoded.
     pub async fn call(
         &self,
         request: Request,
         trace: Option<TraceContext>,
     ) -> Result<Response, CallError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let shared = &self.shared;
+        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
         let bytes = Message::Call { id, request, trace }
             .encode()
             .map_err(|error| CallError::Transport(error.to_string()))?;
         let (answer, answered) = oneshot::channel();
-        self.lock_pending().insert(id, answer);
+        {
+            let mut waiting = lock(&shared.pending);
+            if waiting.closed {
+                return Err(CallError::Unavailable);
+            }
+            waiting.calls.insert(id, answer);
+        }
 
-        let written = write_frame(&mut *self.writer.lock().await, &bytes).await;
+        let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
         if let Err(error) = written {
-            self.lock_pending().remove(&id);
+            lock(&shared.pending).calls.remove(&id);
             tracing::debug!(%error, "sending a call failed");
             return Err(CallError::Unavailable);
         }
 
         answered.await.map_err(|_| CallError::Unavailable)
     }
-
-    /// The pending calls, locked; a panic elsewhere does not stop answers.
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Response>>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
-/// Hand each answer on `reader` to its call until the connection ends, then fail the rest
-/// by dropping their senders.
-async fn read_answers<R: AsyncRead + Send>(mut reader: ReadHalf<R>, pending: Pending) {
+/// Hand each answer on `reader` to its call until the connection ends or `stop` fires,
+/// then fail the calls still waiting and refuse new ones.
+async fn read_answers<R: AsyncRead + Send>(
+    mut reader: ReadHalf<R>,
+    pending: Pending,
+    mut stop: oneshot::Receiver<()>,
+) {
     loop {
-        let frame = match read_frame(&mut reader).await {
+        let frame = tokio::select! {
+            _ = &mut stop => break,
+            frame = read_frame(&mut reader) => frame,
+        };
+        let frame = match frame {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
@@ -107,17 +152,7 @@ async fn read_answers<R: AsyncRead + Send>(mut reader: ReadHalf<R>, pending: Pen
         };
 
         match Message::decode(&frame) {
-            Ok(Message::Answer { id, response }) => {
-                let waiting = pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id);
-                if let Some(waiting) = waiting
-                    && waiting.send(response).is_err()
-                {
-                    tracing::trace!(id, "the caller gave up before its answer arrived");
-                }
-            }
+            Ok(Message::Answer { id, response }) => deliver(&pending, id, response),
             Ok(Message::Call { .. }) => tracing::debug!("a call arrived on the calling side"),
             Err(error) => {
                 tracing::debug!(%error, "an answer did not decode");
@@ -126,10 +161,19 @@ async fn read_answers<R: AsyncRead + Send>(mut reader: ReadHalf<R>, pending: Pen
         }
     }
 
-    pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    let mut waiting = lock(&pending);
+    waiting.closed = true;
+    waiting.calls.clear();
+}
+
+/// Hand `response` to the call `id`, if it still waits.
+fn deliver(pending: &Pending, id: u64, response: Response) {
+    let waiting = lock(pending).calls.remove(&id);
+    if let Some(waiting) = waiting
+        && waiting.send(response).is_err()
+    {
+        tracing::trace!(id, "the caller gave up before its answer arrived");
+    }
 }
 
 /// What the receiving side runs for each call: the request and its caller's trace
@@ -138,8 +182,8 @@ pub type Handler =
     Arc<dyn Fn(Request, Option<TraceContext>) -> BoxFuture<'static, Response> + Send + Sync>;
 
 /// Serve the calls arriving on `stream` with `handler`, each on its own task of `runtime`,
-/// so a slow call does not hold up the ones behind it. Returns when the peer closes the
-/// stream.
+/// so a slow call does not hold up the ones behind it, and at most [`MAX_IN_FLIGHT`] at
+/// once. Returns when the peer closes the stream.
 ///
 /// # Errors
 ///
@@ -151,6 +195,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
 ) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     while let Some(frame) = read_frame(&mut reader).await? {
         let message = Message::decode(&frame)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -161,21 +206,24 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
             ));
         };
 
-        runtime.spawn(Box::pin(answer(
-            id,
-            handler(request, trace),
-            writer.clone(),
-        )));
+        let slot = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("the call slots closed"))?;
+        let response = handler(request, trace);
+        runtime.spawn(Box::pin(answer(id, response, writer.clone(), slot)));
     }
 
     Ok(())
 }
 
-/// Wait for `response` and write it as the answer to call `id`.
+/// Wait for `response` and write it as the answer to call `id`, then free `slot`.
 async fn answer<S: AsyncWrite>(
     id: u64,
     response: BoxFuture<'static, Response>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
+    slot: OwnedSemaphorePermit,
 ) {
     let response = response.await;
     let bytes = match (Message::Answer { id, response }).encode() {
@@ -189,4 +237,5 @@ async fn answer<S: AsyncWrite>(
     if let Err(error) = write_frame(&mut *writer.lock().await, &bytes).await {
         tracing::debug!(%error, "writing an answer failed");
     }
+    drop(slot);
 }

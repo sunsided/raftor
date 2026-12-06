@@ -33,12 +33,17 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(stream: &mut W, bytes: &[u8]) ->
 /// Fails when the stream fails, ends inside a frame, or announces a frame longer than
 /// [`MAX_FRAME`].
 pub async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R) -> io::Result<Option<Vec<u8>>> {
+    // Only an end before the first byte is clean; inside the length it is an error.
     let mut len = [0; 4];
-    match stream.read_exact(&mut len).await {
+    let Some((first, rest)) = len.split_first_mut() else {
+        return Ok(None);
+    };
+    match stream.read_exact(std::slice::from_mut(first)).await {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
+    stream.read_exact(rest).await?;
 
     let len = usize::try_from(u32::from_be_bytes(len))
         .ok()
