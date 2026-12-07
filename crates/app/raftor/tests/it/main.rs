@@ -12,6 +12,8 @@ mod idle;
 mod lease;
 mod one_way;
 mod poison;
+#[cfg(test)]
+mod process;
 mod quarantine;
 #[cfg(test)]
 mod raft_tcp;

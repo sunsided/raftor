@@ -1,0 +1,271 @@
+//! [`Server`]: one node of a cluster over TCP, from its configuration to its leave.
+//!
+//! [`Server::start`] composes the pieces in the order the network needs:
+//!
+//! ```mermaid
+//! flowchart TD
+//!     A[resolve security] --> B[load node id, bind port]
+//!     B --> C[open Raft log, build Raft]
+//!     C --> D[build grain node, serve port]
+//!     D --> E[join or bootstrap]
+//!     E --> F[handoff and voter maintenance]
+//! ```
+//!
+//! The grain node is built before the join, since the network states its Cluster Id and
+//! refuses to dial until it is attached. [`Server::stop`] leaves the cluster: the node
+//! hands off its Shards while it still serves.
+//!
+//! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)): a
+//! Shard that moves to another node starts its grains anew there.
+
+mod config;
+
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver as _;
+use raftor_control::ControlStateMachine;
+use raftor_control::RaftControlNode;
+use raftor_domain::control::Command;
+use raftor_domain::control::NodeId;
+use raftor_domain::control::Rejection;
+use raftor_membership::Startup;
+use raftor_membership::StaticDiscovery;
+use raftor_raft_store::FjallLogStore;
+use raftor_rt::RuntimeRef;
+use raftor_rt::TokioRuntime;
+use raftor_rt::net::TcpListener;
+use raftor_transport::security;
+use raftor_transport::security::SecurityError;
+
+use crate::AddressBook;
+use crate::Node;
+use crate::NodeBuilder;
+use crate::RaftNetwork;
+use crate::TcpNetwork;
+pub use crate::server::config::ConfigError;
+pub use crate::server::config::ServerConfig;
+
+/// How long a node that took over Shards waits before it serves them, so the old owner's
+/// lease runs out first.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// How long [`Server::stop`] tries to hand off this node's Shards.
+const LEAVE_LIMIT: Duration = Duration::from_secs(60);
+
+openraft::declare_raft_types!(
+    /// The control plane's Raft types in a server: commands on tokio, nodes by address.
+    pub TypeConfig:
+        D = Command,
+        R = Result<(), Rejection>,
+        Node = BasicNode,
+);
+
+/// This server's control node.
+type Control = RaftControlNode<TypeConfig>;
+
+/// A running node: its control plane, its grain node, and the port they share.
+pub struct Server {
+    /// Its id, kept in the data directory.
+    id: NodeId,
+    /// Its control node over Raft.
+    control: Arc<Control>,
+    /// Its network, for membership RPCs.
+    network: TcpNetwork,
+    /// Its grain node.
+    node: Node,
+    /// Runs its background tasks.
+    runtime: RuntimeRef,
+}
+
+/// Why a server did not start or stop cleanly.
+#[derive(Debug)]
+pub enum ServerError {
+    /// The security settings do not run (ADR 0009).
+    Security(SecurityError),
+    /// The data directory, the port, the Raft log or a peer failed.
+    Io(io::Error),
+    /// Raft did not start or stop.
+    Raft(String),
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Security(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
+            Self::Raft(reason) => write!(f, "Raft failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl From<io::Error> for ServerError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl Server {
+    /// Start a node with `config`, its grain types registered by `register`, and return
+    /// once it is a member of the cluster.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Security`] when the security settings are refused, before anything
+    /// binds; [`ServerError::Io`] when the data directory, the port or the Raft log fail;
+    /// [`ServerError::Raft`] when Raft does not start or the join fails.
+    pub async fn start(
+        config: &ServerConfig,
+        register: impl FnOnce(NodeBuilder) -> NodeBuilder,
+    ) -> Result<Self, ServerError> {
+        let security = security::resolve(&config.security, config.cluster_size())
+            .map_err(ServerError::Security)?;
+        let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
+        let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
+        let listener = TcpListener::bind(&config.listen).await?;
+
+        let slot = Arc::new(OnceLock::new());
+        let network = TcpNetwork::new(security, membership_addresses(Arc::clone(&slot)));
+        let control = Arc::new(open_raft(id, &network, config).await?);
+        slot.get_or_init(|| Arc::clone(&control));
+        let builder =
+            Node::builder()
+                .runtime(Arc::clone(&runtime))
+                .cluster(id, control.clone(), &network);
+        let node = register(builder).build();
+        network.serve_control(Arc::clone(&control));
+        serve(&network, listener, &*runtime);
+
+        let server = Self {
+            id,
+            control,
+            network,
+            node,
+            runtime,
+        };
+        server.join(config).await?;
+        server.run_background();
+        tracing::info!(node = id.0, address = %config.advertise, "the node joined");
+
+        Ok(server)
+    }
+
+    /// This node's id.
+    #[must_use]
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// The grain node, for calls made on this node.
+    #[must_use]
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// Leave the cluster: hand off this node's Shards while it still serves, then stop
+    /// Raft. Whether the Shards left before the time limit.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Io`] when the drain cannot be requested; [`ServerError::Raft`] when
+    /// Raft does not shut down.
+    pub async fn stop(self) -> Result<bool, ServerError> {
+        let left = raftor_membership::leave(
+            self.id,
+            &self.network,
+            &*self.control,
+            &*self.runtime,
+            LEAVE_LIMIT,
+        )
+        .await?;
+        self.control
+            .raft()
+            .shutdown()
+            .await
+            .map_err(|error| ServerError::Raft(error.to_string()))?;
+
+        Ok(left)
+    }
+
+    /// Become a member: join through the seeds, or found the cluster on the bootstrap node.
+    async fn join(&self, config: &ServerConfig) -> Result<(), ServerError> {
+        let startup = Startup {
+            node: self.id,
+            addr: config.advertise.clone(),
+            bootstrap: config.bootstrap,
+        };
+        let discovery = StaticDiscovery::new(config.seeds.clone());
+        raftor_membership::join_or_bootstrap(
+            &startup,
+            &discovery,
+            &self.network,
+            &*self.control,
+            &*self.runtime,
+        )
+        .await
+        .map_err(|error| ServerError::Raft(error.to_string()))
+    }
+
+    /// Complete Handoffs and keep the voter count, while this node leads.
+    fn run_background(&self) {
+        let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
+        self.runtime.spawn(Box::pin(async move {
+            raftor_handoff::run(&*control, &*runtime, DRAIN).await;
+        }));
+        let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
+        self.runtime.spawn(Box::pin(async move {
+            raftor_membership::maintain(&*control, &*runtime).await;
+        }));
+    }
+}
+
+/// Serve `listener` on `network`, on a task of `runtime`, for as long as the process runs.
+fn serve(network: &TcpNetwork, listener: TcpListener, runtime: &dyn raftor_rt::Runtime) {
+    let network = network.clone();
+    runtime.spawn(Box::pin(async move { network.serve(listener).await }));
+}
+
+/// A Raft instance for node `id`, its log in the data directory, its RPCs over `network`.
+async fn open_raft(
+    id: NodeId,
+    network: &TcpNetwork,
+    config: &ServerConfig,
+) -> Result<Control, ServerError> {
+    let raft_error = |error: &dyn fmt::Display| ServerError::Raft(error.to_string());
+    let log_store = FjallLogStore::<TypeConfig>::open(config.data_dir.join("raft"))?.inline_io();
+    let machine = ControlStateMachine::with_store(log_store.snapshots()?)?;
+    let settings = openraft::Config::default()
+        .validate()
+        .map_err(|e| raft_error(&e))?;
+    let raft = openraft::Raft::new(
+        id.0,
+        Arc::new(settings),
+        RaftNetwork::<TypeConfig>::new(network.raft_dial()),
+        log_store,
+        machine.clone(),
+    )
+    .await
+    .map_err(|e| raft_error(&e))?;
+
+    Ok(RaftControlNode::new(id, raft, machine))
+}
+
+/// Where each node listens, as the Raft membership of the control node in `control` says,
+/// once it is set.
+#[must_use]
+pub fn membership_addresses<C>(control: Arc<OnceLock<Arc<RaftControlNode<C>>>>) -> AddressBook
+where
+    C: raftor_control::ControlConfig<Node = BasicNode>,
+{
+    Arc::new(move |node: NodeId| {
+        let metrics = control.get()?.raft().metrics().borrow_watched().clone();
+        let entry = metrics.membership_config.membership().get_node(&node.0)?;
+        Some(entry.addr.clone())
+    })
+}

@@ -127,9 +127,15 @@ pub use crate::network::Network;
 pub use crate::network::RaftConnection;
 pub use crate::network::RaftNetwork;
 pub use crate::network::TcpNetwork;
+pub use crate::server::ConfigError;
+pub use crate::server::Server;
+pub use crate::server::ServerConfig;
+pub use crate::server::ServerError;
+pub use crate::server::membership_addresses;
 pub use raftor_transport::security;
 
 mod network;
+mod server;
 
 /// One Raftor node: hosts every registered grain type's activations.
 #[derive(Clone)]
