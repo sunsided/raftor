@@ -102,6 +102,21 @@ async fn timers_run_as_exclusive_turns_without_keeping_alive() {
     );
 }
 
+/// A timer whose grain is busy for many periods queues one tick, not one per period: once
+/// the grain is free, it does not run the missed ticks back to back (issue #189).
+#[tokio::test(start_paused = true)]
+async fn a_busy_grain_queues_one_tick() {
+    let node = node().grain::<Ticker>().build();
+    let ticker: TickerRef = node.get(1);
+    ticker.start().await.unwrap();
+
+    assert_eq!(ticker.stall().await, Err(raftor::CallError::Timeout));
+
+    // The stall spans the default call timeout of many periods; without the fix, every
+    // missed tick runs here (29 of them).
+    assert_eq!(ticker.ticks().await, Ok(1), "only the queued tick runs");
+}
+
 /// A grain without methods: only a timer and an activation hook.
 #[derive(Default)]
 pub struct Silent;
