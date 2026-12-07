@@ -121,8 +121,20 @@ mod store_model {
         }
     }
 
-    /// Open the store in `dir`.
+    /// Open the store in `dir`. fjall's background workers release the database's lock a
+    /// moment after the last handle drops, so a reopen right after a drop may find it
+    /// still locked: it is tried again for up to a second.
     fn open(dir: &TempDir) -> FjallLogStore<TypeConfig> {
+        for _ in 0..100 {
+            match FjallLogStore::open(dir.path()) {
+                Ok(store) => return store,
+                Err(error) if format!("{error:?}").contains("Locked") => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("open store: {error:?}"),
+            }
+        }
+
         FjallLogStore::open(dir.path()).expect("open store")
     }
 
