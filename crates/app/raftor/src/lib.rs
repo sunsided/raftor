@@ -147,6 +147,11 @@ use raftor_routing::Outbound;
 use raftor_routing::Placements;
 use raftor_routing::Router;
 
+pub use crate::client::Client;
+pub use crate::client::ClientBuilder;
+pub use crate::gateway::CLIENT_IN_FLIGHT;
+pub use crate::gateway::MAX_CLIENTS;
+pub use crate::gateway::SETUP_LIMIT;
 pub use crate::network::AddressBook;
 pub use crate::network::Dial;
 pub use crate::network::Listener;
@@ -164,6 +169,8 @@ pub use crate::server::membership_addresses;
 pub use raftor_transport::TrafficKind;
 pub use raftor_transport::security;
 
+mod client;
+mod gateway;
 mod network;
 mod server;
 
@@ -172,9 +179,8 @@ mod server;
 pub struct Node {
     /// The activations.
     host: Arc<Host>,
-    /// Calls to other nodes, how long a migration waits, and the time it waits by; `None`
-    /// for a node without a cluster.
-    outbound: Option<(Arc<Outbound>, Duration, RuntimeRef)>,
+    /// How the node routes calls to other nodes; `None` for a node without a cluster.
+    routes: Option<gateway::Routes>,
 }
 
 impl Node {
@@ -200,6 +206,24 @@ impl Node {
         self.host.activation_count()
     }
 
+    /// Serve [`Client`]s that are not members on `listener`, protected by `security`, for
+    /// as long as the listener accepts (issue #125): the node is their gateway, and routes
+    /// their calls as it routes its own. See [`security::GatewaySecurity`] for who may
+    /// connect, and [`MAX_CLIENTS`], [`CLIENT_IN_FLIGHT`] and [`SETUP_LIMIT`] for the
+    /// bounds. A node without a cluster serves none and returns at once.
+    pub async fn serve_gateway(
+        &self,
+        listener: tokio::net::TcpListener,
+        security: security::GatewaySecurity,
+    ) {
+        let Some(routes) = self.routes.clone() else {
+            tracing::warn!("a node without a cluster serves no gateway");
+            return;
+        };
+
+        gateway::serve(listener, routes, security).await;
+    }
+
     /// Move the single activation of `grain`, a grain of a non-owner [`Placement`], to
     /// node `to` (issue #128). Its Shard Owner holds the grain's calls while it moves: the
     /// node running it runs what is queued, hands over the migration context of its
@@ -214,7 +238,8 @@ impl Node {
     /// is unknown or its shard is moving; [`CallError::Timeout`] after the call timeout;
     /// a [`CallError`] of the transport when the owner cannot be reached.
     pub async fn migrate(&self, grain: GrainId, to: NodeId) -> Result<bool, CallError> {
-        let (outbound, timeout, runtime) = self.outbound.clone().ok_or(CallError::Unavailable)?;
+        let routes = self.routes.clone().ok_or(CallError::Unavailable)?;
+        let (outbound, timeout, runtime) = (routes.outbound, routes.call_timeout, routes.runtime);
         let call = RemoteCall {
             grain,
             interface: InterfaceId(0),
@@ -443,7 +468,7 @@ impl NodeBuilder {
         if let Some(lease) = self.lease {
             builder = builder.lease(lease);
         }
-        let (mut inbound, mut outbound) = (None, None);
+        let (mut inbound, mut routes) = (None, None);
         if let Some(cluster) = &self.cluster {
             let placements = Placements::new(
                 self.placements,
@@ -451,19 +476,10 @@ impl NodeBuilder {
                 self.incarnation,
                 runtime.clone(),
             );
-            let router = Router::placing(Arc::clone(&cluster.view), placements);
-            let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
-            let sending: Arc<dyn raftor_domain::remote::Transport> = transport.clone();
-            let receiver =
-                Inbound::new(router.clone(), cluster.id, runtime.clone()).migrating(&sending);
-            inbound = Some((receiver, Arc::clone(&transport), router.clone()));
-            let sender = Arc::new(Outbound::new(router, cluster.id, transport));
-            outbound = Some((
-                Arc::clone(&sender),
-                self.config.call_timeout,
-                runtime.clone(),
-            ));
-            builder = builder.remote(sender);
+            let (receiving, sending) =
+                wire_cluster(cluster, placements, self.config.call_timeout, &runtime);
+            builder = builder.remote(sending.outbound.clone());
+            (inbound, routes) = (Some(receiving), Some(sending));
         }
 
         let host = self
@@ -485,8 +501,32 @@ impl NodeBuilder {
             runtime.spawn(Box::pin(follow));
         }
 
-        Node { host, outbound }
+        Node { host, routes }
     }
+}
+
+/// The routing of node `cluster` by `placements`: what admits calls from other nodes,
+/// the loopback that carries calls to this node, and the router, then how its own calls go
+/// out, within `call_timeout` on `runtime`.
+fn wire_cluster(
+    cluster: &Cluster,
+    placements: Placements,
+    call_timeout: Duration,
+    runtime: &RuntimeRef,
+) -> ((Inbound, Arc<Loopback>, Router), gateway::Routes) {
+    let router = Router::placing(Arc::clone(&cluster.view), placements);
+    let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
+    let carrier: Arc<dyn raftor_domain::remote::Transport> = transport.clone();
+    let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone()).migrating(&carrier);
+    let outbound = Arc::new(Outbound::new(router.clone(), cluster.id, carrier));
+    let going = gateway::Routes {
+        outbound,
+        call_timeout,
+        runtime: runtime.clone(),
+        view: Arc::clone(&cluster.view),
+    };
+
+    ((receiver, transport, router), going)
 }
 
 /// Whenever the routes in `view` change, note the change for placement as node `local`

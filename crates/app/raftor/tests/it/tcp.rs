@@ -79,9 +79,9 @@ pub(crate) fn tls_with_impostor() -> (Scratch, Security, Security) {
 /// not the name in their membership entries.
 pub(crate) const IMPOSTOR: &str = "127.0.0.1";
 
-/// Mutual TLS settings with a certificate for `name` that `issuer` signed, its files in
-/// `dir` under `stem`, beside the CA's `ca.pem`.
-fn signed(dir: &Path, stem: &str, name: &str, issuer: &Issuer<'_, KeyPair>) -> Security {
+/// A certificate for `name` that `issuer` signed, its files in `dir` under `stem`, beside
+/// the CA's `ca.pem`.
+pub(crate) fn sign(dir: &Path, stem: &str, name: &str, issuer: &Issuer<'_, KeyPair>) -> TlsFiles {
     let key = KeyPair::generate().unwrap();
     let certificate = CertificateParams::new(vec![name.to_owned()])
         .unwrap()
@@ -94,22 +94,42 @@ fn signed(dir: &Path, stem: &str, name: &str, issuer: &Issuer<'_, KeyPair>) -> S
     };
     std::fs::write(&files.cert, certificate.pem()).unwrap();
     std::fs::write(&files.key, key.serialize_pem()).unwrap();
+
+    files
+}
+
+/// A new CA, its certificate written to `path`, and its issuer.
+pub(crate) fn authority(path: &Path) -> Issuer<'static, KeyPair> {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = params.self_signed(&key).unwrap();
+    std::fs::write(path, ca.pem()).unwrap();
+
+    Issuer::new(params, key)
+}
+
+/// Mutual TLS settings with a certificate for `name` that `issuer` signed, its files in
+/// `dir` under `stem`, beside the CA's `ca.pem`.
+fn signed(dir: &Path, stem: &str, name: &str, issuer: &Issuer<'_, KeyPair>) -> Security {
+    let files = sign(dir, stem, name, issuer);
     let settings = Settings {
         mode: None,
         tls: Some(files),
+        client_ca: None,
     };
 
     resolve(&settings, 3).unwrap()
 }
 
 /// One node of a test cluster, serving on its own port.
-struct Running {
+pub(crate) struct Running {
     /// The node.
-    node: Node,
+    pub(crate) node: Node,
     /// Its network, to serve again after a restart.
     network: TcpNetwork,
     /// Where it listens.
-    address: SocketAddr,
+    pub(crate) address: SocketAddr,
     /// The task that serves its port.
     serving: JoinHandle<()>,
 }
@@ -128,7 +148,7 @@ async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Runnin
 }
 
 /// Nodes 1 to 3 as [`cluster`] builds them, each configured by `configure` with its id.
-async fn cluster_with(
+pub(crate) async fn cluster_with(
     view: &Arc<dyn ControlView>,
     security: &Security,
     configure: impl Fn(NodeBuilder, u64) -> NodeBuilder,

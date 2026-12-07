@@ -160,6 +160,13 @@ pub trait Remote: Send + Sync {
         !self.is_remote(grain)
     }
 
+    /// Whether a one-way message, a call without a deadline, can be delivered; when not,
+    /// sending one fails at once, instead of being lost unseen. A client, which reaches
+    /// grains only through a gateway that answers every call, cannot (issue #125).
+    fn carries_one_way(&self) -> bool {
+        true
+    }
+
     /// Deliver `call` to the grain's owner and return the encoded reply.
     ///
     /// # Errors

@@ -8,6 +8,8 @@ mod codec;
 mod deadline;
 mod deadlock;
 mod gate;
+#[cfg(test)]
+mod gateway;
 mod idle;
 mod lease;
 mod migration;

@@ -42,6 +42,9 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     /// Where the Shard Owner activates grains of this type (`#[grain(prefer_local)]`,
     /// issue #127); [`Placement::Owner`] by default.
     const PLACEMENT: Placement = Placement::Owner;
+    /// Whether calls to this type never leave their node (`#[grain(local)]`): they are not
+    /// encoded, so no other node and no client can make them.
+    const LOCAL: bool = false;
     /// Whether a single activation of this type stays where it is (`#[grain(immovable)]`,
     /// issue #128): its owner refuses to migrate it.
     const IMMOVABLE: bool = false;

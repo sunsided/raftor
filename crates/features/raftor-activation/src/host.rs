@@ -722,7 +722,8 @@ impl<G: Grain> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Unavailable`] when the grain is `local`, so its calls cannot be encoded.
+    /// [`CallError::Unavailable`] when the grain is `local`, so its calls cannot be encoded,
+    /// or the message is one-way and `remote` carries none ([`Remote::carries_one_way`]).
     fn send_remote(
         &self,
         remote: &dyn Remote,
@@ -730,6 +731,10 @@ impl<G: Grain> GrainRef<G> {
         chain: CallChain,
         control: CallControl,
     ) -> Result<(), CallError> {
+        if control.deadline.is_none() && !remote.carries_one_way() {
+            return Err(CallError::Unavailable);
+        }
+
         let encoded = G::encode_call(request).ok_or(CallError::Unavailable)?;
         let runtime = self.arena.runtime();
         let timeout = control

@@ -133,6 +133,8 @@ pub struct Server {
     config: ServerConfig,
     /// Where its admin endpoint listens, if it has one.
     admin: Option<std::net::SocketAddr>,
+    /// Where its gateway listens, with the port it got; `None` without one (issue #125).
+    gateway: Option<std::net::SocketAddr>,
     /// The number it drew at this start, which it renews its shards under (issue #127).
     incarnation: u64,
 }
@@ -192,11 +194,15 @@ impl Server {
         config: &ServerConfig,
         register: impl FnOnce(NodeBuilder) -> NodeBuilder,
     ) -> Result<Self, ServerError> {
-        let security = resolve_security(config)?;
+        let (security, gateway_security) = resolve_security(config)?;
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
         let (listener, cluster_listener, cluster_port) = bind_listeners(config).await?;
         let admin = admin::bind(config.admin_listen.as_deref()).await?;
+        let gateway = match &config.gateway_listen {
+            Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+            None => None,
+        };
         let config = &config.with_bound_ports(listener.port()?, cluster_port);
 
         let slot = Arc::new(OnceLock::new());
@@ -228,6 +234,7 @@ impl Server {
             address
         });
 
+        let gateway_address = serve_gateway(&node, gateway, gateway_security, &*runtime)?;
         let server = Self {
             id,
             control,
@@ -236,6 +243,7 @@ impl Server {
             runtime,
             config: config.clone(),
             admin: admin_address,
+            gateway: gateway_address,
             incarnation,
         };
         server.join(config).await?;
@@ -260,6 +268,13 @@ impl Server {
     #[must_use]
     pub fn admin_address(&self) -> Option<std::net::SocketAddr> {
         self.admin
+    }
+
+    /// Where this node's gateway listens for clients, with the port it got; `None` without
+    /// one (issue #125).
+    #[must_use]
+    pub fn gateway_address(&self) -> Option<std::net::SocketAddr> {
+        self.gateway
     }
 
     /// Where this node serves grain calls.
@@ -420,13 +435,47 @@ fn serve(
     }));
 }
 
-/// The security that `config` names, checked to serve every address it gives.
+/// Serve `node`'s gateway on `listener`, protected by `security`, on a task of `runtime`;
+/// where it listens. `None` without a listener.
 ///
 /// # Errors
 ///
-/// [`ServerError::Security`] when the settings do not resolve, or a QUIC address runs
-/// without TLS.
-fn resolve_security(config: &ServerConfig) -> Result<security::Security, ServerError> {
+/// [`ServerError::Io`] when the listener's address cannot be read.
+fn serve_gateway(
+    node: &Node,
+    listener: Option<tokio::net::TcpListener>,
+    security: Option<security::GatewaySecurity>,
+    runtime: &dyn raftor_rt::Runtime,
+) -> Result<Option<std::net::SocketAddr>, ServerError> {
+    let (Some(listener), Some(security)) = (listener, security) else {
+        return Ok(None);
+    };
+
+    let address = listener.local_addr()?;
+    let node = node.clone();
+    runtime.spawn(Box::pin(async move {
+        node.serve_gateway(listener, security).await;
+    }));
+
+    Ok(Some(address))
+}
+
+/// The security that `config` names, checked to serve every address it gives, and its
+/// gateway's, if it serves one.
+///
+/// # Errors
+///
+/// [`ServerError::Security`] when the settings do not resolve, a QUIC address runs
+/// without TLS, or the gateway's settings do not resolve.
+fn resolve_security(
+    config: &ServerConfig,
+) -> Result<(security::Security, Option<security::GatewaySecurity>), ServerError> {
+    let gateway = config
+        .gateway_listen
+        .as_ref()
+        .map(|_| security::resolve_gateway(&config.security))
+        .transpose()
+        .map_err(ServerError::Security)?;
     let security = security::resolve(&config.security, config.cluster_size())
         .map_err(ServerError::Security)?;
     let quic = std::iter::once(&config.listen)
@@ -436,7 +485,7 @@ fn resolve_security(config: &ServerConfig) -> Result<security::Security, ServerE
         return Err(ServerError::Security(SecurityError::QuicNeedsTls));
     }
 
-    Ok(security)
+    Ok((security, gateway))
 }
 
 /// A Raft instance for node `id`, its log in the data directory, its RPCs over `network`.
