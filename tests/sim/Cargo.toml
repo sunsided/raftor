@@ -21,6 +21,8 @@ raftor-domain.workspace = true
 raftor-membership.workspace = true
 raftor-rt.workspace = true
 raftor-raft-store.workspace = true
+raftor-replica.workspace = true
+fjall.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true
 tempfile = "3.4.0"

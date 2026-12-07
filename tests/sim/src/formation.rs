@@ -98,6 +98,9 @@ struct Grains {
     drain: Duration,
     /// How often the leader moves a shard to even out shard counts; `None` never does.
     balance: Option<Duration>,
+    /// Whether [`Counter`] keeps its records in replica groups, each host with storage of
+    /// its own for everything else instead of the shared one.
+    replicated: bool,
 }
 
 impl Formation {
@@ -157,11 +160,26 @@ impl Formation {
             storage: Arc::new(MemoryStorage::new()),
             drain: DRAIN,
             balance: None,
+            replicated: false,
         };
         Self {
             grains: Some(grains),
             ..Self::new(seed)
         }
+    }
+
+    /// This formation, made [`Formation::with_grains`], with [`Counter`] records in replica
+    /// groups (issue #130): no store is shared, so only the groups carry a counter from one
+    /// owner to the next.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a formation without grains.
+    #[must_use]
+    pub fn replicating(mut self) -> Self {
+        let grains = self.grains.as_mut().expect("a formation with grains");
+        grains.replicated = true;
+        self
     }
 
     /// This formation, with hosts that also run voter maintenance and dead-node detection,
@@ -364,13 +382,7 @@ impl HostStart {
         self.report(|members| members.joined.insert(self.name.clone()));
 
         if let Some(shared) = &self.grains {
-            let view: Arc<dyn ControlView> = node.clone();
-            let grains = raftor::Node::builder()
-                .runtime(runtime.clone())
-                .storage(shared.storage.clone())
-                .cluster(id, view, &shared.network)
-                .grain::<Counter>()
-                .build();
+            let grains = self.grain_node(id, &node, &runtime, shared).await?;
             self.report(|members| members.grain_nodes.insert(self.name.clone(), grains));
 
             let (handoffs, runtime_ref, drain) = (node.clone(), runtime.clone(), shared.drain);
@@ -390,6 +402,41 @@ impl HostStart {
         }
         std::future::pending::<()>().await;
         Ok(())
+    }
+
+    /// This host's grain node, as node `id` of `control`, with replica groups if `shared`
+    /// asks for them.
+    async fn grain_node(
+        &self,
+        id: NodeId,
+        control: &Arc<ControlNode>,
+        runtime: &Arc<SimRuntime>,
+        shared: &Grains,
+    ) -> std::io::Result<raftor::Node> {
+        let view: Arc<dyn ControlView> = control.clone();
+        let builder = raftor::Node::builder()
+            .runtime(runtime.clone())
+            .cluster(id, view.clone(), &shared.network)
+            .grain::<Counter>();
+        if !shared.replicated {
+            return Ok(builder.storage(shared.storage.clone()).build());
+        }
+
+        let disk = self.disk.join("replicas");
+        let groups = crate::replicas::start(
+            id.0,
+            self.seed,
+            &disk,
+            view,
+            self.shared.clone(),
+            &self.config,
+        )
+        .await?;
+        Ok(builder
+            .storage(Arc::new(MemoryStorage::new()))
+            .replicate::<Counter>()
+            .replica_groups(groups)
+            .build())
     }
 
     /// Report every change of `lease`, for as long as the host runs.
