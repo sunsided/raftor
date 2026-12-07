@@ -20,6 +20,7 @@ mod op;
 mod records;
 mod rpc;
 
+pub use crate::host::DEFAULT_LIMIT;
 pub use crate::host::Groups;
 pub use crate::network::Transport;
 pub use crate::op::Op;

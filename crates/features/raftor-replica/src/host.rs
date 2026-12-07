@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use openraft::ReadPolicy;
 use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::storage::RaftLogStorage as _;
+use openraft::type_config::TypeConfigExt as _;
 use raftor_domain::BoxFuture;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
@@ -86,13 +88,20 @@ pub struct Groups<C: ReplicaConfig> {
     transport: Arc<dyn Transport>,
     /// Every group's Raft configuration.
     config: Arc<openraft::Config>,
+    /// How long one read, write or clear may take, leadership included, before it fails
+    /// with [`StorageError::Unavailable`]; nothing else bounds a storage call.
+    limit: Duration,
+    /// Write the logs without fsync, for deterministic simulation
+    /// ([`FjallLogStore::inline_io`]).
+    inline_io: bool,
     /// The open groups, by their shard's first hash. A lock held while a group opens, so a
     /// group opens once.
     open: tokio::sync::Mutex<BTreeMap<u64, Group<C>>>,
 }
 
 impl<C: ReplicaConfig> Groups<C> {
-    /// The groups of node `node`, kept in `db`, which holds nothing else.
+    /// The groups of node `node`, kept in `db`, which holds nothing else, with openraft's
+    /// default timing and a limit of [`DEFAULT_LIMIT`] per operation.
     ///
     /// # Errors
     ///
@@ -103,24 +112,42 @@ impl<C: ReplicaConfig> Groups<C> {
         view: Arc<dyn ControlView>,
         transport: Arc<dyn Transport>,
     ) -> io::Result<Self> {
-        let config = openraft::Config {
-            enable_elect: false,
-            enable_heartbeat: false,
-            // A returning old owner must not campaign on its own.
-            enable_leader_restore: Some(false),
-            ..openraft::Config::default()
-        }
-        .validate()
-        .map_err(io::Error::other)?;
-
         Ok(Self {
             node,
             db,
             view,
             transport,
-            config: Arc::new(config),
+            config: Arc::new(group_config(openraft::Config::default())?),
+            limit: DEFAULT_LIMIT,
+            inline_io: false,
             open: tokio::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Time the groups as `config` does. Elections, heartbeats and leader restore stay off
+    /// whatever `config` says.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configuration does not validate.
+    pub fn raft_config(mut self, config: openraft::Config) -> io::Result<Self> {
+        self.config = Arc::new(group_config(config)?);
+        Ok(self)
+    }
+
+    /// Fail a read, write or clear that takes longer than `limit`.
+    #[must_use]
+    pub fn limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Write the logs without fsync and complete every write on the calling task, for
+    /// deterministic simulation; never outside tests ([`FjallLogStore::inline_io`]).
+    #[must_use]
+    pub fn inline_io(mut self) -> Self {
+        self.inline_io = true;
+        self
     }
 
     /// Stop every open group, as the node stops. Their logs and snapshots stay.
@@ -189,7 +216,7 @@ impl<C: ReplicaConfig> Groups<C> {
             return Ok(!opened.is_empty());
         }
 
-        let mut log = FjallLogStore::<C>::group(self.db.clone(), group)?;
+        let mut log = self.log(group)?;
         let state = log.get_log_state().await?;
         let vote = openraft::storage::RaftLogReader::read_vote(&mut log).await?;
 
@@ -203,7 +230,7 @@ impl<C: ReplicaConfig> Groups<C> {
             return Ok(opened.clone());
         }
 
-        let log = FjallLogStore::<C>::group(self.db.clone(), group)?;
+        let log = self.log(group)?;
         let records = Records::with_store(log.snapshots()?)?;
         let network = Network {
             group,
@@ -224,6 +251,26 @@ impl<C: ReplicaConfig> Groups<C> {
         open.insert(group, opened.clone());
 
         Ok(opened)
+    }
+
+    /// The log of group `group`.
+    fn log(&self, group: u64) -> io::Result<FjallLogStore<C>> {
+        let log = FjallLogStore::<C>::group(self.db.clone(), group)?;
+        Ok(if self.inline_io { log.inline_io() } else { log })
+    }
+
+    /// `operation`, or [`StorageError::Unavailable`] once it takes longer than the limit.
+    async fn bounded<T>(
+        &self,
+        operation: impl Future<Output = Result<T, StorageError>>,
+    ) -> Result<T, StorageError> {
+        tokio::select! {
+            done = operation => done,
+            () = C::sleep(self.limit) => Err(StorageError::Unavailable(format!(
+                "no answer from the replica group within {:?}",
+                self.limit
+            ))),
+        }
     }
 
     /// The group of the shard `id` is in, led by this node, which owns the shard.
@@ -314,13 +361,33 @@ impl<C: ReplicaConfig> Groups<C> {
 
     /// Propose `op` to the group of `id` and return its outcome.
     async fn submit(&self, id: &GrainId, op: Op) -> Result<Outcome, StorageError> {
-        let group = self.leading(id).await?;
-        // A leader whose group idled holds no lease; the barrier renews it.
-        barrier(&group).await?;
-        let written = group.raft.client_write(op).await.map_err(unavailable)?;
+        self.bounded(async {
+            let group = self.leading(id).await?;
+            // A leader whose group idled holds no lease; the barrier renews it.
+            barrier(&group).await?;
+            let written = group.raft.client_write(op).await.map_err(unavailable)?;
 
-        Ok(written.data)
+            Ok(written.data)
+        })
+        .await
     }
+}
+
+/// How long a read, write or clear may take by default: long enough for an owner whose
+/// log is behind to lead through a Helper.
+pub const DEFAULT_LIMIT: Duration = Duration::from_secs(10);
+
+/// `config` with what every group needs: elections, heartbeats and leader restore off.
+fn group_config(config: openraft::Config) -> io::Result<openraft::Config> {
+    openraft::Config {
+        enable_elect: false,
+        enable_heartbeat: false,
+        // A returning old owner must not campaign on its own.
+        enable_leader_restore: Some(false),
+        ..config
+    }
+    .validate()
+    .map_err(io::Error::other)
 }
 
 /// Pass a read barrier in `group`: once it returns, this node led the group at a moment
@@ -383,12 +450,12 @@ impl<C: ReplicaConfig> GrainStorage for Groups<C> {
     /// The record as the group's leader holds it, past a read barrier. Only the shard's
     /// owner reads: a replica that is not would read nothing and overwrite the records.
     fn read<'a>(&'a self, id: &'a GrainId) -> BoxFuture<'a, Result<Option<Stored>, StorageError>> {
-        Box::pin(async move {
+        Box::pin(self.bounded(async move {
             let group = self.leading(id).await?;
             barrier(&group).await?;
 
             Ok(group.records.read(id))
-        })
+        }))
     }
 
     fn write<'a>(

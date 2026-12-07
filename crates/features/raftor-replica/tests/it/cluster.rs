@@ -97,6 +97,8 @@ pub struct Cluster {
     dir: TempDir,
     /// The control state's next log index.
     next: u64,
+    /// The limit per operation, if not the default.
+    limit: Option<std::time::Duration>,
 }
 
 impl Cluster {
@@ -130,6 +132,7 @@ impl Cluster {
             dbs: BTreeMap::new(),
             dir,
             next,
+            limit: None,
         };
         let state = Arc::new(state);
         for node in 1..=size {
@@ -153,11 +156,24 @@ impl Cluster {
         let db = self.dbs.get(&node).expect("a node of the cluster").clone();
         let view: Arc<dyn ControlView> = self.views.get(&node).expect("a node").clone();
         let groups = Groups::new(node, db, view, Arc::new(link)).expect("valid config");
+        let groups = match self.limit {
+            Some(limit) => groups.limit(limit),
+            None => groups,
+        };
         self.net
             .nodes
             .lock()
             .expect("the lock")
             .insert(node, Arc::new(groups));
+    }
+
+    /// Restart every node with a limit of `limit` per operation.
+    pub fn limit(&mut self, limit: std::time::Duration) {
+        self.limit = Some(limit);
+        let nodes: Vec<u64> = self.views.keys().copied().collect();
+        for node in nodes {
+            self.start(node);
+        }
     }
 
     /// Node `node`'s groups.

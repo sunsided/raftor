@@ -170,3 +170,21 @@ async fn an_owner_with_an_empty_log_does_not_start_a_second_history() {
     let stored = soon(cluster.node(3).read(&grain())).await.expect("reads");
     assert_eq!(stored.map(|stored| stored.data), Some(b"a".to_vec()));
 }
+
+#[tokio::test]
+async fn an_owner_without_a_quorum_gives_up_within_its_limit() {
+    let mut cluster = Cluster::new(3);
+    cluster.limit(Duration::from_secs(1));
+    cluster.cut(1, true);
+
+    let write = soon(
+        cluster
+            .node(1)
+            .write(&grain(), b"a".to_vec(), None, Epoch(1)),
+    )
+    .await;
+    assert!(
+        matches!(write, Err(StorageError::Unavailable(_))),
+        "{write:?}"
+    );
+}
