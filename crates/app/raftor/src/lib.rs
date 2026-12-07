@@ -114,6 +114,8 @@ pub use raftor_rt::RuntimeRef;
 pub use raftor_rt::SimRuntime;
 pub use raftor_rt::TokioRuntime;
 pub use raftor_storage::FjallStorage;
+#[cfg(feature = "postgres")]
+pub use raftor_storage_postgres::PostgresStorage;
 
 use raftor_activation::Grain;
 use raftor_activation::HostBuilder;

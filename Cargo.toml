@@ -33,6 +33,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false }
 fjall = "3.1.13"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 rcgen = "0.14.11"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
@@ -62,6 +63,7 @@ raftor-macros = { path = "crates/app/raftor-macros" }
 raftor-raft-store = { path = "crates/platform/raftor-raft-store" }
 raftor-routing = { path = "crates/features/raftor-routing" }
 raftor-storage = { path = "crates/features/raftor-storage" }
+raftor-storage-postgres = { path = "crates/features/raftor-storage-postgres" }
 raftor-rt = { path = "crates/platform/raftor-rt" }
 raftor-telemetry = { path = "crates/platform/raftor-telemetry" }
 raftor-transport = { path = "crates/features/raftor-transport" }

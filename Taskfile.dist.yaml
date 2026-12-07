@@ -43,6 +43,23 @@ tasks:
       - task: test:doc
       - task: test:shuttle
 
+  test:postgres:
+    desc: Run the Postgres provider's tests against a throwaway container (needs docker)
+    vars:
+      IMAGE: postgres:17@sha256:7352e0c4d62bbac8aa69d95e40220a60967c4a19f9c4f65b4d118175f7ce9e3b
+      NAME: raftor-postgres-test
+    cmds:
+      - defer: docker stop {{.NAME}} >/dev/null
+      - docker run -d --rm --name {{.NAME}} -e POSTGRES_USER=raftor -e POSTGRES_PASSWORD=raftor -e POSTGRES_DB=raftor -p 127.0.0.1::5432 {{.IMAGE}}
+      - |
+        for _ in $(seq 1 30); do
+          docker exec {{.NAME}} pg_isready -U raftor -h 127.0.0.1 >/dev/null 2>&1 && break
+          sleep 1
+        done
+        port=$(docker port {{.NAME}} 5432 | head -1 | sed 's/.*://')
+        RAFTOR_TEST_POSTGRES="host=127.0.0.1 port=$port user=raftor password=raftor dbname=raftor" \
+          cargo nextest run -p raftor-storage-postgres --run-ignored ignored-only
+
   test:doc:
     desc: Run doctests (nextest does not run them)
     aliases: [test:docs]

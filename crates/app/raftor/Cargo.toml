@@ -24,6 +24,7 @@ raftor-macros.workspace = true
 raftor-raft-store.workspace = true
 raftor-routing.workspace = true
 raftor-storage.workspace = true
+raftor-storage-postgres = { workspace = true, optional = true }
 raftor-rt.workspace = true
 raftor-telemetry.workspace = true
 raftor-transport.workspace = true
@@ -35,6 +36,8 @@ tracing.workspace = true
 default = ["otlp"]
 # Export spans over OTLP, and carry trace context between nodes (raftor-telemetry).
 otlp = ["raftor-telemetry/otlp"]
+# The Postgres Grain State provider (`PostgresStorage`).
+postgres = ["dep:raftor-storage-postgres"]
 
 [dev-dependencies]
 tempfile.workspace = true
