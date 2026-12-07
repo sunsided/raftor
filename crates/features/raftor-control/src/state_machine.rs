@@ -67,13 +67,17 @@ impl<C> ControlConfig for C where
 {
 }
 
-/// The first byte of every snapshot: version 2 is the postcard encoding of [`Applied`]. Raise
+/// The first byte of every snapshot: version 3 is the postcard encoding of [`Applied`]. Raise
 /// it when that encoding changes, and keep reading the old one while snapshots of it may
 /// still exist.
-const SNAPSHOT_FORMAT: u8 = 2;
+const SNAPSHOT_FORMAT: u8 = 3;
+
+/// The format before the control state listed the incarnations of members (issue #127).
+/// Its encoding of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+const FORMAT_BEFORE_INCARNATIONS: u8 = 2;
 
 /// The format before the control state listed the versions members serve (issue #123). Its
-/// encoding of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+/// encoding of [`Applied`] lacks the last two fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_VERSIONS: u8 = 1;
 
 /// Everything applied so far; also the snapshot format.
@@ -356,28 +360,31 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     postcard::to_extend(value, vec![SNAPSHOT_FORMAT]).map_err(io::Error::other)
 }
 
-/// The [`Applied`] state in `bytes`, written by [`encode`] in this format or the one
-/// before. The last field of the format before, the control state's map of served versions,
-/// is missing: an empty map is one zero byte, its length, which is appended.
+/// The [`Applied`] state in `bytes`, written by [`encode`] in this format or an older one.
+/// The older formats lack the control state's last maps, of served versions and of
+/// incarnations: an empty map is one zero byte, its length, which is appended per map.
 fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
-    match bytes.split_first() {
-        Some((&FORMAT_BEFORE_VERSIONS, encoded)) => {
-            let mut upgraded = Vec::with_capacity(encoded.len().saturating_add(1));
-            upgraded.extend_from_slice(encoded);
-            upgraded.push(0);
-            postcard::from_bytes(&upgraded).map_err(io::Error::other)
-        }
-        _ => decode(bytes),
-    }
+    let missing = match bytes.first() {
+        Some(&FORMAT_BEFORE_VERSIONS) => 2,
+        Some(&FORMAT_BEFORE_INCARNATIONS) => 1,
+        _ => return decode(bytes),
+    };
+
+    let encoded = bytes.get(1..).unwrap_or_default();
+    let mut upgraded = Vec::with_capacity(encoded.len().saturating_add(missing));
+    upgraded.extend_from_slice(encoded);
+    upgraded.resize(encoded.len().saturating_add(missing), 0);
+    postcard::from_bytes(&upgraded).map_err(io::Error::other)
 }
 
 /// The value [`encode`] wrote into `bytes`, in this format or the one before, whose
 /// encoding of everything but [`Applied`] is the same.
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     match bytes.split_first() {
-        Some((&(SNAPSHOT_FORMAT | FORMAT_BEFORE_VERSIONS), encoded)) => {
-            postcard::from_bytes(encoded).map_err(io::Error::other)
-        }
+        Some((
+            &(SNAPSHOT_FORMAT | FORMAT_BEFORE_INCARNATIONS | FORMAT_BEFORE_VERSIONS),
+            encoded,
+        )) => postcard::from_bytes(encoded).map_err(io::Error::other),
         other => {
             let format = other.map(|(format, _)| *format);
             Err(io::Error::new(

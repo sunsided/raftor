@@ -7,6 +7,7 @@ use raftor_domain::CallError;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::control::NodeId;
+use raftor_domain::remote::Placement;
 use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
@@ -43,14 +44,24 @@ impl Remote for Outbound {
     /// Before bootstrap no grain has an owner, and no node may activate it: such a grain
     /// counts as remote, so that [`Remote::call`] answers [`CallError::Unavailable`]. A
     /// grain whose shard this node is handing off counts as remote too, so its calls wait
-    /// for the Handoff like everyone else's instead of running here.
+    /// for the Handoff like everyone else's instead of running here. A grain of a
+    /// non-owner placement is local only while this node holds a valid grant for it, even
+    /// on its owner, so that every first call goes through the owner's directory.
     fn is_remote(&self, grain: &GrainId) -> bool {
+        if self.router.placements.of(grain) != Placement::Owner {
+            return self.router.granted(grain, self.local).is_none();
+        }
+
         self.router
             .route(grain)
             .is_none_or(|route| route.owner != self.local || route.moving_to.is_some())
     }
 
     fn epoch(&self, grain: &GrainId) -> Option<Epoch> {
+        if self.router.placements.of(grain) != Placement::Owner {
+            return self.router.granted(grain, self.local);
+        }
+
         self.router
             .route(grain)
             .filter(|route| route.owner == self.local)
@@ -64,16 +75,20 @@ impl Remote for Outbound {
     ///   [`CallError::Unavailable`].
     /// - On [`Response::Moving`], or when this node's own table shows the shard moving, wait
     ///   for this node's next table and try again, as often as it takes.
+    /// - On [`Response::Placed`], send the call, granted, to the node the owner placed the
+    ///   grain on, under the same route; that node may be this one.
     ///
     /// The waits have no bound of their own: the caller's deadline cancels them. A call of
     /// an interface version the owner does not accept fails with
     /// [`CallError::VersionMismatch`] before it is sent (issue #123).
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let (router, transport) = (self.router.clone(), Arc::clone(&self.transport));
+        let local = self.local;
 
         Box::pin(async move {
             let mut route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
             let mut retried = false;
+            let mut placed = None;
             loop {
                 if route.moving_to.is_some() {
                     route = next_table(&router, &call.grain, route).await?;
@@ -84,16 +99,25 @@ impl Remote for Outbound {
                     return Err(CallError::VersionMismatch);
                 }
 
-                match send(transport.as_ref(), route, call.clone()).await? {
+                let to = Target {
+                    route,
+                    local,
+                    placed,
+                };
+                match send(transport.as_ref(), to, call.clone()).await? {
                     Response::Reply(reply) => return Ok(reply),
+                    Response::Placed { node } if placed.is_none() => placed = Some(node),
+                    Response::Placed { .. } => return Err(CallError::Unavailable),
                     Response::Moving { to } => {
                         tracing::debug!(grain = %call.grain, ?to, "shard moving, waiting");
+                        placed = None;
                         route = next_table(&router, &call.grain, route).await?;
                     }
                     Response::Stale { .. } if retried => return Err(CallError::Unavailable),
                     Response::Stale { table_version } => {
                         tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
                         retried = true;
+                        placed = None;
                         route = router
                             .refresh(&call.grain, table_version)
                             .await
@@ -113,18 +137,34 @@ async fn next_table(router: &Router, grain: &GrainId, route: Route) -> Result<Ro
         .ok_or(CallError::Unavailable)
 }
 
-/// Send `call` to the owner `route` names, stamped with that route.
+/// Where a call goes, and on whose behalf.
+#[derive(Clone, Copy)]
+struct Target {
+    /// The route the call is sent under.
+    route: Route,
+    /// The sending node.
+    local: NodeId,
+    /// The node the owner placed the grain on; `None` to send to the owner.
+    placed: Option<NodeId>,
+}
+
+/// Send `call` to `to`'s placed node, granted, or else to its owner, stamped with its route.
 async fn send(
     transport: &dyn Transport,
-    route: Route,
+    to: Target,
     call: RemoteCall,
 ) -> Result<Response, CallError> {
+    let route = to.route;
     let request = Request {
         call,
         shard: route.shard,
         epoch: route.epoch,
         table_version: route.table_version,
+        from: to.local,
+        granted: to.placed.is_some(),
     };
 
-    transport.send(route.owner, request).await
+    transport
+        .send(to.placed.unwrap_or(route.owner), request)
+        .await
 }

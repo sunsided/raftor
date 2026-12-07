@@ -188,6 +188,8 @@ mod routing {
             shard: route.shard,
             epoch: route.epoch,
             table_version: route.table_version,
+            from: NodeId(9),
+            granted: false,
         }
     }
 

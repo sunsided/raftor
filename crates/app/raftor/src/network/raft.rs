@@ -101,6 +101,9 @@ pub(crate) enum RpcType {
     /// Ask the node to commit the interface versions another one accepts (membership,
     /// issue #123; members only, each for itself).
     Serve,
+    /// Ask the node to commit that another one restarted (placement, issue #127; members
+    /// only, each for itself).
+    Renew,
 }
 
 impl RpcType {
@@ -116,6 +119,7 @@ impl RpcType {
             Self::GrainAddress => 7,
             Self::Load => 8,
             Self::Serve => 9,
+            Self::Renew => 10,
         }
     }
 
@@ -131,6 +135,7 @@ impl RpcType {
             7 => Some(Self::GrainAddress),
             8 => Some(Self::Load),
             9 => Some(Self::Serve),
+            10 => Some(Self::Renew),
             _ => None,
         }
     }
@@ -452,7 +457,11 @@ where
         }
 
         let reply = match kind {
-            RpcType::ClusterId | RpcType::Join | RpcType::Drain | RpcType::Serve => {
+            RpcType::ClusterId
+            | RpcType::Join
+            | RpcType::Drain
+            | RpcType::Serve
+            | RpcType::Renew => {
                 speaks_for_itself(&control, &peer, kind, payload)?;
                 answer_membership(&*control, kind, payload).await?
             }
@@ -562,6 +571,10 @@ fn speaks_for_itself<C: ControlConfig>(
             let (node, _, _): ServePayload = postcard::from_bytes(payload).map_err(invalid_data)?;
             (NodeId(node), None)
         }
+        RpcType::Renew => {
+            let (node, _): (u64, u64) = postcard::from_bytes(payload).map_err(invalid_data)?;
+            (NodeId(node), None)
+        }
         _ => return Ok(()),
     };
 
@@ -616,7 +629,8 @@ where
         | RpcType::Drain
         | RpcType::GrainAddress
         | RpcType::Load
-        | RpcType::Serve => {
+        | RpcType::Serve
+        | RpcType::Renew => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no Raft RPC"),
@@ -648,6 +662,11 @@ async fn answer_membership(
             let (node, interface, versions): ServePayload =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
             postcard::to_allocvec(&control.serve(NodeId(node), interface, versions).await?)
+        }
+        RpcType::Renew => {
+            let (node, incarnation): (u64, u64) =
+                postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&control.renew(NodeId(node), incarnation).await?)
         }
         RpcType::AppendEntries
         | RpcType::Vote

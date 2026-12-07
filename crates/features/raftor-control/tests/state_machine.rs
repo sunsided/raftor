@@ -99,10 +99,11 @@ mod state_machine {
         apply(&mut machine, 1, bootstrap()).await;
         let snapshot = machine.build_snapshot().await.unwrap();
         let mut data = snapshot.snapshot.into_inner();
+        assert_eq!(data.pop(), Some(0), "the empty map of incarnations ends it");
         assert_eq!(
             data.pop(),
             Some(0),
-            "the empty map of served versions ends it"
+            "the empty map of served versions comes before it"
         );
         *data.first_mut().unwrap() = 1;
 

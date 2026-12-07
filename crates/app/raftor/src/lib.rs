@@ -86,8 +86,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::time::Duration;
 
 pub use raftor_activation::Config;
 pub use raftor_activation::ExclusiveContext;
@@ -114,6 +116,7 @@ pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::reminder;
 pub use raftor_domain::reminder::ReminderStorage;
+pub use raftor_domain::remote::Placement;
 pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
@@ -130,11 +133,13 @@ use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
 use raftor_routing::Inbound;
 use raftor_routing::Outbound;
+use raftor_routing::Placements;
 use raftor_routing::Router;
 
 pub use crate::network::AddressBook;
 pub use crate::network::Dial;
 pub use crate::network::Listener;
+use crate::network::Loopback;
 pub use crate::network::MemoryNetwork;
 pub use crate::network::Network;
 pub use crate::network::RaftConnection;
@@ -222,6 +227,13 @@ pub struct NodeBuilder {
     cluster: Option<Cluster>,
     /// The node's Lease; `None` serves always.
     lease: Option<Arc<dyn Lease>>,
+    /// The placement of each registered grain type (issue #127).
+    placements: HashMap<GrainTypeId, Placement>,
+    /// How long a Shard Owner waits after an Epoch change before it places a grain; see
+    /// [`Placements`].
+    placement_wait: Duration,
+    /// The incarnation this node commits at start; see [`Placements::new`].
+    incarnation: Option<u64>,
 }
 
 /// A node's place in a cluster.
@@ -321,6 +333,16 @@ impl NodeBuilder {
     #[must_use]
     pub fn grain<G: Grain>(mut self) -> Self {
         self.grains.push(Box::new(HostBuilder::grain::<G>));
+        self.placements.insert(G::TYPE_ID, G::PLACEMENT);
+        self
+    }
+
+    /// Place grains only once `wait` has passed since a shard's Epoch changed, and only
+    /// once this node renewed its shards as `incarnation` (issue #127); see [`Placements`].
+    #[must_use]
+    pub(crate) fn placement(mut self, wait: Duration, incarnation: u64) -> Self {
+        self.placement_wait = wait;
+        self.incarnation = Some(incarnation);
         self
     }
 
@@ -362,9 +384,12 @@ impl NodeBuilder {
         }
         let mut inbound = None;
         if let Some(cluster) = &self.cluster {
-            let router = Router::new(Arc::clone(&cluster.view));
-            let transport = cluster.network.transport();
-            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime.clone()));
+            let placements =
+                Placements::new(self.placements, self.placement_wait, self.incarnation);
+            let router = Router::placing(Arc::clone(&cluster.view), placements);
+            let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
+            let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());
+            inbound = Some((receiver, Arc::clone(&transport)));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 
@@ -373,7 +398,8 @@ impl NodeBuilder {
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
-        if let (Some(cluster), Some(inbound)) = (&self.cluster, inbound) {
+        if let (Some(cluster), Some((inbound, loopback))) = (&self.cluster, inbound) {
+            loopback.attach(&host, inbound.clone());
             cluster
                 .network
                 .attach(cluster.id, &host, inbound, Arc::clone(&cluster.view));
@@ -416,4 +442,5 @@ pub mod __private {
     pub use raftor_domain::InterfaceId;
     pub use raftor_domain::MethodId;
     pub use raftor_domain::TurnKind;
+    pub use raftor_domain::remote::Placement;
 }

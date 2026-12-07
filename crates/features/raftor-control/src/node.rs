@@ -240,6 +240,18 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         })
     }
 
+    fn renew(&self, node: NodeId, incarnation: u64) -> BoxFuture<'_, io::Result<Admission>> {
+        Box::pin(async move {
+            match self
+                .propose(Command::Renew { node, incarnation }, None)
+                .await?
+            {
+                Ok(()) => Ok(Admission::Admitted),
+                Err(not_leader) => Ok(not_leader),
+            }
+        })
+    }
+
     fn remove(&self, node: NodeId) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let leave = Command::Leave { node };

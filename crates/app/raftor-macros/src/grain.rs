@@ -242,6 +242,7 @@ fn grain_impl(
         parallel,
         unconfirmed,
         local,
+        placement,
     } = args;
     let variants: Vec<_> = methods.iter().map(|m| &m.variant).collect();
     let kinds = methods.iter().map(Method::kind_tokens);
@@ -260,6 +261,7 @@ fn grain_impl(
             const MIN_VERSION: u16 = #min_version;
             const PARALLEL: bool = #parallel;
             const UNCONFIRMED: bool = #unconfirmed;
+            const PLACEMENT: #private::Placement = #private::Placement::#placement;
 
             type State = #state;
             type Request = #request;

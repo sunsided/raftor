@@ -1,6 +1,6 @@
 //! The arguments of
 //! `#[grain(type_id = …, interface = …, version = …, min_version = …, state = …, parallel,
-//! unconfirmed)]`.
+//! unconfirmed, local, prefer_local)]`.
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -29,6 +29,9 @@ pub(crate) struct Args {
     pub(crate) unconfirmed: bool,
     /// `local`: calls never leave the node, so arguments and results need no encoding.
     pub(crate) local: bool,
+    /// The `Placement` variant: `PreferLocal` with `prefer_local`, which activates a grain
+    /// on the node of the call that activates it; `Owner` otherwise.
+    pub(crate) placement: TokenStream,
 }
 
 impl Args {
@@ -36,6 +39,7 @@ impl Args {
     pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
         let (mut type_id, mut interface, mut version, mut min_version) = (None, None, None, None);
         let (mut state, mut parallel, mut unconfirmed, mut local) = (None, false, false, false);
+        let mut prefer_local = false;
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("type_id") {
                 type_id = Some(int(&meta)?);
@@ -54,10 +58,12 @@ impl Args {
                 unconfirmed = true;
             } else if meta.path.is_ident("local") {
                 local = true;
+            } else if meta.path.is_ident("prefer_local") {
+                prefer_local = true;
             } else {
                 return Err(meta.error(
                     "expected type_id, interface, version, min_version, state, parallel, \
-                     unconfirmed or local",
+                     unconfirmed, local or prefer_local",
                 ));
             }
             Ok(())
@@ -69,12 +75,7 @@ impl Args {
 
         let version = version.unwrap_or(1);
         let min_version = min_version.unwrap_or(version);
-        if min_version > version {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                "`min_version` must not be above `version`",
-            ));
-        }
+        refuse_conflicts(version, min_version, local, prefer_local)?;
 
         Ok(Self {
             type_id,
@@ -85,8 +86,39 @@ impl Args {
             parallel,
             unconfirmed,
             local,
+            placement: if prefer_local {
+                quote!(PreferLocal)
+            } else {
+                quote!(Owner)
+            },
         })
     }
+}
+
+/// Refuse arguments that contradict each other: `min_version` above `version`, or a
+/// `local` grain that is `prefer_local`.
+fn refuse_conflicts(
+    version: u16,
+    min_version: u16,
+    local: bool,
+    prefer_local: bool,
+) -> syn::Result<()> {
+    if min_version > version {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "`min_version` must not be above `version`",
+        ));
+    }
+
+    if local && prefer_local {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "a `local` grain cannot be `prefer_local`: placing it elsewhere needs its calls \
+             encoded",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Parse `= <integer>` into any integer type.

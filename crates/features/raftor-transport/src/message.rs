@@ -10,16 +10,18 @@
 //! | shard | `u64`, the first hash of the shard the sender routed by |
 //! | Epoch | `u64` |
 //! | table version | `u64` |
+//! | sender | `u64`, the node id of the sender |
 //! | interface | id `u32`, version `u16` |
 //! | method | `u16` |
-//! | flags | `u8`: bit 0 a deadline follows, bit 1 a trace context follows |
+//! | flags | `u8`: bit 0 a deadline follows, bit 1 a trace context follows, bit 2 the owner placed the grain on the receiver |
 //! | deadline | `u64` microseconds the caller still waits, if flagged |
 //! | call chain | count `u16`, then each grain as above |
 //! | trace context | trace id 16 bytes, span id 8 bytes, trace flags `u8`, if flagged |
 //! | arguments | the rest |
 //!
 //! An answer continues with its [`Response`]: a reply's bytes take the rest of the frame,
-//! a stale answer carries the receiver's table version, a moving answer the receiving node.
+//! a stale answer carries the receiver's table version, a moving answer the receiving node,
+//! a placed answer the node that runs the grain.
 
 use std::fmt;
 use std::time::Duration;
@@ -37,8 +39,9 @@ use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 
 /// The layout version of [`Message`]; a peer that sends another one is refused. Format 2
-/// added the interface id and version to the call header.
-pub const FORMAT: u8 = 2;
+/// added the interface id and version to the call header, format 3 the sender, the
+/// granted flag and the placed answer (issue #127).
+pub const FORMAT: u8 = 3;
 
 /// The kind byte of a call.
 const CALL: u8 = 1;
@@ -48,6 +51,8 @@ const REPLY: u8 = 2;
 const STALE: u8 = 3;
 /// The kind byte of a [`Response::Moving`].
 const MOVING: u8 = 4;
+/// The kind byte of a [`Response::Placed`].
+const PLACED: u8 = 5;
 
 /// The fewest bytes a grain takes: its type id and key length.
 const MIN_GRAIN: usize = 6;
@@ -56,6 +61,8 @@ const MIN_GRAIN: usize = 6;
 const HAS_DEADLINE: u8 = 1;
 /// The flag bit for a trace context.
 const HAS_TRACE: u8 = 2;
+/// The flag bit for a call the owner placed on the receiver ([`Request::granted`]).
+const GRANTED: u8 = 4;
 
 /// The W3C trace context of the span a call was made in, so the receiver's spans join the
 /// caller's trace.
@@ -166,6 +173,10 @@ impl Message {
                 let to = NodeId(input.u64()?);
                 Ok(Self::answer(id, Response::Moving { to }))
             }
+            PLACED => {
+                let node = NodeId(input.u64()?);
+                Ok(Self::answer(id, Response::Placed { node }))
+            }
             other => Err(DecodeError::Kind(other)),
         }
     }
@@ -187,6 +198,7 @@ fn encode_call(
     out.extend_from_slice(&request.shard.to_be_bytes());
     out.extend_from_slice(&request.epoch.0.to_be_bytes());
     out.extend_from_slice(&request.table_version.to_be_bytes());
+    out.extend_from_slice(&request.from.0.to_be_bytes());
     out.extend_from_slice(&call.interface.0.to_be_bytes());
     out.extend_from_slice(&call.version.to_be_bytes());
     out.extend_from_slice(&call.method.0.to_be_bytes());
@@ -200,6 +212,9 @@ fn encode_call(
     }
     if trace.is_some() {
         flags |= HAS_TRACE;
+    }
+    if request.granted {
+        flags |= GRANTED;
     }
     out.push(flags);
     if let Some(micros) = deadline {
@@ -229,6 +244,7 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
     let shard = input.u64()?;
     let epoch = Epoch(input.u64()?);
     let table_version = input.u64()?;
+    let from = NodeId(input.u64()?);
     let interface = InterfaceId(input.u32()?);
     let version = input.u16()?;
     let method = MethodId(input.u16()?);
@@ -273,6 +289,8 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
         shard,
         epoch,
         table_version,
+        from,
+        granted: flags & GRANTED != 0,
     };
 
     Ok((request, trace))
@@ -284,6 +302,7 @@ fn encode_answer(id: u64, response: &Response, out: &mut Vec<u8>) {
         Response::Reply(_) => REPLY,
         Response::Stale { .. } => STALE,
         Response::Moving { .. } => MOVING,
+        Response::Placed { .. } => PLACED,
     };
     out.push(kind);
     out.extend_from_slice(&id.to_be_bytes());
@@ -291,6 +310,7 @@ fn encode_answer(id: u64, response: &Response, out: &mut Vec<u8>) {
         Response::Reply(bytes) => out.extend_from_slice(bytes),
         Response::Stale { table_version } => out.extend_from_slice(&table_version.to_be_bytes()),
         Response::Moving { to } => out.extend_from_slice(&to.0.to_be_bytes()),
+        Response::Placed { node } => out.extend_from_slice(&node.0.to_be_bytes()),
     }
 }
 

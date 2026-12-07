@@ -9,6 +9,7 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
+use raftor_domain::remote::Placement;
 
 use crate::ExclusiveContext;
 use crate::GrainRef;
@@ -38,6 +39,9 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     /// messages leave as soon as they exist instead of after the turn's commit, so a caller
     /// may see an effect that a failed commit later undoes (ADR 0004).
     const UNCONFIRMED: bool = false;
+    /// Where the Shard Owner activates grains of this type (`#[grain(prefer_local)]`,
+    /// issue #127); [`Placement::Owner`] by default.
+    const PLACEMENT: Placement = Placement::Owner;
 
     /// The persisted Grain State, `state = …`; `()` for a grain that keeps nothing.
     type State: Message + Send + Sync + 'static;

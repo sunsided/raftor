@@ -363,6 +363,7 @@ async fn calls_route_by_interface_version() {
         let runtime = TokioRuntime::new();
         raftor_membership::announce(
             NodeId(id),
+            1,
             &serves,
             &member.network,
             &*member.control,

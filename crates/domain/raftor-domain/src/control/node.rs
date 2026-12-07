@@ -77,6 +77,16 @@ pub trait ControlNode: ControlView {
         versions: Versions,
     ) -> BoxFuture<'_, io::Result<Admission>>;
 
+    /// Commit that `node` restarted as `incarnation` ([`Command::Renew`]): every shard it
+    /// owns gets a new Epoch. Only the leader commits; others answer
+    /// [`Admission::NotLeader`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when Raft fails or rejects the command, such as for a node that is not a
+    /// member.
+    fn renew(&self, node: NodeId, incarnation: u64) -> BoxFuture<'_, io::Result<Admission>>;
+
     /// Remove `node`, a leaving node that holds no shard and no vote: commit that it left,
     /// then take it out of the Raft group. Removing a node again succeeds.
     ///
