@@ -18,6 +18,7 @@ use openraft::type_config::alias::AsyncRuntimeOf;
 use openraft::type_config::alias::InstantOf;
 use raftor_domain::BoxFuture;
 use raftor_domain::lease::Lease;
+use tokio::sync::watch;
 
 use crate::ControlConfig;
 use crate::ControlStateMachine;
@@ -39,6 +40,8 @@ pub struct RaftLease<C: ControlConfig> {
     period: Duration,
     /// The contacts seen and the commit index at each.
     contacts: Mutex<Contacts<InstantOf<C>>>,
+    /// Bumped on every [`Lease::interrupted`], to wake [`Lease::until`].
+    interrupts: watch::Sender<u64>,
 }
 
 impl<C: ControlConfig> RaftLease<C> {
@@ -50,6 +53,7 @@ impl<C: ControlConfig> RaftLease<C> {
             raft,
             period,
             contacts: Mutex::new(Contacts::default()),
+            interrupts: watch::Sender::new(0),
         }
     }
 
@@ -92,6 +96,8 @@ struct Contacts<I> {
     applied: Option<I>,
     /// Later contacts, by rising commit index, and each the latest seen with its index.
     pending: VecDeque<(Option<u64>, I)>,
+    /// When the node was last found paused; no contact up to then counts.
+    floor: Option<I>,
 }
 
 impl<I> Default for Contacts<I> {
@@ -99,6 +105,7 @@ impl<I> Default for Contacts<I> {
         Self {
             applied: None,
             pending: VecDeque::new(),
+            floor: None,
         }
     }
 }
@@ -111,7 +118,7 @@ impl<I: Copy + Ord> Contacts<I> {
     /// Record `contact`, a commit index and the time the node learned it, then return the
     /// latest contact whose index is at most `applied`, the index the node has applied.
     fn applied(&mut self, contact: Option<(Option<u64>, I)>, applied: Option<u64>) -> Option<I> {
-        if let Some((index, at)) = contact {
+        if let Some((index, at)) = contact.filter(|&(_, at)| Some(at) > self.floor) {
             match self.pending.back_mut() {
                 // A later contact for no newer index only moves that index's time on.
                 Some((last, time)) if *last >= index => *time = (*time).max(at),
@@ -131,6 +138,13 @@ impl<I: Copy + Ord> Contacts<I> {
 
         self.applied
     }
+
+    /// Forget every contact up to `now`, when the node was found paused.
+    fn pause(&mut self, now: I) {
+        self.floor = Some(now);
+        self.applied = None;
+        self.pending.clear();
+    }
 }
 
 impl<C: ControlConfig> Lease for RaftLease<C> {
@@ -144,19 +158,25 @@ impl<C: ControlConfig> Lease for RaftLease<C> {
     fn until(&self, held: bool) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let mut metrics = self.raft.metrics();
+            let mut interrupts = self.interrupts.subscribe();
             while self.held() != held {
                 let changed = pin!(metrics.changed());
+                let interrupted = pin!(interrupts.changed());
+                let event = select(changed, interrupted);
+                // `Some(closed)` once the metrics end; an interrupt or an expiry is `None`.
                 let closed = match self.expiry().filter(|_| !held) {
                     Some(expiry) => {
                         let expired = pin!(AsyncRuntimeOf::<C>::sleep_until(expiry));
-                        match select(changed, expired).await {
-                            Either::Left((changed, _)) => changed.is_err(),
-                            Either::Right(((), _)) => false,
+                        match select(event, expired).await {
+                            Either::Left((Either::Left((changed, _)), _)) => changed.is_err(),
+                            Either::Left((Either::Right(_), _)) | Either::Right(_) => false,
                         }
                     }
-                    None => changed.await.is_err(),
+                    None => match event.await {
+                        Either::Left((changed, _)) => changed.is_err(),
+                        Either::Right(_) => false,
+                    },
                 };
-
                 if closed {
                     if !held {
                         return;
@@ -165,6 +185,16 @@ impl<C: ControlConfig> Lease for RaftLease<C> {
                 }
             }
         })
+    }
+
+    fn interrupted(&self) {
+        let now = InstantOf::<C>::now();
+        self.contacts
+            .lock()
+            .expect("no code panics holding it")
+            .pause(now);
+        self.interrupts
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -202,6 +232,19 @@ mod tests {
         assert_eq!(contacts.applied(Some((Some(7), 12)), Some(5)), Some(10));
         assert_eq!(contacts.applied(Some((Some(7), 14)), Some(7)), Some(14));
         assert_eq!(contacts.applied(None, Some(7)), Some(14));
+    }
+
+    /// After a pause no contact up to it counts, even one the metrics still report, and
+    /// the first contact after it renews again.
+    #[test]
+    fn a_pause_forgets_earlier_contacts() {
+        let mut contacts = Contacts::default();
+        assert_eq!(contacts.applied(Some((Some(5), 10)), Some(5)), Some(10));
+        contacts.applied(Some((Some(6), 12)), Some(5));
+        contacts.pause(20);
+        assert_eq!(contacts.applied(Some((Some(6), 12)), Some(6)), None);
+        assert_eq!(contacts.applied(Some((Some(6), 20)), Some(6)), None);
+        assert_eq!(contacts.applied(Some((Some(6), 21)), Some(6)), Some(21));
     }
 
     /// The pending contacts stay bounded, dropping the oldest.

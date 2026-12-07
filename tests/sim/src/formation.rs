@@ -56,6 +56,9 @@ pub struct Members {
     pub joined: BTreeSet<String>,
     /// Whether each host holds its Lease ([`LEASE`]), as of its last change.
     pub leases: BTreeMap<String, bool>,
+    /// Per host that is up: a send tells its Lease the host was paused, on the host itself,
+    /// so the Lease reads that host's clock.
+    pub pauses: BTreeMap<String, tokio::sync::watch::Sender<u64>>,
     /// The grain node of every host that joined, in a formation with grains.
     pub grain_nodes: BTreeMap<String, raftor::Node>,
 }
@@ -365,7 +368,15 @@ impl HostStart {
             machine.clone(),
         )
         .await?;
-        let lease = RaftLease::new(raft.clone(), LEASE);
+        let lease = Arc::new(RaftLease::new(raft.clone(), LEASE));
+        let (pause, mut pauses) = tokio::sync::watch::channel(0);
+        self.report(|members| members.pauses.insert(self.name.clone(), pause));
+        let tripped = lease.clone();
+        tokio::spawn(async move {
+            while pauses.changed().await.is_ok() {
+                tripped.interrupted();
+            }
+        });
         tokio::spawn(self.clone().follow(lease));
         let node = Arc::new(ControlNode::new(id, raft, machine));
         self.report(|members| members.nodes.insert(self.name.clone(), node.clone()));
@@ -441,7 +452,7 @@ impl HostStart {
     }
 
     /// Report every change of `lease`, for as long as the host runs.
-    async fn follow(self, lease: RaftLease<TypeConfig>) {
+    async fn follow(self, lease: Arc<RaftLease<TypeConfig>>) {
         let mut held = lease.held();
         loop {
             self.report(|members| members.leases.insert(self.name.clone(), held));

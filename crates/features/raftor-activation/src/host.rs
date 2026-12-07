@@ -401,6 +401,8 @@ impl HostBuilder {
             if !lease.held() {
                 host.fence(true);
             }
+            let watchdog = watch_pauses(Arc::downgrade(&host), Arc::clone(&lease), runtime.clone());
+            runtime.spawn(Box::pin(watchdog));
             runtime.spawn(Box::pin(follow_lease(Arc::downgrade(&host), lease)));
         }
 
@@ -423,6 +425,37 @@ async fn follow_lease(host: Weak<Host>, lease: Arc<dyn Lease>) {
         held = !held;
         let Some(host) = host.upgrade() else { return };
         host.fence(!held);
+    }
+}
+
+/// How often the watchdog ticks.
+const TICK: Duration = Duration::from_millis(100);
+
+/// How late a tick may run before the node counts as paused: half the Lease's drift bound
+/// `D` (ADR 0004), so a pause is caught before it eats the slack, yet a loaded runtime does
+/// not flap the Lease.
+const PAUSED: Duration = Duration::from_secs(1);
+
+/// Tick every [`TICK`] on `runtime`, for as long as `host` exists, and tell `lease` the node
+/// was paused when a tick runs more than [`PAUSED`] late: a frozen VM, a stalled runtime or
+/// a clock jump (issue #162).
+async fn watch_pauses(host: Weak<Host>, lease: Arc<dyn Lease>, runtime: RuntimeRef) {
+    let delays = crate::metrics::tick_delays();
+    while host.strong_count() > 0 {
+        let before = runtime.read();
+        runtime.sleep(TICK).await;
+        let late = runtime
+            .read()
+            .saturating_duration_since(before)
+            .saturating_sub(TICK);
+        delays.record(late.as_secs_f64() * 1_000.0, &[]);
+        if late > PAUSED {
+            tracing::warn!(
+                ?late,
+                "the node was paused; its lease is lost until the leader is heard again"
+            );
+            lease.interrupted();
+        }
     }
 }
 
