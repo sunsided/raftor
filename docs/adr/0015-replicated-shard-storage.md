@@ -77,3 +77,32 @@ with no reload from external storage. That makes failover warm.
     runs out while the group idles, and the next write fails with `LeaseExpired`. The
     group host therefore passes a `ReadIndex` barrier before writing after an idle
     spell. The barrier refreshes the lease, and the read rule above needs it anyway.
+- 2026-12-07: An owner whose log is behind, from a second spike. Steps: node 2 was cut
+  off while node 1 committed a write with node 3; node 1 crashed; the links healed. Node
+  2, named owner, then ran `trigger().elect(false)` 20 times and never won: node 3 refuses
+  its vote to a candidate with a shorter log, and never campaigns itself. The failover
+  above needed no wait only because the new owner's log was complete. The behind case is
+  common: after a crash under load, the followers rarely hold the same tail. Hence:
+  - The owner retries its election until it leads or stops being owner, without a limit.
+    Any of its elections may win, also while a Helper campaigns: Raft grants the votes
+    only to a log that holds every committed entry, so a win is always safe, and the
+    Helper's own election then fails harmlessly.
+  - When the owner has not won within one election timeout, it asks the other Replicas
+    to campaign for it, and waits one more election timeout before it campaigns again. A
+    Replica campaigns, as a Helper, only for a node its control state names as the
+    owner.
+  - A Helper that wins replicates its log to the owner, and the owner's next election
+    wins. In the spike: node 3 won at its first attempt, node 2 caught up from its
+    appends, and node 2's next `elect` won in a new term; node 3 stepped down. No
+    leadership transfer is needed. openraft's `transfer_leader` would need a network RPC
+    of its own.
+  - A Helper never serves. This adds a condition to the read rule above: a read, and
+    now also a write, needs this node to be the shard's owner in the control state, as
+    well as a replica that leads the group past a barrier.
+  - An owner with an empty log initializes the group only when a majority of its
+    Replicas, itself included, answer that they hold no log and no vote of the group. A
+    Replica that does not answer counts as holding one. A committed entry is on a
+    majority, and two majorities of an odd set share a node, so then no entry was ever
+    committed. A Replica whose log was purged behind a snapshot still holds its last log
+    id, so it answers that it holds a log. Otherwise the owner asks for a Helper as above.
+    Initializing next to an existing log would start a second history at index 0.
