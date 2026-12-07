@@ -44,14 +44,21 @@ pub trait ControlNode: ControlView {
         settings: Settings,
     ) -> BoxFuture<'_, io::Result<()>>;
 
-    /// Commit the join of `node`, reachable at `addr`, then add it as a learner. Only the
+    /// Commit the join of `node`, reachable at `addr`, as an ephemeral member if `ephemeral`
+    /// ([`Command::JoinEphemeral`](crate::control::Command::JoinEphemeral)), then add it as
+    /// a learner. Only the
     /// leader admits; others answer [`Admission::NotLeader`]. Admitting a member again
     /// succeeds, so a node that asks again completes whatever an earlier attempt left undone.
     ///
     /// # Errors
     ///
     /// Fails when Raft fails or rejects the join for a reason other than a repeat.
-    fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>>;
+    fn admit(
+        &self,
+        node: NodeId,
+        addr: String,
+        ephemeral: bool,
+    ) -> BoxFuture<'_, io::Result<Admission>>;
 
     /// Commit that `node` is leaving (ADR 0010): from then on it receives no shards and
     /// holds no vote, and the leader hands its shards off. Only the leader commits; others

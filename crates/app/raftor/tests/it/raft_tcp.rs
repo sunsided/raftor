@@ -203,6 +203,7 @@ async fn join_with(member: &Member, discovery: &dyn Discovery) {
         node: member.control.id(),
         addr: member.address.clone(),
         bootstrap,
+        ephemeral: false,
     };
     let runtime = TokioRuntime::new();
     let joining = join_or_bootstrap(

@@ -120,7 +120,9 @@ pub fn plan(view: &LeaderView, state: &ControlState, silent: &BTreeMap<NodeId, D
     let responsive = |node: &NodeId| {
         *node == view.leader || silent.get(node).is_some_and(|age| *age < DEAD_AFTER)
     };
-    let active = |node: &NodeId| state.status(*node) == Some(Status::Active);
+    // An ephemeral member never votes (issue #169).
+    let active =
+        |node: &NodeId| state.status(*node) == Some(Status::Active) && !state.is_ephemeral(*node);
     let alive = |node: &NodeId| state.status(*node).is_some_and(Status::is_alive);
     let dead = silent
         .keys()

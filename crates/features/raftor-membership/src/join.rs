@@ -51,7 +51,8 @@ pub trait PeerClient: Send + Sync {
     /// Fails when `peer` cannot be reached.
     fn cluster_id<'a>(&'a self, peer: &'a str) -> BoxFuture<'a, io::Result<Option<Uuid>>>;
 
-    /// Ask the node at `peer` to admit `node`, reachable at `addr`.
+    /// Ask the node at `peer` to admit `node`, reachable at `addr`, as an ephemeral member
+    /// if `ephemeral` (issue #169).
     ///
     /// # Errors
     ///
@@ -61,6 +62,7 @@ pub trait PeerClient: Send + Sync {
         peer: &'a str,
         node: NodeId,
         addr: &'a str,
+        ephemeral: bool,
     ) -> BoxFuture<'a, io::Result<Admission>>;
 
     /// Ask the node at `peer` to drain `node`, which is leaving.
@@ -120,6 +122,9 @@ pub struct Startup {
     /// The settings to found a cluster with, on the one designated bootstrap node; `None`
     /// on every other node.
     pub bootstrap: Option<Settings>,
+    /// Whether to join as an ephemeral member, which never votes and owns no shard (issue
+    /// #169). Not for the bootstrap node, which founds the cluster owning every shard.
+    pub ephemeral: bool,
 }
 
 /// Make this node a member: nothing if it already is, otherwise join the cluster a peer
@@ -187,13 +192,13 @@ async fn attempt(
 
 /// Ask `peer`, and if it does not lead then the leader it names, to admit this node.
 async fn join_through(startup: &Startup, peers: &dyn PeerClient, peer: &str) -> bool {
-    let (node, addr) = (startup.node, startup.addr.as_str());
-    match peers.join(peer, node, addr).await {
+    let (node, addr, ephemeral) = (startup.node, startup.addr.as_str(), startup.ephemeral);
+    match peers.join(peer, node, addr, ephemeral).await {
         Ok(Admission::Admitted) => true,
         Ok(Admission::NotLeader {
             leader: Some(leader),
         }) => matches!(
-            peers.join(&leader, node, addr).await,
+            peers.join(&leader, node, addr, ephemeral).await,
             Ok(Admission::Admitted)
         ),
         Ok(Admission::NotLeader { leader: None }) => false,

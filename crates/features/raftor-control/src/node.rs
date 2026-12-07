@@ -220,10 +220,19 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         })
     }
 
-    fn admit(&self, node: NodeId, addr: String) -> BoxFuture<'_, io::Result<Admission>> {
+    fn admit(
+        &self,
+        node: NodeId,
+        addr: String,
+        ephemeral: bool,
+    ) -> BoxFuture<'_, io::Result<Admission>> {
         // Join before the learner: the learner then receives a log that holds its Join.
         Box::pin(async move {
-            let join = Command::Join { node };
+            let join = if ephemeral {
+                Command::JoinEphemeral { node }
+            } else {
+                Command::Join { node }
+            };
             if let Err(not_leader) = self
                 .propose(join, Some(&Rejection::AlreadyMember(node)))
                 .await?

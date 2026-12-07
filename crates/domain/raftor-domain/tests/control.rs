@@ -329,6 +329,33 @@ mod control {
         assert_eq!((assigned(0), assigned(top)), (Epoch(1), Epoch(1)));
     }
 
+    /// An ephemeral member is active but takes no shard and no replica, and leaving forgets
+    /// its role (issue #169).
+    #[test]
+    fn an_ephemeral_member_takes_no_shard() {
+        let mut state = bootstrapped();
+        let node = NodeId(2);
+        state.apply(2, Command::JoinEphemeral { node }).unwrap();
+        assert_eq!(state.status(node), Some(Status::Active));
+        assert!(state.is_ephemeral(node) && !state.takes_shards(node));
+
+        let refused = Err(Rejection::EphemeralNode(node));
+        let assign = Command::Assign {
+            shard: 0,
+            owner: node,
+        };
+        assert_eq!(state.apply(3, assign), refused);
+        let handoff = Command::BeginHandoff { shard: 0, to: node };
+        assert_eq!(state.apply(4, handoff), refused);
+        let replicas = [FOUNDER, node, NodeId(3)].into();
+        state.apply(5, Command::Join { node: NodeId(3) }).unwrap();
+        let replicate = Command::Replicate { shard: 0, replicas };
+        assert_eq!(state.apply(6, replicate), refused);
+
+        state.apply(7, Command::Leave { node }).unwrap();
+        assert!(!state.is_ephemeral(node));
+    }
+
     /// A Handoff moves ownership only when it completes, under the completing index.
     #[test]
     fn handoff_moves_owner_at_completion() {

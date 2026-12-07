@@ -31,7 +31,6 @@ use raftor_domain::control::ControlState;
 use raftor_domain::control::Load;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::ShardLoads;
-use raftor_domain::control::Status;
 use raftor_rt::Runtime;
 
 /// One balancing step.
@@ -155,12 +154,13 @@ pub fn next_move(
     by_load(state, &owned, calls, total, thresholds.tolerance_percent)
 }
 
-/// The shards of each active node, by first hash, ascending; `None` when a node that is not
-/// active owns a shard, which the crash path reassigns first.
+/// The shards of each active node that takes shards ([`ControlState::takes_shards`]), by
+/// first hash, ascending; `None` when another node owns a shard, which the crash path
+/// reassigns first.
 fn owned(state: &ControlState) -> Option<BTreeMap<NodeId, Vec<u64>>> {
     let mut owned: BTreeMap<NodeId, Vec<u64>> = state
         .members()
-        .filter(|(_, status)| *status == Status::Active)
+        .filter(|&(node, _)| state.takes_shards(node))
         .map(|(node, _)| (node, Vec::new()))
         .collect();
     for shard in state.shards() {

@@ -428,6 +428,7 @@ impl Server {
             node: self.id,
             addr: config.membership_address().to_owned(),
             bootstrap: config.bootstrap,
+            ephemeral: config.ephemeral,
         };
         let discovery: Box<dyn Discovery> = match &config.discovery_dns {
             Some((host, port)) => Box::new(DnsDiscovery::new(host.clone(), *port).named()),

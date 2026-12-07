@@ -116,8 +116,8 @@ mod state_machine {
         assert_eq!(restored.current(), machine.current());
     }
 
-    /// Snapshots written before split shards kept their assignment Epochs (format 4, issue
-    /// #160), before shards had replicas (format 3, issue #130), before members
+    /// Snapshots written before ephemeral members (format 5, issue #169), before split
+    /// shards kept their assignment Epochs (format 4, issue #160), before shards had replicas (format 3, issue #130), before members
     /// had incarnations (format 2, issue #127) and before they stated versions (format 1,
     /// issue #123) still install: their bytes are this format's without the last fields,
     /// each an empty map.
@@ -128,7 +128,7 @@ mod state_machine {
         let snapshot = machine.build_snapshot().await.unwrap();
         let current = snapshot.snapshot.into_inner();
 
-        for (format, missing) in [(4, 1), (3, 2), (2, 3), (1, 4)] {
+        for (format, missing) in [(5, 1), (4, 2), (3, 3), (2, 4), (1, 5)] {
             let mut data = current.clone();
             for _ in 0..missing {
                 assert_eq!(data.pop(), Some(0), "an empty map ends format {format}");
