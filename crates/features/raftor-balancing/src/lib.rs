@@ -185,30 +185,52 @@ fn busy_shard(state: &ControlState, loads: &BTreeMap<u64, Load>, split_above: u6
         .map(|(&first, _)| first)
 }
 
+/// Each active node, by `measure` of its shards descending (the lower id first on a tie),
+/// paired with the node least by `measure` among the others at least as new as it
+/// ([`ControlState::at_least_as_new`]); a node without such a peer is left out. Trying a
+/// source after the fullest lets older nodes balance among themselves while the newest
+/// holds the most shards, which may not flow back to them.
+fn pairs<'a>(
+    state: &ControlState,
+    owned: &'a BTreeMap<NodeId, Vec<u64>>,
+    measure: impl Fn(&[u64]) -> u64,
+) -> Vec<(&'a [u64], NodeId, u64)> {
+    let mut sources: Vec<(&NodeId, &Vec<u64>)> = owned.iter().collect();
+    sources.sort_by_key(|&(node, shards)| (std::cmp::Reverse(measure(shards)), *node));
+
+    sources
+        .into_iter()
+        .filter_map(|(&source, shards)| {
+            let (&target, target_shards) = owned
+                .iter()
+                .filter(|&(&node, _)| node != source && state.at_least_as_new(node, source))
+                .min_by_key(|&(node, shards)| (measure(shards), *node))?;
+            let gap = measure(shards).saturating_sub(measure(target_shards));
+            Some((shards.as_slice(), target, gap))
+        })
+        .collect()
+}
+
 /// A move from the node owning the most shards to the one owning the fewest of those at
 /// least as new, while they differ by more than one; the shard moved is its owner's last.
+/// When that pair is balanced, the next fullest node is tried.
 fn by_count(state: &ControlState, owned: &BTreeMap<NodeId, Vec<u64>>) -> Option<Move> {
-    let (&fullest, most) = owned
-        .iter()
-        .max_by_key(|&(node, shards)| (shards.len(), std::cmp::Reverse(*node)))?;
-    let (&emptiest, fewest) = owned
-        .iter()
-        .filter(|&(&node, _)| state.at_least_as_new(node, fullest))
-        .min_by_key(|&(node, shards)| (shards.len(), *node))?;
-    if most.len() <= fewest.len().saturating_add(1) {
-        return None;
-    }
-
-    // The fullest owns at least two more than the emptiest, so they differ.
-    Some(Move::Handoff {
-        shard: *most.last()?,
-        to: emptiest,
-    })
+    let count = |shards: &[u64]| u64::try_from(shards.len()).unwrap_or(u64::MAX);
+    pairs(state, owned, count)
+        .into_iter()
+        .find(|&(_, _, gap)| gap > 1)
+        .and_then(|(shards, to, _)| {
+            Some(Move::Handoff {
+                shard: *shards.last()?,
+                to,
+            })
+        })
 }
 
 /// A move from the most to the least loaded node at least as new, when their calls differ
 /// by more than `tolerance_percent` of the mean node load, `total` over the nodes: of the
-/// busiest shard whose calls are below the difference, so that the move narrows it.
+/// busiest shard whose calls are below the difference, so that the move narrows it. When
+/// that pair has no such shard or is within the tolerance, the next busiest node is tried.
 fn by_load(
     state: &ControlState,
     owned: &BTreeMap<NodeId, Vec<u64>>,
@@ -221,26 +243,20 @@ fn by_load(
             .iter()
             .fold(0_u64, |sum, &s| sum.saturating_add(calls(s)))
     };
-    let (&busy_node, busiest_shards) = owned
-        .iter()
-        .max_by_key(|&(node, shards)| (load_of(shards), std::cmp::Reverse(*node)))?;
-    let (&idlest, idlest_shards) = owned
-        .iter()
-        .filter(|&(&node, _)| state.at_least_as_new(node, busy_node))
-        .min_by_key(|&(node, shards)| (load_of(shards), *node))?;
-    let gap = load_of(busiest_shards).saturating_sub(load_of(idlest_shards));
     let nodes = u64::try_from(owned.len()).unwrap_or(u64::MAX);
-    if gap.saturating_mul(nodes).saturating_mul(100) <= total.saturating_mul(tolerance_percent) {
-        return None;
-    }
+    let tolerated = total.saturating_mul(tolerance_percent);
 
-    let shard = busiest_shards
-        .iter()
-        .copied()
-        .filter(|&shard| (1..gap).contains(&calls(shard)))
-        .max_by_key(|&shard| (calls(shard), std::cmp::Reverse(shard)))?;
-
-    Some(Move::Handoff { shard, to: idlest })
+    pairs(state, owned, load_of)
+        .into_iter()
+        .filter(|&(_, _, gap)| gap.saturating_mul(nodes).saturating_mul(100) > tolerated)
+        .find_map(|(shards, to, gap)| {
+            let shard = shards
+                .iter()
+                .copied()
+                .filter(|&shard| (1..gap).contains(&calls(shard)))
+                .max_by_key(|&shard| (calls(shard), std::cmp::Reverse(shard)))?;
+            Some(Move::Handoff { shard, to })
+        })
 }
 
 #[cfg(test)]
@@ -463,6 +479,47 @@ mod tests {
             None,
             "node 2 refuses version 1"
         );
+    }
+
+    /// While the newest node owns the most shards, which may not flow back to older
+    /// nodes, the older nodes still balance among themselves.
+    #[test]
+    fn older_nodes_balance_while_the_newest_is_fullest() {
+        let mut log = founded(&[2, 3]);
+        log.settle();
+        for shard in shards_of(&log, 3) {
+            log.apply(Command::Assign {
+                shard,
+                owner: NodeId(1),
+            });
+        }
+        for (node, max) in [(1, 2), (2, 1), (3, 1)] {
+            log.apply(Command::Serve {
+                node: NodeId(node),
+                interface: InterfaceId(7),
+                versions: Versions { min: 1, max },
+            });
+        }
+
+        let step = log.next(&BTreeMap::new());
+        let from_two = shards_of(&log, 2);
+        assert!(
+            matches!(step, Some(Move::Handoff { shard, to: NodeId(3) }) if from_two.contains(&shard)),
+            "{step:?}"
+        );
+    }
+
+    /// A node that has not stated an interface its owner serves yet is no target.
+    #[test]
+    fn an_unstated_interface_is_no_match() {
+        let mut log = upgrading(1, 1);
+        log.apply(Command::Serve {
+            node: NodeId(1),
+            interface: InterfaceId(8),
+            versions: Versions { min: 1, max: 1 },
+        });
+
+        assert_eq!(log.next(&BTreeMap::new()), None);
     }
 
     /// A shard whose calls nearly all go to one grain does not split, even with a second
