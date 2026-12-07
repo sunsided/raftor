@@ -79,18 +79,22 @@ impl Process {
         }
     }
 
-    /// The first line the node prints or logs that contains `text`; panics after
-    /// [`PATIENCE`].
-    fn expect_containing(&self, text: &str) -> String {
+    /// The first line the node prints or logs that contains `text`; panics after `within`.
+    fn expect_containing(&self, text: &str, within: Duration) -> String {
         let start = Instant::now();
         loop {
-            let left = PATIENCE.saturating_sub(start.elapsed());
+            let left = within.saturating_sub(start.elapsed());
             match self.lines.recv_timeout(left) {
                 Ok(line) if line.contains(text) => return line,
                 Ok(_) => {}
                 Err(error) => panic!("no line with {text:?} from the node: {error}"),
             }
         }
+    }
+
+    /// Discard what the node printed or logged so far.
+    fn drain(&self) {
+        while self.lines.try_recv().is_ok() {}
     }
 
     /// Send SIGTERM.
@@ -267,8 +271,10 @@ fn a_cut_off_node_stops_serving() {
     let third = Process::start(&node(false, &pem, seed));
     Joined::of(&third);
 
+    // The founder starts fenced and logs it; only a fence after the peers die counts.
+    first.drain();
     drop((second, third));
-    first.expect_containing("lease lost, fenced");
+    first.expect_containing("lease lost, fenced", Duration::from_secs(10));
 }
 
 /// The admin endpoint of a running three-node cluster lists every member and a shard
