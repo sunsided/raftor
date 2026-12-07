@@ -115,8 +115,8 @@ application error from an infrastructure error.
     entry excludes the call's version. An owner without an entry gets the call, as
     before.
   - Balancing, the crash path and leaving moves send a shard only to a node at least as
-    new as its owner: for every interface both stated, the target's newest version is
-    not below the owner's. Shards flow toward the new build. The crash path and leaving
+    new as its owner: for every interface both stated, the target accepts every version
+    the owner accepts. Shards flow toward the new build. The crash path and leaving
     moves fall back to any node, because the shard must go somewhere.
   - The procedure:
     1. Ship version N+1 with `min_version = N`, as a build that keeps N's methods.

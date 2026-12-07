@@ -286,16 +286,19 @@ impl ControlState {
     }
 
     /// Whether shards may move from `from` to `to` without leaving callers behind: for
-    /// every interface both stated, `to` is at least as new as `from`. So during a rolling
-    /// upgrade shards flow toward the new build, never back (issue #123).
+    /// every interface both stated, `to` accepts every version `from` accepts. So during a
+    /// rolling upgrade shards flow toward the new build, which still accepts the old
+    /// version, never back (issue #123). A node that stated nothing is taken as compatible.
     #[must_use]
     pub fn at_least_as_new(&self, to: NodeId, from: NodeId) -> bool {
         let (Some(to), Some(from)) = (self.serves.get(&to), self.serves.get(&from)) else {
             return true;
         };
 
-        from.iter()
-            .all(|(interface, from)| to.get(interface).is_none_or(|to| to.max >= from.max))
+        from.iter().all(|(interface, from)| {
+            to.get(interface)
+                .is_none_or(|to| to.min <= from.min && from.max <= to.max)
+        })
     }
 
     /// The shard grain `id` belongs to; `None` only before bootstrap.

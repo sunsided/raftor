@@ -450,6 +450,19 @@ mod tests {
             Some(&128),
             "restarted on the new build"
         );
+
+        // Newer, but no longer accepting version 1, which node 1's callers still use.
+        let mut dropped = upgrading(1, 1);
+        dropped.apply(Command::Serve {
+            node: NodeId(2),
+            interface: InterfaceId(7),
+            versions: Versions { min: 2, max: 3 },
+        });
+        assert_eq!(
+            dropped.next(&BTreeMap::new()),
+            None,
+            "node 2 refuses version 1"
+        );
     }
 
     /// A shard whose calls nearly all go to one grain does not split, even with a second
