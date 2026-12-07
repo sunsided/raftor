@@ -191,8 +191,12 @@ impl Placements {
             return false;
         };
 
-        let now = clock.read();
-        self.decide(grain, route, route.owner, state, now) == Decision::Here
+        self.claim_at(grain, route, state, clock.read())
+    }
+
+    /// [`Placements::claim`] at `now`.
+    fn claim_at(&self, grain: &GrainId, route: Route, state: &ControlState, now: Instant) -> bool {
+        self.place(grain, route, None, state, now) == Decision::Here
     }
 
     /// How long the owner waits after an Epoch change before it places a grain.
@@ -354,6 +358,19 @@ impl Placements {
         state: &ControlState,
         now: Instant,
     ) -> Decision {
+        self.place(grain, route, Some(from), state, now)
+    }
+
+    /// [`Placements::decide`] for a call from `from`, or for a claim by the owner when
+    /// `None`, which places a new activation on the owner whatever the placement.
+    fn place(
+        &self,
+        grain: &GrainId,
+        route: Route,
+        from: Option<NodeId>,
+        state: &ControlState,
+        now: Instant,
+    ) -> Decision {
         let local = route.owner;
         if self
             .incarnation
@@ -398,7 +415,7 @@ impl Placements {
             return Decision::Wait(left);
         }
 
-        let node = self.target(grain, from, local, state, &book);
+        let node = from.map_or(local, |from| self.target(grain, from, local, state, &book));
         let generation = Self::generation(&mut book);
         book.directory
             .insert(grain.clone(), (node, route.epoch, generation));
@@ -734,6 +751,31 @@ mod tests {
         assert_eq!(place(&cluster(&[])), [1, 2, 3, 1, 2, 3]);
         let drained = cluster(&[Command::Drain { node: NodeId(2) }]);
         assert_eq!(place(&drained), [1, 3, 1, 3, 1, 3]);
+    }
+
+    /// A claim places a least-loaded grain on the owner, though another node holds fewer
+    /// of its grains: a run without a call, such as a due reminder, has nowhere else to go.
+    #[test]
+    fn a_claim_places_a_least_loaded_grain_on_the_owner() {
+        let placements = placements(Placement::LeastLoaded, None);
+        let state = cluster(&[]);
+        let later = TokioRuntime::new().read();
+        placements.note(&state, NodeId(1), later);
+        let later = later.checked_add(WAIT).unwrap();
+        let first = placements.decide(&grain(), route(&state), NodeId(1), &state, later);
+        assert_eq!(first, Decision::Here, "the owner wins the tie");
+
+        let other = GrainId::new(GrainTypeId(9), GrainKey::from_u64(2));
+        let shard = state.shard_of(&other).unwrap();
+        let route = Route {
+            owner: shard.owner,
+            shard: shard.first,
+            epoch: shard.epoch,
+            table_version: state.last_applied(),
+            moving_to: shard.moving_to,
+        };
+        assert!(placements.claim_at(&other, route, &state, later));
+        assert_eq!(placements.lock().directory[&other].0, NodeId(1));
     }
 
     /// A restarted owner places nothing until the control state lists its incarnation.
