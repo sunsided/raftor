@@ -69,6 +69,9 @@ const ELECTION_MAX_MS: u64 = 2_000;
 /// How often a joined node checks whether it applied the bootstrap yet.
 const APPLY_POLL: Duration = Duration::from_millis(10);
 
+/// How long a joined node may take to apply the bootstrap before [`Server::start`] fails.
+const APPLY_LIMIT: Duration = Duration::from_secs(60);
+
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -254,10 +257,19 @@ impl Server {
         .await
         .map_err(|error| ServerError::Raft(error.to_string()))?;
 
-        // A join returns once the log reached this node, which applies it a moment later.
-        // Until then it states no Cluster Id, and its grain calls are refused.
+        // A join returns once the log reached this node. The node applies it later, a
+        // moment later in the usual case. Until then it states no Cluster Id, and its grain
+        // calls are refused.
+        let mut waited = Duration::ZERO;
         while self.control.current().cluster_id().is_none() {
+            if waited >= APPLY_LIMIT {
+                return Err(ServerError::Raft(format!(
+                    "the node joined but did not apply the bootstrap within {APPLY_LIMIT:?}"
+                )));
+            }
+
             self.runtime.sleep(APPLY_POLL).await;
+            waited = waited.saturating_add(APPLY_POLL);
         }
 
         Ok(())

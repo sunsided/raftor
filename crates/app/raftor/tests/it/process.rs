@@ -192,10 +192,23 @@ fn three_processes(split: bool, check: impl FnOnce(&Joined, &Security)) {
     drop((first, second));
 }
 
-/// Three processes on one port each (E6 AC-1, E5 AC-8).
+/// Three processes on one port each (E6 AC-1, E5 AC-8). The one port also answers
+/// cluster RPCs.
 #[test]
 fn accounts_run_on_three_processes() {
-    three_processes(false, |joined, _| assert_eq!(joined.address, joined.grain));
+    three_processes(false, |joined, security| {
+        assert_eq!(joined.address, joined.grain);
+        assert!(asks_cluster_id(&joined.address, security));
+    });
+}
+
+/// Whether the node at `address` answers a raw request for the Cluster Id.
+fn asks_cluster_id(address: &str, security: &Security) -> bool {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut stream = raw(address, security, 98, Uuid::nil()).await;
+        answers(&mut stream, 4, &()).await
+    })
 }
 
 /// Three processes with cluster traffic on ports of its own (E6 AC-8). Each port serves
@@ -204,13 +217,7 @@ fn accounts_run_on_three_processes() {
 fn accounts_run_on_split_ports() {
     three_processes(true, |joined, security| {
         assert_ne!(joined.address, joined.grain);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let asks = |address: &str| {
-            runtime.block_on(async {
-                let mut stream = raw(address, security, 98, Uuid::nil()).await;
-                answers(&mut stream, 4, &()).await
-            })
-        };
+        let asks = |address: &str| asks_cluster_id(address, security);
         assert!(
             asks(&joined.address),
             "the cluster port refused a cluster RPC"

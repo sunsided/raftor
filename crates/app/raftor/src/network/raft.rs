@@ -86,7 +86,8 @@ pub(crate) enum RpcType {
     Join,
     /// Ask the node to drain another one, which is leaving (membership).
     Drain,
-    /// Ask the node where it serves grain calls, when not on the port asked (split ports).
+    /// Ask the node where it serves grain calls, when not on the port asked (membership,
+    /// for split ports; members only).
     GrainAddress,
 }
 

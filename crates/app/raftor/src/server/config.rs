@@ -76,8 +76,8 @@ impl ServerConfig {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Missing`] for a required variable, or for one TLS file without the
-    /// others; [`ConfigError::Invalid`] for a voter count or mode that does not parse.
+    /// [`ConfigError::Missing`] for a required variable, for one TLS file without the
+    /// others, or for a cluster address to advertise without a cluster port to listen on; [`ConfigError::Invalid`] for a voter count or mode that does not parse.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let listen = required("RAFTOR_LISTEN")?;
@@ -87,6 +87,11 @@ impl ServerConfig {
         });
 
         let cluster_listen = var("RAFTOR_CLUSTER_LISTEN");
+        if cluster_listen.is_none() && var("RAFTOR_CLUSTER_ADVERTISE").is_some() {
+            // The membership would name a port that nothing serves.
+            return Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"));
+        }
+
         Ok(Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
             cluster_advertise: var("RAFTOR_CLUSTER_ADVERTISE").or_else(|| cluster_listen.clone()),
@@ -260,6 +265,12 @@ mod tests {
             ("RAFTOR_CLUSTER_ADVERTISE", "b:2"),
         ];
         assert_eq!(config(&vars).unwrap().membership_address(), "b:2");
+
+        let unserved = [BASE[0], BASE[1], ("RAFTOR_CLUSTER_ADVERTISE", "b:2")];
+        assert_eq!(
+            config(&unserved),
+            Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"))
+        );
     }
 
     #[test]

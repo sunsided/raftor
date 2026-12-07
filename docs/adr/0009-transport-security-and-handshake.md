@@ -142,8 +142,8 @@ reject mismatches.
     opens a grain connection first asks the node's cluster port where it serves grain
     calls (RPC code 7, members only). It then dials that address and checks the node id
     on both connections. Without an answer, the call goes to the membership address.
-  - The grain address is not replicated. Replicating it would change the Raft log, the
-    node type and every control test, for an address that only its node needs to know.
-    The question costs one extra connection per new grain connection.
+  - The grain address is not replicated. To replicate it, we would change the Raft log,
+    the node type and every control test, for an address that only its node needs. The
+    cost: each new grain connection needs one extra cluster connection first, to ask.
   - The binary takes `RAFTOR_CLUSTER_LISTEN` and `RAFTOR_CLUSTER_ADVERTISE`. Unset means
     one port.
