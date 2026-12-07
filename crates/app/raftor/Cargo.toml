@@ -30,6 +30,11 @@ serde.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 
+[features]
+default = ["otlp"]
+# Export spans over OTLP, and carry trace context between nodes (raftor-telemetry).
+otlp = ["raftor-telemetry/otlp"]
+
 [dev-dependencies]
 rcgen.workspace = true
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio"] }
@@ -38,6 +43,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry", "std"] }
 trybuild = "1.0.125"
 turmoil.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["trace", "testing"] }
 
 [[bench]]
 name = "calls"

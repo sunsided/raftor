@@ -4,9 +4,13 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    if let Err(error) = raftor_telemetry::init() {
-        eprintln!("telemetry: {error}");
-    }
+    let _telemetry = match raftor_telemetry::init() {
+        Ok(telemetry) => Some(telemetry),
+        Err(error) => {
+            eprintln!("telemetry: {error}");
+            None
+        }
+    };
 
     tracing::info!("raftor node starting");
 }

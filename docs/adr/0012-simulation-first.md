@@ -29,3 +29,13 @@ labelled by Grain Id.
   `TokioRuntime` takes wall time from the operating system through `timebridge-clock`. In
   `SimRuntime`, wall time starts at `SIM_EPOCH` (2025-01-01T00:00:00Z) and advances with
   simulated time, so a seed also fixes wall time. Only `raftor-rt` may use `timebridge-clock`.
+- 2026-12-07: Trace export as built (`raftor-telemetry`, feature `otlp`, issue #29).
+  - With `OTEL_EXPORTER_OTLP_ENDPOINT` set, `raftor_telemetry::init` exports spans over
+    OTLP/HTTP (protobuf) as service `raftor`, in batches on the SDK's own thread. Unset,
+    it only prints, as before. The `raftor` crate turns the feature on by default.
+  - `RAFTOR_LOG` filters what is printed, `RAFTOR_TRACE` what is exported. By default the
+    export includes Raftor's turn and call spans, which are at debug level.
+  - A grain call carries the W3C trace context of its caller in the frame's trace field.
+    The caller's `call` span, the owner's `remote call` span and its `turn` span are one
+    trace. A turn's span is a child of the span its call was made in, also within a node.
+  - Metrics are a follow-up.

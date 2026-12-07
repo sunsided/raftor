@@ -25,6 +25,8 @@ use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
 use tokio_util::sync::CancellationToken;
 
+use tracing::Instrument as _;
+
 use crate::Grain;
 use crate::Replier;
 use crate::arena::Arena;
@@ -524,7 +526,7 @@ impl<G: Grain> GrainRef<G> {
         });
         let complete = encoded.complete;
         let token = control.token;
-        runtime.spawn(Box::pin(async move {
+        let sending = async move {
             tokio::select! {
                 biased;
                 () = token.cancelled() => {}
@@ -532,7 +534,9 @@ impl<G: Grain> GrainRef<G> {
                     complete(&reply.unwrap_or_else(crate::wire::encode_failure));
                 }
             }
-        }));
+        };
+        // The task runs in the caller's span, so the call joins the caller's trace.
+        runtime.spawn(Box::pin(sending.instrument(tracing::Span::current())));
 
         Ok(())
     }

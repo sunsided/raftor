@@ -49,10 +49,12 @@ use raftor_rt::net::TcpListener;
 use raftor_transport::Client;
 use raftor_transport::Hello;
 use raftor_transport::PROTOCOL;
+use raftor_transport::TraceContext;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::Security;
 use raftor_transport::security::Stream;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use crate::network::raft::ClusterPeer;
 use crate::network::raft::Dial;
@@ -287,10 +289,16 @@ impl Transport for TcpNetwork {
         request: Request,
     ) -> BoxFuture<'static, Result<Response, CallError>> {
         let shared = Arc::clone(&self.shared);
-        Box::pin(async move {
+        let span = tracing::debug_span!("call", to = to.0);
+        let call = async move {
             let slot = shared.slot(to);
             let client = shared.client(to, &slot).await?;
-            let answer = client.call(request, None).await;
+            let trace = raftor_telemetry::current_context().map(|context| TraceContext {
+                trace_id: context.trace_id,
+                span_id: context.span_id,
+                flags: context.flags,
+            });
+            let answer = client.call(request, trace).await;
             if answer == Err(CallError::Unavailable) {
                 // The connection ended: forget it, so the next call opens a new one, unless
                 // another call already replaced it. The call itself is not retried, since
@@ -302,7 +310,8 @@ impl Transport for TcpNetwork {
             }
 
             answer
-        })
+        };
+        Box::pin(call.instrument(span))
     }
 }
 

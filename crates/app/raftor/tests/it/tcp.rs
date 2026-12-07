@@ -235,3 +235,55 @@ async fn an_impostor_cannot_claim_a_members_id() {
         "a node without an address was refused"
     );
 }
+
+/// A call across TCP joins the caller's trace: the caller's `call` span, the owner's
+/// `remote call` span and its `turn` span share the caller's trace id (E6 AC-4).
+#[cfg(feature = "otlp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_carries_its_trace_across_nodes() {
+    use std::time::Duration;
+
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use tracing::Instrument as _;
+
+    let exporter = InMemorySpanExporter::default();
+    let _telemetry = raftor_telemetry::init_with_exporter(exporter.clone()).unwrap();
+    let (_files, security) = tls();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let nodes = cluster(&view, &security).await;
+
+    let account: AccountRef = nodes[0].node.get(5);
+    let client = tracing::info_span!("client");
+    let deposit = async { account.deposit(3).await }.instrument(client);
+    assert_eq!(deposit.await, Ok(3));
+
+    // The owner ends its spans after it sent the reply, on its own task over a real
+    // socket, so the test waits for them with a bound.
+    let names = ["client", "call", "remote call", "turn"];
+    let mut traces = Vec::new();
+    for _ in 0..100 {
+        let spans = exporter.get_finished_spans().unwrap();
+        traces = names
+            .iter()
+            .filter_map(|name| spans.iter().find(|span| span.name == *name))
+            .map(|span| span.span_context.trace_id())
+            .collect();
+        if traces.len() == names.len() {
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let [client, rest @ ..] = traces.as_slice() else {
+        panic!("no span was exported in time");
+    };
+    assert_eq!(
+        traces.len(),
+        names.len(),
+        "only some spans were exported in time"
+    );
+    for (name, trace) in names.iter().skip(1).zip(rest) {
+        assert_eq!(trace, client, "the {name} span is in another trace");
+    }
+}

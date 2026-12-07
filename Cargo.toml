@@ -27,6 +27,9 @@ repository = "https://github.com/sunsided/raftor"
 
 [workspace.dependencies]
 openraft = "0.10.2"
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry-otlp = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
@@ -40,6 +43,7 @@ stateright = "0.31.0"
 tokio = { version = "1.47", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.40"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 turmoil = "0.7.2"
 uuid = { version = "1.29.3", default-features = false }
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }

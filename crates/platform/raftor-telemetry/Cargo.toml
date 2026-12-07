@@ -10,7 +10,16 @@ description = "Tracing setup for Raftor nodes"
 publish = false
 
 [dependencies]
-tracing-subscriber = { version = "0.3.20", default-features = false, features = ["env-filter", "fmt", "std", "ansi"] }
+opentelemetry = { workspace = true, features = ["trace"], optional = true }
+opentelemetry-otlp = { workspace = true, features = ["trace", "http-proto", "reqwest-blocking-client"], optional = true }
+opentelemetry_sdk = { workspace = true, features = ["trace"], optional = true }
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["env-filter", "fmt", "std", "ansi", "registry"] }
+
+[features]
+# OTLP/HTTP export of spans, and W3C trace context across nodes.
+otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 [lints]
 workspace = true
