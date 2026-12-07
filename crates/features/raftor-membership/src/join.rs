@@ -71,7 +71,7 @@ pub trait PeerClient: Send + Sync {
     fn drain<'a>(&'a self, peer: &'a str, node: NodeId) -> BoxFuture<'a, io::Result<Admission>>;
 
     /// Ask the node at `peer` to commit that `node` accepts `interface` at `versions`
-    /// ([`crate::announce`]). Unsupported unless implemented.
+    /// ([`announce`](crate::announce())). Unsupported unless implemented.
     ///
     /// # Errors
     ///
