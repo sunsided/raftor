@@ -174,6 +174,8 @@ mod client;
 mod gateway;
 mod network;
 mod server;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 /// One Raftor node: hosts every registered grain type's activations.
 #[derive(Clone)]

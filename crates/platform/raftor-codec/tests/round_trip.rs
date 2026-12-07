@@ -147,3 +147,17 @@ fn wire_mismatch_is_rejected() {
         Err(DecodeError::WireMismatch { id: 2 })
     );
 }
+
+/// Bytes encode as one length-delimited value, not as a repeated `u8`.
+#[test]
+fn bytes_round_trip_as_one_value() {
+    use raftor_codec::Bytes;
+    use raftor_codec::Value as _;
+
+    let bytes = Bytes(vec![0, 1, 255, 7]);
+    let mut buf = Vec::new();
+    bytes.encode_value(&mut buf);
+    assert_eq!(buf, [4, 0, 1, 255, 7], "a length, then the bytes");
+    assert_eq!(Bytes::decode_value(&mut buf.as_slice()), Ok(bytes));
+    assert!(Bytes::default().is_default(), "empty bytes are left out");
+}

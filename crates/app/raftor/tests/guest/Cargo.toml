@@ -1,0 +1,16 @@
+[package]
+name = "raftor-wasm-guest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "A counter grain compiled to a WebAssembly component, for raftor's tests."
+license = "EUPL-1.2 OR MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.0"
+
+# Built on its own, for wasm32-wasip2, by the tests that load it.
+[workspace]

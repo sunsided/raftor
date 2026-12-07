@@ -31,4 +31,6 @@ mod support;
 #[cfg(test)]
 mod tcp;
 mod turns;
+#[cfg(all(test, feature = "wasm"))]
+mod wasm;
 mod wire;

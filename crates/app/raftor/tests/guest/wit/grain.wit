@@ -1,0 +1,7 @@
+package raftor:grain;
+
+/// A grain whose code is a WebAssembly component (ADR 0017).
+world grain {
+  /// Run `method` with `args` on `state`; return the new state and the reply, or an error.
+  export call: func(state: list<u8>, method: u16, args: list<u8>) -> result<tuple<list<u8>, list<u8>>, string>;
+}
