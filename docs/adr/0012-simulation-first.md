@@ -53,9 +53,9 @@ labelled by Grain Id.
   behind the `quic` feature, for app crates only, as it does for TCP and Unix sockets.
   quinn opens its own UDP sockets and runs its own timers and tasks on tokio. So
   simulations cannot drive a QUIC connection. QUIC is tested on real sockets only.
-- 2026-12-08: A one-way message's turn starts a trace of its own with a span link to
-  the turn that sent it, rather than joining that trace (issue #200). Its sender does not
-  wait for it, and a child span keeps its parent open in `tracing`, so the sender's turn
-  was exported as lasting until the message's turn ended, and fan-out built one trace
-  without bound. Calls, whose callers wait, still make their turn a child of the caller's
-  span.
+- 2026-12-08: A one-way message's turn starts a trace of its own. It has a span link to
+  the turn that sent the message (issue #200). The sender does not wait for the message.
+  In `tracing`, a child span keeps its parent open. So before, the sender's turn stayed
+  open until the message's turn ended, and fan-out built one trace without bound. A call's
+  caller waits, so a call's turn stays a child of the caller's span. Tests that read
+  exported spans run in the `spans` test binary, which installs the subscriber.

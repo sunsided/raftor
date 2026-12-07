@@ -43,22 +43,3 @@ impl Log {
 pub async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
-
-/// The exporter that collects this test binary's spans, installed with the global
-/// subscriber on first use: the subscriber can be set once per process, and tests that
-/// read spans share it.
-#[cfg(feature = "otlp")]
-pub fn spans() -> opentelemetry_sdk::trace::InMemorySpanExporter {
-    static EXPORTER: std::sync::OnceLock<opentelemetry_sdk::trace::InMemorySpanExporter> =
-        std::sync::OnceLock::new();
-    EXPORTER
-        .get_or_init(|| {
-            let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
-            let telemetry = raftor_telemetry::init_with_exporter(exporter.clone())
-                .expect("the subscriber is set once, here");
-            // Kept for the whole process, as its spans are.
-            Box::leak(Box::new(telemetry));
-            exporter
-        })
-        .clone()
-}
