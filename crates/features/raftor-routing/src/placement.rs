@@ -74,6 +74,32 @@ pub struct Placements {
     clock: Option<RuntimeRef>,
     /// Grants and the directory.
     book: Mutex<Book>,
+    /// Where calls from this node last found placed grains of shards it does not own
+    /// ([`Placements::hint`]).
+    hints: Mutex<HashMap<GrainId, Hint>>,
+}
+
+/// The most placements a node remembers for its calls; when full, it forgets them all.
+///
+/// shortcut: forgets everything at the cap instead of the least recently used, which is
+/// enough while one node calls fewer placed grains than this.
+const HINTS: usize = 65_536;
+
+/// Where a caller last found a placed grain: the owner's answer, under the route it was
+/// sent under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hint {
+    /// The first hash of the grain's shard.
+    shard: u64,
+    /// The shard's Epoch then.
+    epoch: Epoch,
+    /// The caller's table version then. A cached call carries it, so that a host that
+    /// restarted since refuses it as a request from before its renewal.
+    pub(crate) table_version: u64,
+    /// The node the owner placed the grain on.
+    pub(crate) node: NodeId,
+    /// The generation of that placement.
+    pub(crate) generation: u64,
 }
 
 /// What a node knows of placed grains.
@@ -212,6 +238,7 @@ impl Placements {
             incarnation,
             clock: Some(clock),
             book: Mutex::default(),
+            hints: Mutex::default(),
         }
     }
 
@@ -334,6 +361,54 @@ impl Placements {
 
         book.grants.remove(grain);
         true
+    }
+
+    /// Where node `local` may send a call to `grain` under `route` in `state` directly,
+    /// granted, skipping the owner: the placement its last call found, if the shard keeps
+    /// its Epoch and is not moving, and the node is another one and active. A host that
+    /// replaced that placement since refuses the call, and the caller asks the owner.
+    pub(crate) fn hint(
+        &self,
+        grain: &GrainId,
+        route: &Route,
+        state: &ControlState,
+        local: NodeId,
+    ) -> Option<Hint> {
+        let hint = *self.hints().get(grain)?;
+        let valid = hint.shard == route.shard
+            && hint.epoch == route.epoch
+            && route.moving_to.is_none()
+            && hint.node != local
+            && state.status(hint.node) == Some(Status::Active);
+
+        valid.then_some(hint)
+    }
+
+    /// Remember that the owner placed `grain` on `node` under `generation`, answering a
+    /// call sent under `route`.
+    pub(crate) fn remember(&self, grain: &GrainId, route: &Route, node: NodeId, generation: u64) {
+        let mut hints = self.hints();
+        if hints.len() >= HINTS {
+            hints.clear();
+        }
+        let hint = Hint {
+            shard: route.shard,
+            epoch: route.epoch,
+            table_version: route.table_version,
+            node,
+            generation,
+        };
+        hints.insert(grain.clone(), hint);
+    }
+
+    /// Forget where `grain` was placed, as its host no longer runs it there.
+    pub(crate) fn forget_hint(&self, grain: &GrainId) {
+        self.hints().remove(grain);
+    }
+
+    /// The remembered placements. A panic while they were held leaves them whole.
+    fn hints(&self) -> std::sync::MutexGuard<'_, HashMap<GrainId, Hint>> {
+        self.hints.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The route and generation of this node's grant of `grain`, if it holds one.
@@ -557,6 +632,7 @@ impl Placements {
         }
 
         self.note(state, local, clock.read());
+        self.prune_hints(state);
     }
 
     /// [`Placements::observe`] at `now`; also drops the grants and directory entries that a
@@ -623,6 +699,15 @@ impl Placements {
                 book.gone.entry(host).or_insert(now);
             }
         }
+    }
+
+    /// Forget the placements remembered for calls whose shard changed in `state`.
+    fn prune_hints(&self, state: &ControlState) {
+        self.hints().retain(|grain, hint| {
+            state
+                .shard_of(grain)
+                .is_some_and(|shard| shard.first == hint.shard && shard.epoch == hint.epoch)
+        });
     }
 
     /// What is left at `now` of the wait that started at `since`.

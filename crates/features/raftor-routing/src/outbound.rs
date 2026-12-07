@@ -209,6 +209,10 @@ impl Remote for Outbound {
 
         Box::pin(async move {
             let mut route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
+            if let Some(reply) = try_hint(&router, transport.as_ref(), local, &call, route).await? {
+                return Ok(reply);
+            }
+
             let mut retried = false;
             let mut placed = None;
             loop {
@@ -229,6 +233,11 @@ impl Remote for Outbound {
                 match send(transport.as_ref(), to, call.clone()).await? {
                     Response::Reply(reply) => return Ok(reply),
                     Response::Placed { node, generation } if placed.is_none() => {
+                        if node != local {
+                            router
+                                .placements
+                                .remember(&call.grain, &route, node, generation);
+                        }
                         placed = Some((node, generation));
                     }
                     Response::Placed { .. } => return Err(CallError::Unavailable),
@@ -250,6 +259,51 @@ impl Remote for Outbound {
                 }
             }
         })
+    }
+}
+
+/// Send `call` under `route` straight to the node its last call found the grain placed
+/// on, granted, if node `local` remembers one ([`Placements::hint`]). Returns the reply;
+/// `None` when there is no hint, or the node no longer runs the grain under it, so the
+/// call must go to the owner. The hint is forgotten then.
+///
+/// # Errors
+///
+/// The [`CallError`] of the transport. The hint is forgotten, and the call is not sent
+/// again: it may have run.
+///
+/// [`Placements::hint`]: crate::Placements
+async fn try_hint(
+    router: &Router,
+    transport: &dyn Transport,
+    local: NodeId,
+    call: &RemoteCall,
+    route: Route,
+) -> Result<Option<Vec<u8>>, CallError> {
+    let state = router.view.current();
+    let Some(hint) = router.placements.hint(&call.grain, &route, &state, local) else {
+        return Ok(None);
+    };
+    if !router.accepts(hint.node, call.interface, call.version) {
+        return Ok(None);
+    }
+
+    let to = Target {
+        route: Route {
+            table_version: hint.table_version,
+            ..route
+        },
+        local,
+        placed: Some((hint.node, hint.generation)),
+    };
+    let answer = send(transport, to, call.clone()).await;
+    if !matches!(answer, Ok(Response::Reply(_))) {
+        router.placements.forget_hint(&call.grain);
+    }
+
+    match answer? {
+        Response::Reply(reply) => Ok(Some(reply)),
+        _ => Ok(None),
     }
 }
 

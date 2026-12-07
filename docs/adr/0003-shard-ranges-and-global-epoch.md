@@ -142,3 +142,14 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   between. The margin after a Handoff shrinks from the drain plus the wait to the drain
   alone, so this leans harder on a node with its Lease applying the log promptly, which
   nothing checks yet (issue #158).
+- 2026-12-07: Callers remember placements (issue #141). A node remembers where the owner
+  placed each grain it called, with the shard's Epoch and its own table version then,
+  and sends the next call straight to that node, granted, under that table version. The
+  hint is used only while the shard keeps its Epoch and is not moving, and the node is
+  another one and active. The host's checks keep it safe: a placement replaced by a move
+  or an idle forget is below the host's floor, and one from before the host restarted is
+  older than its renewal. Any answer but a reply drops the hint and sends the call to the
+  owner; a transport error drops it and fails the call, which may have run. A node
+  started without an incarnation has no renewal check, so like placement itself, hints
+  are safe there only where nodes cannot restart. A node remembers at most 65,536 hints
+  and forgets them all when full.
