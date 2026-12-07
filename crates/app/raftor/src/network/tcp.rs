@@ -47,6 +47,8 @@ use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
 use raftor_routing::Inbound;
+use raftor_rt::Instant;
+use raftor_rt::MonotonicClock as _;
 use raftor_rt::Runtime as _;
 use raftor_rt::TokioRuntime;
 use raftor_transport::Client;
@@ -105,7 +107,7 @@ struct Shared {
     /// connect to one node does not hold up calls to the others. Calls to the same node
     /// wait for its connect, so one connect runs per node at a time; an unreachable node
     /// holds them up to the setup timeout, within their own call timeouts.
-    clients: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Option<Client>>>>>,
+    clients: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Slot>>>>,
     /// The node this network serves, once it is built.
     local: OnceLock<Local>,
     /// Serves connections for cluster traffic, once the control plane runs; without it
@@ -117,6 +119,25 @@ struct Shared {
     replicas: OnceLock<ReplicaService>,
     /// Runs the tasks of connections.
     runtime: Arc<TokioRuntime>,
+}
+
+/// How long calls to a node fail at once after a connect to it failed, at first; each
+/// further failure doubles it, up to [`BACKOFF_MAX`] (issue #124).
+const BACKOFF: Duration = Duration::from_millis(100);
+
+/// The longest a node counts as unreachable after a failed connect. Short, since a node
+/// that restarts is reachable again at once; the Lease, not this, decides ownership.
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// The connection to one node, and whether it was unreachable lately.
+#[derive(Default)]
+struct Slot {
+    /// The connection, once opened.
+    client: Option<Client>,
+    /// When a connect last failed and the back-off since, during which calls fail at once
+    /// without connecting. Calls queued behind a failing connect fail fast this way,
+    /// instead of each waiting out a setup timeout of its own.
+    down: Option<(Instant, Duration)>,
 }
 
 /// Serves one connection of cluster traffic from a peer, past its handshake, until it ends.
@@ -329,8 +350,12 @@ impl Transport for TcpNetwork {
                 // another call already replaced it. The call itself is not retried, since
                 // it may have run.
                 let mut slot = slot.lock().await;
-                if slot.as_ref().is_some_and(|current| current.same(&client)) {
-                    slot.take();
+                if slot
+                    .client
+                    .as_ref()
+                    .is_some_and(|current| current.same(&client))
+                {
+                    slot.client = None;
                 }
             }
 
@@ -342,7 +367,7 @@ impl Transport for TcpNetwork {
 
 impl Shared {
     /// The connection slot of node `to`.
-    fn slot(&self, to: NodeId) -> Arc<tokio::sync::Mutex<Option<Client>>> {
+    fn slot(&self, to: NodeId) -> Arc<tokio::sync::Mutex<Slot>> {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(clients.entry(to).or_default())
     }
@@ -351,22 +376,34 @@ impl Shared {
     async fn client(
         &self,
         to: NodeId,
-        slot: &tokio::sync::Mutex<Option<Client>>,
+        slot: &tokio::sync::Mutex<Slot>,
     ) -> Result<Client, CallError> {
         let mut slot = slot.lock().await;
-        if let Some(client) = slot.as_ref() {
+        if let Some(client) = slot.client.as_ref() {
             return Ok(client.clone());
+        }
+        if slot.down.is_some_and(|(failed, backoff)| {
+            self.runtime.read().saturating_duration_since(failed) < backoff
+        }) {
+            return Err(CallError::Unavailable);
         }
 
         let client = match self.within_setup(self.open(to)).await {
             Ok(client) => client,
             Err(error) => {
-                tracing::debug!(node = to.0, %error, "connecting failed");
+                let backoff = slot
+                    .down
+                    .map_or(BACKOFF, |(_, last)| last.saturating_mul(2).min(BACKOFF_MAX));
+                tracing::debug!(node = to.0, %error, ?backoff, "connecting failed");
+                slot.down = Some((self.runtime.read(), backoff));
                 return Err(CallError::Unavailable);
             }
         };
 
-        *slot = Some(client.clone());
+        *slot = Slot {
+            client: Some(client.clone()),
+            down: None,
+        };
         Ok(client)
     }
 
