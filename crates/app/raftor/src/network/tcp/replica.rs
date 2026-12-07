@@ -70,7 +70,8 @@ impl TcpReplicas {
             .entry(to)
             .or_insert(stream);
 
-        answer.map_err(|refusal| io::Error::new(io::ErrorKind::PermissionDenied, refusal))
+        // A refusal of the other node's groups, not of the handshake.
+        answer.map_err(io::Error::other)
     }
 }
 

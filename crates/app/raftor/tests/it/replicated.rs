@@ -4,10 +4,12 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 use raftor::__private::Grain as _;
+use raftor::CallError;
 use raftor::GrainId;
 use raftor::NodeBuilder;
 use raftor::NodeId;
@@ -56,6 +58,27 @@ async fn replicate(leader: &Server, nodes: BTreeSet<NodeId>) {
     panic!("the shard was not replicated: {last:?}");
 }
 
+/// The answer of `call`, retried while it is unavailable, for up to 30 s. An unavailable
+/// call did not run: a node may not have applied the replica set yet, and a new owner may
+/// lead its group only once the control state names it, then within the groups' 10 s
+/// limit.
+async fn available<T, E, F>(mut call: impl FnMut() -> F) -> Result<T, CallError<E>>
+where
+    F: Future<Output = Result<T, CallError<E>>>,
+{
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .unwrap();
+    loop {
+        let answer = call().await;
+        if !matches!(answer, Err(CallError::Unavailable)) || tokio::time::Instant::now() > deadline
+        {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// A deposit commits in the replica group; after its owner leaves, another replica owns
 /// the shard and serves the balance from the records it holds.
 #[tokio::test(flavor = "multi_thread")]
@@ -71,7 +94,7 @@ async fn a_new_owner_serves_the_replicated_records() {
     replicate(&servers[0], nodes).await;
 
     let account: AccountRef = servers[0].node().get(KEY);
-    assert_eq!(account.deposit(5).await, Ok(5));
+    assert_eq!(available(|| account.deposit(5)).await, Ok(5));
     let owner = servers
         .iter()
         .position(|server| server.node().activation_count() > 0)
@@ -85,13 +108,5 @@ async fn a_new_owner_serves_the_replicated_records() {
     );
 
     let account: AccountRef = servers[0].node().get(KEY);
-    let mut balance = account.balance().await;
-    for _ in 0..50 {
-        if balance == Ok(5) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        balance = account.balance().await;
-    }
-    assert_eq!(balance, Ok(5));
+    assert_eq!(available(|| account.balance()).await, Ok(5));
 }
