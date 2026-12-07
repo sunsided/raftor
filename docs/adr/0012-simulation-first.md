@@ -38,4 +38,14 @@ labelled by Grain Id.
   - A grain call carries the W3C trace context of its caller in the frame's trace field.
     The caller's `call` span, the owner's `remote call` span and its `turn` span are one
     trace. A turn's span is a child of the span its call was made in, also within a node.
-  - Metrics are a follow-up.
+  - Loading an activation runs in an `activate` span.
+- 2026-12-07: Metrics as built (issue #29).
+  - `raftor-activation` records through the OpenTelemetry metrics API, not the `metrics`
+    crate. The same OTLP pipeline exports both signals, with no bridge crate and no
+    Prometheus listener, which would open a socket outside `raftor_rt::net`.
+  - Per grain type: `raftor.activations`, `raftor.deactivations`, `raftor.poisonings`,
+    `raftor.deadlocks` (counters), and `raftor.turn.duration` (histogram, milliseconds,
+    timers included). The only attribute is `grain_type`, never a Grain Id.
+  - The instruments bind to the global meter provider when the node is built, so
+    telemetry is installed first. `init` exports every 60 s and when it is dropped.
+  - Mailbox depth and Output Gate wait time are not recorded yet.

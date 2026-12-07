@@ -11,6 +11,7 @@ use opentelemetry::trace::TraceId;
 use opentelemetry::trace::TraceState;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::SpanExporter;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -51,6 +52,20 @@ pub fn init_with_exporter(
     install(filters, provider)
 }
 
+/// A meter provider that exports over OTLP/HTTP every 60 s, installed as the global one.
+pub(crate) fn meters() -> Result<SdkMeterProvider, Box<dyn Error + Send + Sync>> {
+    let exporter = opentelemetry_otlp::MetricExporter::builder()
+        .with_http()
+        .build()?;
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter)
+        .with_resource(Resource::builder().with_service_name(SERVICE).build())
+        .build();
+    opentelemetry::global::set_meter_provider(provider.clone());
+
+    Ok(provider)
+}
+
 /// The filters of printed and of exported spans, read before any exporter starts, so a bad
 /// value fails before the SDK spawns its threads.
 pub(crate) fn filters() -> Result<(EnvFilter, EnvFilter), Box<dyn Error + Send + Sync>> {
@@ -77,6 +92,7 @@ pub(crate) fn install(
 
     Ok(Telemetry {
         provider: Some(provider),
+        meters: None,
     })
 }
 

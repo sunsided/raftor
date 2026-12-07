@@ -10,6 +10,7 @@ mod deadlock;
 mod gate;
 mod idle;
 mod lease;
+mod metrics;
 mod one_way;
 mod poison;
 #[cfg(test)]

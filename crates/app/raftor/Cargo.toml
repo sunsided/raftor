@@ -43,7 +43,8 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry", "std"] }
 trybuild = "1.0.125"
 turmoil.workspace = true
-opentelemetry_sdk = { workspace = true, features = ["trace", "testing"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
+opentelemetry = { workspace = true, features = ["metrics"] }
 
 [[bench]]
 name = "calls"

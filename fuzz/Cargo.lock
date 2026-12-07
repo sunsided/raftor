@@ -1352,6 +1352,7 @@ name = "raftor-activation"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "opentelemetry",
  "raftor-codec",
  "raftor-domain",
  "raftor-rt",

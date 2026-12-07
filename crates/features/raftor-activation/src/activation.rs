@@ -112,9 +112,11 @@ impl<G: Grain> Activation<G> {
             return None;
         };
 
-        match load(&self.arena, &self.id, epoch).await {
+        let span = tracing::debug_span!("activate", grain = %self.id, grain_type = G::TYPE_ID.0);
+        match load(&self.arena, &self.id, epoch).instrument(span).await {
             Ok(body) => {
                 self.arena.activation_succeeded(&self.id);
+                self.arena.metrics().activated();
                 self.body = Some(Arc::new(body));
                 Some(held)
             }
@@ -132,9 +134,16 @@ impl<G: Grain> Activation<G> {
         let body = Arc::get_mut(self.body.as_mut().expect("loaded before the turn"))
             .expect("no shared turn holds the body during an exclusive turn");
 
+        let started = self.arena.runtime().read();
         let healthy = run_exclusive(&self.arena, &self.id, body, envelope)
             .instrument(span)
             .await;
+        let elapsed = self
+            .arena
+            .runtime()
+            .read()
+            .saturating_duration_since(started);
+        self.arena.metrics().turn(elapsed);
         if !healthy {
             self.poison();
         }
@@ -232,6 +241,7 @@ impl<G: Grain> Activation<G> {
     /// Discard the body; the next turn loads the grain from storage again.
     fn poison(&mut self) {
         tracing::warn!(grain = %self.id, "activation poisoned");
+        self.arena.metrics().poisoned();
         self.body = None;
     }
 }
@@ -329,7 +339,8 @@ async fn shared_turn<G: Grain>(
     let turn = AssertUnwindSafe(body.grain.shared(ctx, request))
         .catch_unwind()
         .instrument(span);
-    tokio::select! {
+    let started = runtime.read();
+    let panicked = tokio::select! {
         biased;
         ran = turn => match ran {
             Ok(reply) => {
@@ -340,7 +351,12 @@ async fn shared_turn<G: Grain>(
         },
         // Shared turns stage nothing, so dropping one at once is safe (ADR 0006).
         () = control.stopped(&runtime) => false,
-    }
+    };
+    arena
+        .metrics()
+        .turn(runtime.read().saturating_duration_since(started));
+
+    panicked
 }
 
 /// Read the grain's state, build the grain and run its activation hook.

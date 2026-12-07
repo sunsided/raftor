@@ -39,6 +39,7 @@ use crate::Host;
 use crate::activation;
 use crate::context::Staged;
 use crate::host::CallControl;
+use crate::metrics::Metrics;
 use crate::sync::Mutex;
 use crate::sync::lock;
 
@@ -159,6 +160,8 @@ pub(crate) struct Arena<G: Grain> {
     config: Config,
     /// Every activation's bookkeeping.
     inner: Mutex<Inner<G>>,
+    /// The metrics of grain type `G`.
+    metrics: Metrics,
 }
 
 impl<G: Grain> Arena<G> {
@@ -180,6 +183,7 @@ impl<G: Grain> Arena<G> {
                 next_generation: 0,
                 fenced: false,
             }),
+            metrics: Metrics::new(G::TYPE_ID),
         }
     }
 
@@ -202,6 +206,11 @@ impl<G: Grain> Arena<G> {
     /// Time and spawning.
     pub(crate) fn runtime(&self) -> &RuntimeRef {
         &self.runtime
+    }
+
+    /// The metrics of grain type `G`.
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     /// The host's settings.
@@ -247,6 +256,7 @@ impl<G: Grain> Arena<G> {
         if chain.contains(&id)
             && reentry_deadlocks(G::kind(&request), entry.gate, entry.exclusive_queued())
         {
+            self.metrics.deadlocked();
             return Err(CallError::Deadlock);
         }
 
@@ -367,8 +377,11 @@ impl<G: Grain> Arena<G> {
         inner.entries.retain(|_, entry| {
             !(entry.is_quiet() && now.saturating_duration_since(entry.last_call) >= timeout)
         });
+        let deactivated = before.saturating_sub(inner.entries.len());
+        drop(inner);
 
-        before.saturating_sub(inner.entries.len())
+        self.metrics.deactivated(deactivated);
+        deactivated
     }
 
     /// Stop serving: refuse new calls and timers with [`CallError::Unavailable`], answer
