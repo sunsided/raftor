@@ -114,3 +114,16 @@ refuses to start a cluster of more than one node when a grain type uses it.
   Reminders stored by fjall before this read as Epoch 0, so, like any reminder last
   written under an older Epoch, they stay unfenced until the owner registers them again. Reminder writes are still not
   staged behind the output gate.
+- 2026-12-08: A FoundationDB provider (`raftor-storage-foundationdb`, issue #129). Each
+  operation is one FoundationDB transaction that reads the stored version, applies the
+  shared `check_write` rule and writes, so it passes the conformance suite like the
+  others. A record is one key, the prefix, type id and Grain Key, whose value is its
+  Epoch, version and data; FoundationDB's 100,000-byte value limit caps a record at
+  99,984 bytes of data. A retry after a commit that may have succeeded counts as success
+  when it finds exactly the record that write would have made. The client links
+  `libfdb_c`, so the crate builds its provider only with `--cfg raftor_fdb`, and
+  `task test:foundationdb` runs its tests in a container. The maintainer allowed `unsafe`
+  in this crate alone: its lints are the workspace's with `unsafe_code = "deny"`, and the
+  only unsafe call is the client network's start (`foundationdb::boot`) in its test,
+  under a scoped `#[expect]`. An application starts that network itself and hands the
+  provider an open `Database`.
