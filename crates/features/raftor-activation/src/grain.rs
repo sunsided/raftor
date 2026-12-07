@@ -91,6 +91,7 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
 
     /// Take the migration context that [`Grain::dehydrate`] made on the node the activation
     /// moved from, before [`Grain::activate`] runs. `#[rehydrate]`; ignores it by default.
+    /// A panic loses the context: the grain starts anew from its persisted state.
     fn rehydrate(&mut self, context: &[u8]) {
         let _ = context;
     }

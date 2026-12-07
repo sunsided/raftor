@@ -78,8 +78,8 @@
 //!   node ([`Node::migrate`]), after its queued turns; the bytes, its migration context,
 //!   carry in-memory data that is not in the state. A panic loses the context.
 //! - `#[rehydrate] fn name(&mut self, context: &[u8])` takes that context on the node the
-//!   grain moved to, before `#[activate]`; a panic fails the activation. Neither hook may
-//!   be `async`.
+//!   grain moved to, before `#[activate]`; a panic loses the context, and the grain starts
+//!   from its persisted state. Neither hook may be `async`.
 //! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
 //!   activation's task.
 //! - `unconfirmed` turns the output gate off: replies and one-way messages leave before the

@@ -246,6 +246,7 @@ impl Inbound {
 
         let (source, placed_as) = moving.source();
         if source == to {
+            moving.abandon();
             return MIGRATED;
         }
 

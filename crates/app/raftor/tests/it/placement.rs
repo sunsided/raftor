@@ -19,6 +19,7 @@ use crate::cluster::id;
 use crate::cluster::state;
 use crate::cluster::view;
 use crate::migration::Anchor;
+use crate::migration::Brittle;
 use crate::migration::Roamer;
 use crate::support::node;
 
@@ -127,6 +128,7 @@ pub(crate) fn start(
         .grain::<Beacon>()
         .grain::<Roamer>()
         .grain::<Anchor>()
+        .grain::<Brittle>()
         .build()
 }
 

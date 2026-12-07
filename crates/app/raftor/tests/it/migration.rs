@@ -69,6 +69,37 @@ impl Anchor {
     }
 }
 
+/// A prefer-local grain whose rehydrate hook panics.
+#[derive(Default)]
+pub struct Brittle {
+    /// Calls served by this activation.
+    calls: u64,
+}
+
+#[raftor::grain(type_id = 99, prefer_local)]
+impl Brittle {
+    /// Count this call and return the count so far.
+    #[method(id = 1)]
+    fn hit(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) -> u64 {
+        self.calls = self.calls.saturating_add(1);
+        self.calls
+    }
+
+    /// The count, as the migration context.
+    #[dehydrate]
+    fn pack(&mut self) -> Vec<u8> {
+        self.calls.to_be_bytes().to_vec()
+    }
+
+    /// Fail to take the context.
+    #[rehydrate]
+    #[expect(clippy::panic, reason = "the panic is the fault under test")]
+    fn unpack(&mut self, _context: &[u8]) {
+        self.calls = 100;
+        panic!("cannot take the context");
+    }
+}
+
 /// Call grain 1 from `node`, and return its count.
 async fn hit(node: &Node) -> u64 {
     let roamer: RoamerRef = node.get(1);
@@ -247,4 +278,32 @@ async fn only_a_newer_placement_calls_off_a_release() {
     host.keep(&id, 6);
     assert_eq!(released.await, Vec::<u8>::new(), "called off");
     assert_eq!(host.activation_count(), 1);
+}
+
+/// A rehydrate hook that panics loses the context: the grain starts from its persisted
+/// state on the node it moved to, and it is not quarantined.
+#[tokio::test(start_paused = true)]
+async fn a_rehydrate_panic_loses_only_the_context() {
+    let (_routes, nodes) = trio();
+    let brittle: BrittleRef = nodes[1].get(1);
+    assert_eq!(brittle.hit().await, Ok(1));
+    assert_eq!(
+        nodes[0].migrate(brittle.id().clone(), NodeId(3)).await,
+        Ok(true)
+    );
+
+    let far: BrittleRef = nodes[0].get(1);
+    assert_eq!(far.hit().await, Ok(1), "started anew");
+    assert_eq!(far.hit().await, Ok(2));
+    assert_eq!(activations(&nodes), [0, 0, 1]);
+}
+
+/// A move to the node that runs the grain changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_move_to_where_it_runs_changes_nothing() {
+    let (_routes, nodes) = trio();
+    assert_eq!(hit(&nodes[1]).await, 1);
+    assert_eq!(migrate(&nodes[0], 2).await, Ok(true));
+    assert_eq!(hit(&nodes[2]).await, 2);
+    assert_eq!(activations(&nodes), [0, 1, 0]);
 }
