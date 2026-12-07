@@ -101,8 +101,9 @@ impl ServerConfig {
     /// [`ConfigError::Missing`] for a required variable, one TLS file without the others,
     /// or a cluster address to advertise without a cluster port to listen on.
     /// [`ConfigError::Invalid`] for a multiaddr that names no node, a voter count or mode
-    /// that does not parse, a DNS discovery name without a port, or DNS discovery beside
-    /// static seeds.
+    /// that does not parse, a DNS discovery name without a port, DNS discovery beside
+    /// static seeds, or an advertised address, given or defaulted, with an unspecified IP
+    /// such as `0.0.0.0`.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let address = |name: &'static str| var(name).map(|a| node_address(name, &a)).transpose();
@@ -129,7 +130,7 @@ impl ServerConfig {
             });
         }
 
-        Ok(Self {
+        let config = Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
             cluster_advertise: address("RAFTOR_CLUSTER_ADVERTISE")?
                 .or_else(|| cluster_listen.clone()),
@@ -142,7 +143,13 @@ impl ServerConfig {
             security: security_settings(&var)?,
             admin_listen: var("RAFTOR_ADMIN_LISTEN"),
             gateway_listen: var("RAFTOR_GATEWAY_LISTEN"),
-        })
+        };
+        reachable("RAFTOR_ADVERTISE", &config.advertise)?;
+        if let Some(cluster) = &config.cluster_advertise {
+            reachable("RAFTOR_CLUSTER_ADVERTISE", cluster)?;
+        }
+
+        Ok(config)
     }
 
     /// The address that goes into the Raft membership: the cluster port's, if apart, else
@@ -210,6 +217,21 @@ fn node_address(name: &'static str, value: &str) -> Result<String, ConfigError> 
         name,
         reason: error.to_string(),
     })
+}
+
+/// Refuse `address`, advertised as `name` says, if its IP is unspecified (`0.0.0.0` or
+/// `::`): peers cannot reach it. An advertised address defaults to the listened one, so
+/// this catches a node that listens on every interface and advertises nothing (issue
+/// #188). Host names and Unix sockets pass.
+fn reachable(name: &'static str, address: &str) -> Result<(), ConfigError> {
+    let address = address.strip_prefix("quic:").unwrap_or(address);
+    match address.parse::<std::net::SocketAddr>() {
+        Ok(socket) if socket.ip().is_unspecified() => Err(ConfigError::Invalid {
+            name,
+            reason: format!("{address} names no reachable host; set it to this node's address"),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The name and port in `discovery`, `name:port`, if set.
@@ -334,6 +356,7 @@ mod tests {
         let multiaddrs = [
             BASE[0],
             ("RAFTOR_LISTEN", "/ip4/0.0.0.0/tcp/0"),
+            ("RAFTOR_ADVERTISE", "/dns/g/tcp/0"),
             ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/tcp/0"),
             ("RAFTOR_CLUSTER_ADVERTISE", "/dns/h/tcp/0"),
         ];
@@ -342,7 +365,7 @@ mod tests {
             .with_bound_ports(Some(7), Some(8));
         assert_eq!(
             (c.advertise.as_str(), c.membership_address()),
-            ("0.0.0.0:7", "h:8")
+            ("g:7", "h:8")
         );
     }
 
@@ -433,6 +456,40 @@ mod tests {
         ));
     }
 
+    /// An advertised address, given or defaulted to the listened one, must name a host
+    /// peers can reach (issue #188).
+    #[test]
+    fn unspecified_advertised_addresses_are_refused() {
+        let refused = |vars: &[(&str, &str)], name: &str| {
+            assert!(
+                matches!(config(vars), Err(ConfigError::Invalid { name: n, .. }) if n == name),
+                "{vars:?} was not refused for {name}"
+            );
+        };
+        refused(
+            &[BASE[0], ("RAFTOR_LISTEN", "0.0.0.0:7")],
+            "RAFTOR_ADVERTISE",
+        );
+        refused(&[BASE[0], ("RAFTOR_LISTEN", "[::]:7")], "RAFTOR_ADVERTISE");
+        refused(
+            &[BASE[0], BASE[1], ("RAFTOR_ADVERTISE", "0.0.0.0:7")],
+            "RAFTOR_ADVERTISE",
+        );
+        let cluster = [
+            BASE[0],
+            BASE[1],
+            ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/udp/9/quic-v1"),
+        ];
+        refused(&cluster, "RAFTOR_CLUSTER_ADVERTISE");
+
+        let advertised = [
+            BASE[0],
+            ("RAFTOR_LISTEN", "0.0.0.0:7"),
+            ("RAFTOR_ADVERTISE", "10.0.0.1:7"),
+        ];
+        assert_eq!(config(&advertised).unwrap().advertise, "10.0.0.1:7");
+    }
+
     /// Node addresses may be multiaddrs, and read as the plain addresses they name.
     #[test]
     fn multiaddrs_name_node_addresses() {
@@ -441,6 +498,7 @@ mod tests {
             ("RAFTOR_LISTEN", "/ip4/0.0.0.0/tcp/9000"),
             ("RAFTOR_ADVERTISE", "/dns/node-1/tcp/9000"),
             ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/udp/9001/quic-v1"),
+            ("RAFTOR_CLUSTER_ADVERTISE", "/dns/node-1/udp/9001/quic-v1"),
             ("RAFTOR_SEEDS", "/dns/node-2/tcp/9001, b:2"),
         ];
         let config = config(&vars).unwrap();
