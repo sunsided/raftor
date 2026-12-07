@@ -7,6 +7,7 @@ mod cluster;
 mod codec;
 mod deadline;
 mod deadlock;
+mod fencing;
 mod gate;
 #[cfg(test)]
 mod gateway;

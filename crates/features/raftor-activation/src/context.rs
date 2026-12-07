@@ -102,6 +102,25 @@ impl<G: Grain> TurnEnv<G> {
     }
 }
 
+/// A number that grows each time another node takes over a grain's shard: the Epoch the
+/// activation writes its state under (ADR 0004). Send it with each write to a system
+/// outside the cluster, which keeps the highest token it has seen and refuses lower ones.
+/// A deposed owner that still computes then cannot overwrite what the new owner wrote.
+///
+/// It fences only targets that check it. Moving a grain of a non-owner placement to another
+/// node within one Epoch keeps the token, so it does not fence the old node of such a
+/// grain; only the Lease does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FencingToken(u64);
+
+impl FencingToken {
+    /// The token as a number, for the target to store and compare.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// The context of an exclusive turn: read and stage state, persist early, call other grains.
 pub struct ExclusiveContext<'a, G: Grain> {
     /// The turn's surroundings.
@@ -125,6 +144,12 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
             staged,
             failed_commit: false,
         }
+    }
+
+    /// The token to send with writes to systems outside the cluster ([`FencingToken`]).
+    #[must_use]
+    pub fn fencing_token(&self) -> FencingToken {
+        FencingToken(self.staged.epoch.0)
     }
 
     /// The grain this turn runs for.
