@@ -19,6 +19,7 @@
 
 mod membership;
 mod setup;
+pub mod socket;
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -45,7 +46,6 @@ use raftor_domain::remote::Transport;
 use raftor_routing::Inbound;
 use raftor_rt::Runtime as _;
 use raftor_rt::TokioRuntime;
-use raftor_rt::net::TcpListener;
 use raftor_transport::Client;
 use raftor_transport::Hello;
 use raftor_transport::PROTOCOL;
@@ -56,6 +56,7 @@ use raftor_transport::security::Stream;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
+pub use self::socket::Listener;
 use crate::network::raft::ClusterPeer;
 use crate::network::raft::Dial;
 use crate::network::raft::serve_control;
@@ -176,16 +177,16 @@ impl TcpNetwork {
     /// closes every connection it accepted. A connection that arrives before the node is
     /// built is refused. After a failed accept, such as when the process is out of file
     /// descriptors, the next one waits, from 10 ms doubling up to one second.
-    pub async fn serve(&self, listener: TcpListener) {
-        self.listen(listener, None).await;
+    pub async fn serve(&self, listener: impl Into<Listener>) {
+        self.listen(listener.into(), None).await;
     }
 
     /// Serve only `kind` traffic arriving on `listener`, as [`TcpNetwork::serve`] does
     /// both: for cluster and grain traffic on separate ports (ADR 0009). A connection that
     /// asks for the other kind is refused after its handshake. A node that serves grain
     /// calls apart says where with [`TcpNetwork::advertise_grain`].
-    pub async fn serve_only(&self, listener: TcpListener, kind: TrafficKind) {
-        self.listen(listener, Some(kind)).await;
+    pub async fn serve_only(&self, listener: impl Into<Listener>, kind: TrafficKind) {
+        self.listen(listener.into(), Some(kind)).await;
     }
 
     /// Tell the other nodes that this node serves grain calls at `address`, when that is
@@ -197,13 +198,13 @@ impl TcpNetwork {
     }
 
     /// Accept connections on `listener`, for `only` that kind of traffic if given.
-    async fn listen(&self, listener: TcpListener, only: Option<TrafficKind>) {
+    async fn listen(&self, listener: Listener, only: Option<TrafficKind>) {
         // Dropping `open` with this future ends every connection task, which watch it.
         let (_open, closed) = watch::channel(());
         let mut pause = ACCEPT_PAUSE_MIN;
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     pause = ACCEPT_PAUSE_MIN;
                     let shared = Arc::clone(&self.shared);
                     let connection = shared.connection(stream, closed.clone(), only);

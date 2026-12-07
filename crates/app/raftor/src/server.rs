@@ -41,12 +41,12 @@ use raftor_membership::StaticDiscovery;
 use raftor_raft_store::FjallLogStore;
 use raftor_rt::RuntimeRef;
 use raftor_rt::TokioRuntime;
-use raftor_rt::net::TcpListener;
 use raftor_transport::TrafficKind;
 use raftor_transport::security;
 use raftor_transport::security::SecurityError;
 
 use crate::AddressBook;
+use crate::Listener;
 use crate::Node;
 use crate::NodeBuilder;
 use crate::RaftNetwork;
@@ -163,16 +163,16 @@ impl Server {
             .map_err(ServerError::Security)?;
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
-        let listener = TcpListener::bind(&config.listen).await?;
+        let listener = Listener::bind(&config.listen).await?;
         let cluster_listener = match &config.cluster_listen {
-            Some(address) => Some(TcpListener::bind(address).await?),
+            Some(address) => Some(Listener::bind(address).await?),
             None => None,
         };
         let cluster_port = match &cluster_listener {
-            Some(listener) => Some(listener.local_addr()?.port()),
+            Some(listener) => listener.port()?,
             None => None,
         };
-        let config = &config.with_bound_ports(listener.local_addr()?.port(), cluster_port);
+        let config = &config.with_bound_ports(listener.port()?, cluster_port);
 
         let slot = Arc::new(OnceLock::new());
         let network = TcpNetwork::new(security, membership_addresses(Arc::clone(&slot)));
@@ -315,8 +315,8 @@ impl Server {
 /// traffic on `listener`, or grain calls there and cluster traffic on `cluster_listener`.
 fn serve(
     network: &TcpNetwork,
-    listener: TcpListener,
-    cluster_listener: Option<TcpListener>,
+    listener: Listener,
+    cluster_listener: Option<Listener>,
     config: &ServerConfig,
     runtime: &dyn raftor_rt::Runtime,
 ) {

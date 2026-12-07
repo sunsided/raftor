@@ -130,6 +130,7 @@ use raftor_routing::Router;
 
 pub use crate::network::AddressBook;
 pub use crate::network::Dial;
+pub use crate::network::Listener;
 pub use crate::network::MemoryNetwork;
 pub use crate::network::Network;
 pub use crate::network::RaftConnection;
