@@ -43,6 +43,8 @@ mod control {
         Complete(usize),
         /// Renew a member's shards.
         Renew(usize),
+        /// Replicate a shard on its owner and two members.
+        Replicate(usize, usize, usize),
     }
 
     /// Any [`Op`], splits weighted up so that tables get deep.
@@ -57,6 +59,7 @@ mod control {
             2 => (pick(), pick()).prop_map(|(s, n)| Op::Begin(s, n)),
             2 => pick().prop_map(Op::Complete),
             1 => pick().prop_map(Op::Renew),
+            1 => (pick(), pick(), pick()).prop_map(|(s, a, b)| Op::Replicate(s, a, b)),
         ]
     }
 
@@ -111,6 +114,14 @@ mod control {
                 node: member(state, n),
                 incarnation: 1,
             },
+            Op::Replicate(s, a, b) => {
+                let shard = shard(state, s);
+                let owner = state.shard(shard).unwrap().owner;
+                Command::Replicate {
+                    shard,
+                    replicas: [owner, member(state, a), member(state, b)].into(),
+                }
+            }
         }
     }
 
@@ -147,11 +158,14 @@ mod control {
     }
 
     /// Owners and Handoff targets are members. Either may be dead, waiting for `Assign`.
+    /// A replicated shard's owner and target are among its replicas (ADR 0015).
     fn assert_referential(state: &ControlState) {
         for shard in state.shards() {
             assert!(state.status(shard.owner).is_some(), "owner gone: {shard:?}");
+            assert!(state.may_own(shard.first, shard.owner), "owner {shard:?}");
             if let Some(to) = shard.moving_to {
                 assert!(state.status(to).is_some(), "target gone: {shard:?}");
+                assert!(state.may_own(shard.first, to), "target {shard:?}");
             }
         }
     }
@@ -170,7 +184,7 @@ mod control {
                 let before: Vec<_> = probes.iter().map(|&h| epoch_at(&state, h)).collect();
                 let command = command(&state, op, &mut next_node);
                 let unchanged = state.clone();
-                let accepted = state.apply(index, command).is_ok();
+                let accepted = state.apply(index, command.clone()).is_ok();
 
                 for (&hash, &old) in probes.iter().zip(&before) {
                     let new = epoch_at(&state, hash);
@@ -386,6 +400,65 @@ mod control {
     }
 
     /// A Handoff target that died before completion cannot take over; `Assign` resolves it.
+    /// A replicated shard takes an odd set of active nodes holding its owner, once; then
+    /// it goes only to its replicas and is not split (issue #130, ADR 0015).
+    #[test]
+    fn replicated_shards_stay_on_replicas() {
+        let mut state = bootstrapped();
+        for (index, node) in (2..).zip(2..=4) {
+            state
+                .apply(index, Command::Join { node: NodeId(node) })
+                .unwrap();
+        }
+        let shard = state.shards().next().unwrap().first;
+        let replicate = |nodes: &[u64]| Command::Replicate {
+            shard,
+            replicas: nodes.iter().copied().map(NodeId).collect(),
+        };
+        assert_eq!(
+            state.apply(5, replicate(&[2, 3, 4])),
+            Err(Rejection::InvalidReplicas(shard)),
+            "without its owner"
+        );
+        assert_eq!(
+            state.apply(6, replicate(&[1, 2])),
+            Err(Rejection::InvalidReplicas(shard)),
+            "even"
+        );
+        state.apply(7, replicate(&[1, 2, 3])).unwrap();
+        assert_eq!(
+            state.apply(8, replicate(&[1, 2, 4])),
+            Err(Rejection::Replicated(shard)),
+            "fixed once given"
+        );
+
+        let stranger = NodeId(4);
+        let not_replica = Err(Rejection::NotReplica {
+            node: stranger,
+            shard,
+        });
+        let assign = Command::Assign {
+            shard,
+            owner: stranger,
+        };
+        assert_eq!(state.apply(9, assign), not_replica);
+        let begin = Command::BeginHandoff {
+            shard,
+            to: stranger,
+        };
+        assert_eq!(state.apply(10, begin), not_replica);
+        let split = Command::Split { shard };
+        assert_eq!(state.apply(11, split), Err(Rejection::Replicated(shard)));
+
+        let begin = Command::BeginHandoff {
+            shard,
+            to: NodeId(2),
+        };
+        state.apply(12, begin).unwrap();
+        state.apply(13, Command::CompleteHandoff { shard }).unwrap();
+        assert_eq!(state.shard(shard).unwrap().owner, NodeId(2));
+    }
+
     #[test]
     fn dead_target_cannot_complete_handoff() {
         let mut state = bootstrapped();

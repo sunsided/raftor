@@ -1,5 +1,6 @@
 //! The commands the control-plane log carries, and why one can be rejected.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Deserialize;
@@ -13,7 +14,7 @@ use crate::control::Versions;
 
 /// One change to the control-plane state, proposed to the leader and applied once
 /// committed. Shards are named by the first hash of their range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     /// Found the cluster: set its id and settings, make `node` its first member and give
     /// it every initial shard.
@@ -97,6 +98,16 @@ pub enum Command {
         /// [`ControlState::incarnation`]: crate::control::ControlState::incarnation
         incarnation: u64,
     },
+    /// Keep the grain records of `shard` in a Raft group of its own on `replicas` (issue
+    /// #130, ADR 0015). The set holds the owner, has an odd size, and names active nodes
+    /// only; it is fixed once given, and not given while the shard moves. From then on the shard goes only to a replica, and it
+    /// is not split. Appended last: an older build cannot decode it (ADR 0008).
+    Replicate {
+        /// The shard.
+        shard: u64,
+        /// The nodes that keep its records.
+        replicas: BTreeSet<NodeId>,
+    },
 }
 
 impl fmt::Display for Command {
@@ -129,6 +140,10 @@ impl fmt::Display for Command {
                 node.0, interface.0, versions.min, versions.max
             ),
             Self::Renew { node, .. } => write!(f, "renew the shards of node {}", node.0),
+            Self::Replicate { shard, replicas } => {
+                let nodes: Vec<u64> = replicas.iter().map(|node| node.0).collect();
+                write!(f, "replicate shard {shard:#018x} on nodes {nodes:?}")
+            }
         }
     }
 }
@@ -181,6 +196,18 @@ pub enum Rejection {
     LeavingNode(NodeId),
     /// The oldest version is above the newest.
     InvalidVersions(Versions),
+    /// The shard keeps its records in a Raft group on its replicas, which are fixed: it
+    /// already has them, or it cannot be split (ADR 0015).
+    Replicated(u64),
+    /// The node keeps no records of the replicated shard, so it cannot own it.
+    NotReplica {
+        /// The node.
+        node: NodeId,
+        /// The shard.
+        shard: u64,
+    },
+    /// A replica set that lacks the shard's owner, or whose size is even or zero.
+    InvalidReplicas(u64),
 }
 
 impl fmt::Display for Rejection {
@@ -213,6 +240,14 @@ impl fmt::Display for Rejection {
             Self::InvalidVersions(versions) => {
                 write!(f, "versions {}..={} are empty", versions.min, versions.max)
             }
+            Self::Replicated(shard) => write!(f, "shard {shard:#018x} has fixed replicas"),
+            Self::NotReplica { node, shard } => {
+                write!(f, "node {} is no replica of shard {shard:#018x}", node.0)
+            }
+            Self::InvalidReplicas(shard) => write!(
+                f,
+                "replicas of shard {shard:#018x} must be an odd set holding its owner"
+            ),
         }
     }
 }

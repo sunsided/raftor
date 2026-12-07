@@ -528,7 +528,7 @@ mod tests {
         let commands = [bootstrap]
             .into_iter()
             .chain(joins)
-            .chain(more.iter().copied());
+            .chain(more.iter().cloned());
         for (index, command) in (1..).zip(commands) {
             state.apply(index, command).unwrap();
         }

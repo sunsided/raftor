@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlState;
 use raftor_domain::control::NodeId;
+use raftor_domain::control::Shard;
 use raftor_domain::control::Status;
 use tracing::Instrument as _;
 
 /// The shards of `state` that need a new owner, each with the node to give it to:
 ///
 /// - a shard whose owner is dead goes to its Handoff's target if that one is alive, else
-///   to the active node owning the fewest shards ([`least_loaded_from`]);
+///   to the active node owning the fewest shards ([`least_loaded_from`]), and a replicated
+///   shard only to a live replica, or nowhere while none is;
 /// - a shard moving to a dead target goes back to its owner, ending the Handoff, or, if the
 ///   owner is leaving, to the active node owning the fewest shards.
 ///
@@ -33,9 +35,9 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
         let new_owner = match (owner_alive, target) {
             (true, Some(_)) if !target_alive => Some(shard.owner)
                 .filter(|owner| load.contains_key(owner))
-                .or_else(|| least_loaded_from(state, &load, shard.owner)),
+                .or_else(|| least_loaded_from(state, &load, shard)),
             (false, Some(to)) if target_alive => Some(to),
-            (false, _) => least_loaded_from(state, &load, shard.owner),
+            (false, _) => least_loaded_from(state, &load, shard),
             (true, _) => None,
         };
 
@@ -68,26 +70,25 @@ pub(crate) fn active_load(state: &ControlState) -> BTreeMap<NodeId, usize> {
     load
 }
 
-/// The active node owning the fewest shards among those at least as new as `from`
-/// ([`ControlState::at_least_as_new`], issue #123), else among all, since the shard must go
-/// somewhere; the lowest id on a tie.
+/// The active node owning the fewest shards, among those that may hold `shard`, to give it
+/// to: those at least as new as its owner ([`ControlState::at_least_as_new`], issue #123),
+/// else all, since the shard must go somewhere; the lowest id on a tie. A replicated shard
+/// goes only to one of its replicas (ADR 0015), which hold its records; `None` when none
+/// is active.
 pub(crate) fn least_loaded_from(
     state: &ControlState,
     load: &BTreeMap<NodeId, usize>,
-    from: NodeId,
+    shard: &Shard,
 ) -> Option<NodeId> {
-    load.iter()
-        .filter(|&(&node, _)| state.at_least_as_new(node, from))
-        .min_by_key(|&(node, count)| (*count, *node))
-        .map(|(node, _)| *node)
-        .or_else(|| least_loaded(load))
-}
+    let fewest = |newer: bool| {
+        load.iter()
+            .filter(|&(&node, _)| state.may_own(shard.first, node))
+            .filter(|&(&node, _)| !newer || state.at_least_as_new(node, shard.owner))
+            .min_by_key(|&(node, count)| (*count, *node))
+            .map(|(node, _)| *node)
+    };
 
-/// The active node owning the fewest shards, the lowest id on a tie.
-pub(crate) fn least_loaded(load: &BTreeMap<NodeId, usize>) -> Option<NodeId> {
-    load.iter()
-        .min_by_key(|&(node, count)| (*count, *node))
-        .map(|(node, _)| *node)
+    fewest(true).or_else(|| fewest(false))
 }
 
 /// Commit that `shard` belongs to `owner` under a new Epoch, in a span naming both.
@@ -143,6 +144,34 @@ mod tests {
     #[test]
     fn nothing_moves_while_owners_live() {
         assert_eq!(reassignments(&three()), []);
+    }
+
+    /// A dead owner's replicated shard goes to a live replica, never to another node, and
+    /// waits while no replica lives (ADR 0015).
+    #[test]
+    fn a_replicated_shard_goes_only_to_a_replica() {
+        let mut state = three();
+        state.apply(4, Command::Join { node: NodeId(4) }).unwrap();
+        let shard = firsts(&state)[0];
+        let replicate = Command::Replicate {
+            shard,
+            replicas: [1, 3, 4].map(NodeId).into(),
+        };
+        state.apply(5, replicate).unwrap();
+        state.apply(6, Command::Dead { node: NodeId(1) }).unwrap();
+
+        let to = |state: &ControlState| {
+            reassignments(state)
+                .into_iter()
+                .find(|(first, _)| *first == shard)
+                .map(|(_, owner)| owner)
+        };
+        assert_eq!(to(&state), Some(NodeId(3)));
+
+        state.apply(7, Command::Dead { node: NodeId(3) }).unwrap();
+        assert_eq!(to(&state), Some(NodeId(4)));
+        state.apply(8, Command::Dead { node: NodeId(4) }).unwrap();
+        assert_eq!(to(&state), None, "no replica lives");
     }
 
     /// A dead node's shards are spread over the live nodes, evenly.

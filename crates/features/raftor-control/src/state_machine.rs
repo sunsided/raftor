@@ -67,17 +67,21 @@ impl<C> ControlConfig for C where
 {
 }
 
-/// The first byte of every snapshot: version 3 is the postcard encoding of [`Applied`]. Raise
+/// The first byte of every snapshot: version 4 is the postcard encoding of [`Applied`]. Raise
 /// it when that encoding changes, and keep reading the old one while snapshots of it may
 /// still exist.
-const SNAPSHOT_FORMAT: u8 = 3;
+const SNAPSHOT_FORMAT: u8 = 4;
+
+/// The format before the control state listed the replicas of shards (issue #130). Its
+/// encoding of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+const FORMAT_BEFORE_REPLICAS: u8 = 3;
 
 /// The format before the control state listed the incarnations of members (issue #127).
-/// Its encoding of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+/// Its encoding of [`Applied`] lacks the last two fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_INCARNATIONS: u8 = 2;
 
 /// The format before the control state listed the versions members serve (issue #123). Its
-/// encoding of [`Applied`] lacks the last two fields, which [`decode_applied`] appends.
+/// encoding of [`Applied`] lacks the last three fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_VERSIONS: u8 = 1;
 
 /// Everything applied so far; also the snapshot format.
@@ -361,12 +365,14 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 }
 
 /// The [`Applied`] state in `bytes`, written by [`encode`] in this format or an older one.
-/// The older formats lack the control state's last maps, of served versions and of
-/// incarnations: an empty map is one zero byte, its length, which is appended per map.
+/// The older formats lack the control state's last maps, of served versions, of
+/// incarnations and of replicas: an empty map is one zero byte, its length, which is
+/// appended per map.
 fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
     let missing = match bytes.first() {
-        Some(&FORMAT_BEFORE_VERSIONS) => 2,
-        Some(&FORMAT_BEFORE_INCARNATIONS) => 1,
+        Some(&FORMAT_BEFORE_VERSIONS) => 3,
+        Some(&FORMAT_BEFORE_INCARNATIONS) => 2,
+        Some(&FORMAT_BEFORE_REPLICAS) => 1,
         _ => return decode(bytes),
     };
 
@@ -382,7 +388,10 @@ fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     match bytes.split_first() {
         Some((
-            &(SNAPSHOT_FORMAT | FORMAT_BEFORE_INCARNATIONS | FORMAT_BEFORE_VERSIONS),
+            &(SNAPSHOT_FORMAT
+            | FORMAT_BEFORE_REPLICAS
+            | FORMAT_BEFORE_INCARNATIONS
+            | FORMAT_BEFORE_VERSIONS),
             encoded,
         )) => postcard::from_bytes(encoded).map_err(io::Error::other),
         other => {

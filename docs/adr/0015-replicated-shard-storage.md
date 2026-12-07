@@ -1,0 +1,55 @@
+---
+status: accepted
+---
+
+# Replicated shard storage: a Raft group per replicated shard
+
+A grain type may keep its records in a **replicated tier** instead of external storage
+(issue #130). Each replicated shard has a Raft group of its own on a fixed, odd set of
+**replicas**. The group's log is the records' source of truth. Its state machine holds
+the shard's grain records, with snapshots. A record write commits when a majority of
+replicas holds it. A replica that becomes owner serves the records it already applied,
+with no reload from external storage. That makes failover warm.
+
+## Decisions
+
+- **The control plane chooses the owner; the group follows it.** The shard table still
+  names one owner per shard, and only the owner writes. Groups run with automatic
+  elections off: the owner triggers an election in its group when it takes the shard, so
+  a group election never picks an owner on its own.
+- **Replicas are part of the control state.** `Command::Replicate { shard, replicas }`
+  gives a shard its replica set once. The set is odd, holds the owner, and names active
+  nodes only. It is refused while the shard moves. From then on:
+  - the shard goes only to a replica. `Assign` and `BeginHandoff` to another node are
+    refused, and the crash path, the leaving path and the balancer choose among live
+    replicas only. With no replica alive, the shard waits for one;
+  - the shard is not split, since its group holds the records of the whole range.
+- **Groups are lazy.** A shard has no group, and costs nothing, until a grain of a
+  replicated type in it is first written. With elections and heartbeats off, an idle
+  group sends nothing. A cluster of 256 shards runs at most 256 groups per node.
+- **Fencing as for every provider (ADR 0007).** Each log entry carries the writer's
+  Epoch and the expected etag. The state machine applies the same rules as the other
+  providers, deterministically on every replica: a stale Epoch or etag is a conflict
+  result, not an error.
+- **A read needs a current replica.** A read fails with `Unavailable` unless this node is
+  a replica, leads the group, and has applied a barrier under its Epoch. Otherwise a
+  non-replica owner would read nothing, start the grain from its default state, and
+  overwrite the records.
+- **A grain type picks the tier by configuration.** A composite storage dispatches on
+  the grain type. The activation layer does not change.
+
+## Out of scope for now
+
+- Replacing a dead or leaving replica. The set is fixed. A shard whose replicas are all
+  dead waits until one returns.
+- Splitting a replicated shard.
+- Choosing replicas automatically. Whoever proposes `Replicate` picks the set.
+
+## Consequences
+
+- Rolling out needs every node on a build that decodes `Command::Replicate`; until then
+  nobody proposes it (ADR 0008).
+- Snapshots of the control state move to format 4, which adds the replica sets. Formats
+  3, 2 and 1 still load.
+- A replicated shard can stay out of balance when its replicas are few or busy, because
+  it can move only among them.

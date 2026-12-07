@@ -23,6 +23,7 @@ mod node;
 mod shard;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -157,8 +158,12 @@ pub struct ControlState {
     /// [`ControlState::incarnations`] decodes with two empty maps appended.
     serves: BTreeMap<NodeId, BTreeMap<InterfaceId, Versions>>,
     /// The incarnation each member last renewed its shards under ([`Command::Renew`]).
-    /// Last, so that a snapshot without it decodes with an empty map appended.
+    /// Last but one, so that a snapshot without it and [`ControlState::replicas`] decodes
+    /// with two empty maps appended.
     incarnations: BTreeMap<NodeId, u64>,
+    /// The replicas of each replicated shard, by its first hash ([`Command::Replicate`]).
+    /// Last, so that a snapshot without it decodes with an empty map appended.
+    replicas: BTreeMap<u64, BTreeSet<NodeId>>,
 }
 
 impl ControlState {
@@ -207,6 +212,7 @@ impl ControlState {
                 versions,
             } => self.serve(node, interface, versions),
             Command::Renew { node, incarnation } => self.renew(epoch, node, incarnation),
+            Command::Replicate { shard, replicas } => self.replicate(shard, replicas),
         }
     }
 
@@ -280,6 +286,22 @@ impl ControlState {
         }
 
         per_shard
+    }
+
+    /// The nodes that keep the records of the shard starting at `first`, in a Raft group of
+    /// their own ([`Command::Replicate`], ADR 0015); `None` for a shard that keeps none.
+    #[must_use]
+    pub fn replicas(&self, first: u64) -> Option<&BTreeSet<NodeId>> {
+        self.replicas.get(&first)
+    }
+
+    /// Whether `node` may own the shard starting at `first`: any node may own a shard
+    /// without replicas, and only a replica one with them.
+    #[must_use]
+    pub fn may_own(&self, first: u64, node: NodeId) -> bool {
+        self.replicas
+            .get(&first)
+            .is_none_or(|replicas| replicas.contains(&node))
     }
 
     /// The incarnation `node` last renewed its shards under ([`Command::Renew`]); `None`
@@ -429,9 +451,11 @@ impl ControlState {
         Ok(())
     }
 
-    /// Give shard `first` to `owner` under `epoch`, ending any Handoff of it.
+    /// Give shard `first` to `owner` under `epoch`, ending any Handoff of it. A replicated
+    /// shard goes only to a replica, which holds its records.
     fn assign(&mut self, epoch: Epoch, first: u64, owner: NodeId) -> Result<(), Rejection> {
         self.require_active(owner)?;
+        self.require_replica(first, owner)?;
         let shard = self.shard_mut(first)?;
         shard.owner = owner;
         shard.epoch = epoch;
@@ -442,6 +466,11 @@ impl ControlState {
 
     /// Split shard `first` in half; both halves stay with its owner under `epoch`.
     fn split(&mut self, epoch: Epoch, first: u64) -> Result<(), Rejection> {
+        if self.replicas.contains_key(&first) {
+            // Its Raft group holds the records of the whole range.
+            return Err(Rejection::Replicated(first));
+        }
+
         let shard = self.shard_mut(first)?;
         if shard.moving_to.is_some() {
             return Err(Rejection::HandoffInProgress(first));
@@ -457,6 +486,7 @@ impl ControlState {
     /// Start moving shard `first` to `to`.
     fn begin_handoff(&mut self, first: u64, to: NodeId) -> Result<(), Rejection> {
         self.require_active(to)?;
+        self.require_replica(first, to)?;
         let owner = self.shard_mut(first)?.owner;
         self.require_alive(owner)?;
         let shard = self.shard_mut(first)?;
@@ -490,6 +520,38 @@ impl ControlState {
         shard.epoch = epoch;
 
         Ok(())
+    }
+
+    /// Keep the records of shard `first` on `replicas`: an odd set of active nodes that
+    /// holds the owner, given once, and not while the shard moves.
+    fn replicate(&mut self, first: u64, replicas: BTreeSet<NodeId>) -> Result<(), Rejection> {
+        let shard = self.shard_mut(first)?;
+        let owner = shard.owner;
+        if shard.moving_to.is_some() {
+            return Err(Rejection::HandoffInProgress(first));
+        }
+        if self.replicas.contains_key(&first) {
+            return Err(Rejection::Replicated(first));
+        }
+        if !replicas.contains(&owner) || replicas.len().is_multiple_of(2) {
+            return Err(Rejection::InvalidReplicas(first));
+        }
+        for node in &replicas {
+            self.require_active(*node)?;
+        }
+
+        self.replicas.insert(first, replicas);
+
+        Ok(())
+    }
+
+    /// Fail when shard `first` is replicated and `node` is none of its replicas.
+    fn require_replica(&self, first: u64, node: NodeId) -> Result<(), Rejection> {
+        if self.may_own(first, node) {
+            Ok(())
+        } else {
+            Err(Rejection::NotReplica { node, shard: first })
+        }
     }
 
     /// The shard starting at `first`, for a change.

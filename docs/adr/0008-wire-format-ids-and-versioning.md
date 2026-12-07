@@ -147,3 +147,7 @@ application error from an infrastructure error.
   op: a call, or one of the migration's requests (migrate, release, adopt). The `Placed`
   answer carries the placement's generation. A node on format 3 refuses the frames of
   format 4.
+- 2026-12-07: Replicated shards (issue #130, ADR 0015) append `Command::Replicate` to the
+  log's command enum, so an older build cannot decode it. Nobody proposes it before every
+  node runs a build that can. Control snapshots move to format 4, which adds the replica
+  sets. Formats 3, 2 and 1 still load. Grain call frames are unchanged.

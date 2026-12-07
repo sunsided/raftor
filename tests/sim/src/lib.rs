@@ -413,7 +413,8 @@ async fn commit(shared: &Mutex<Shared>, command: Command, retried: &Rejection) {
         let leader = shared.lock().unwrap().leader();
         if let Some((_, raft)) = leader
             && let Ok(Ok(response)) =
-                tokio::time::timeout(Duration::from_secs(1), raft.client_write(command)).await
+                tokio::time::timeout(Duration::from_secs(1), raft.client_write(command.clone()))
+                    .await
         {
             match response.data {
                 Ok(()) => return,
