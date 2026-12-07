@@ -66,6 +66,35 @@ tasks:
           cargo test -p raftor-storage-postgres -- --ignored
         fi
 
+  test:foundationdb:
+    desc: Run the FoundationDB provider's tests against a throwaway container (needs docker)
+    vars:
+      IMAGE: foundationdb/foundationdb:7.3.81@sha256:39bf7144bcef77e5f1a88fce28eec9fb7c70fd7ac895839e2755e0f045972904
+      NAME: raftor-foundationdb-test
+      BUILDER: raftor/foundationdb-test
+    cmds:
+      - defer: docker stop {{.NAME}} >/dev/null 2>&1; docker network rm {{.NAME}} >/dev/null 2>&1 || true
+      - docker network create {{.NAME}} >/dev/null
+      - docker run -d --rm --name {{.NAME}} --network {{.NAME}} -e FDB_NETWORKING_MODE=container {{.IMAGE}} >/dev/null
+      - docker build -q -f deploy/foundationdb-test.Dockerfile -t {{.BUILDER}} deploy >/dev/null
+      - |
+        # A new single-process database in memory; retried until the server is up.
+        for _ in $(seq 1 60); do
+          docker exec {{.NAME}} fdbcli --exec "configure new single memory" --timeout 5 >/dev/null 2>&1 && break
+          sleep 1
+        done
+        mkdir -p target
+        docker exec {{.NAME}} cat /var/fdb/fdb.cluster > target/foundationdb-test.cluster
+        # The client library only exists in the container, so the provider is built and
+        # tested there, with its own target directory and registry cache.
+        docker run --rm --network {{.NAME}} \
+          -v "{{.ROOT_DIR}}:/src" \
+          -v raftor-foundationdb-target:/src/target \
+          -v raftor-foundationdb-registry:/usr/local/cargo/registry \
+          -v "{{.ROOT_DIR}}/target/foundationdb-test.cluster:/etc/foundationdb/fdb.cluster:ro" \
+          -e RUSTFLAGS="--cfg raftor_fdb" -e CARGO_BUILD_JOBS=2 \
+          {{.BUILDER}} cargo test --locked -p raftor-storage-foundationdb -- --include-ignored
+
   k8s:e2e:
     desc: Run the Kubernetes example on a throwaway kind cluster (needs docker, kind, kubectl, gh)
     cmds:
