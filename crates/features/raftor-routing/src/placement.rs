@@ -412,6 +412,17 @@ impl Placements {
         self.hints.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The grains node `local` runs for other owners, each with its owner: what it moves
+    /// off before it leaves (issue #171).
+    pub(crate) fn placed_here(&self, local: NodeId) -> Vec<(GrainId, NodeId)> {
+        self.lock()
+            .grants
+            .iter()
+            .filter(|(_, (route, _))| route.owner != local)
+            .map(|(grain, (route, _))| (grain.clone(), route.owner))
+            .collect()
+    }
+
     /// The route and generation of this node's grant of `grain`, if it holds one.
     pub(crate) fn held(&self, grain: &GrainId) -> Option<(Route, u64)> {
         self.lock().grants.get(grain).copied()

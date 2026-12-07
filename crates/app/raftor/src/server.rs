@@ -394,7 +394,8 @@ impl Server {
         }
     }
 
-    /// Leave the cluster: hand off this node's Shards while it still serves, then stop
+    /// Leave the cluster: move the grains other owners placed here back to them
+    /// ([`Node::evacuate`]), hand off this node's Shards while it still serves, then stop
     /// Raft and the gateway. Whether the Shards left before the time limit.
     ///
     /// # Errors
@@ -402,6 +403,9 @@ impl Server {
     /// [`ServerError::Io`] when the drain cannot be requested; [`ServerError::Raft`] when
     /// Raft does not shut down.
     pub async fn stop(self) -> Result<bool, ServerError> {
+        // While this node is still active, so each grain moves without a wait (issue #171).
+        let moved = self.node.evacuate(LEAVE_LIMIT).await;
+        tracing::info!(moved, "moved placed grains to their owners");
         let left = raftor_membership::leave(
             self.id,
             &self.network,

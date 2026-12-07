@@ -12,6 +12,7 @@ use raftor::Node;
 use raftor::NodeId;
 use raftor_domain::control::Command;
 
+use crate::placement::WAIT;
 use crate::placement::activations;
 use crate::placement::commit;
 use crate::placement::start;
@@ -306,4 +307,35 @@ async fn a_move_to_where_it_runs_changes_nothing() {
     assert_eq!(migrate(&nodes[0], 2).await, Ok(true));
     assert_eq!(hit(&nodes[2]).await, 2);
     assert_eq!(activations(&nodes), [0, 1, 0]);
+}
+
+/// A node about to leave moves the grains placed on it back to their owner, with their
+/// context, so after it drains the next call answers at once, not after the wait; an
+/// immovable grain stays, is retired at the drain, and is placed anew after the wait
+/// (issue #171).
+#[tokio::test(start_paused = true)]
+async fn a_leaving_node_moves_its_grains_to_their_owner() {
+    let (routes, nodes) = trio();
+    assert_eq!(hit(&nodes[1]).await, 1);
+    let anchor: AnchorRef = nodes[1].get(1);
+    assert!(anchor.ping().await.expect("the call runs"));
+    assert_eq!(activations(&nodes), [0, 2, 0]);
+
+    assert_eq!(nodes[1].evacuate(Duration::from_secs(60)).await, 1);
+    commit(&routes, Command::Drain { node: NodeId(2) }).await;
+    assert_eq!(activations(&nodes), [0, 0, 0], "the anchor was retired");
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(hit(&nodes[2]).await, 2, "the count moved");
+    assert!(start.elapsed() < WAIT, "no wait for a grain that moved");
+    assert_eq!(activations(&nodes), [1, 0, 0], "on its owner");
+
+    let anchor: AnchorRef = nodes[2].get(1);
+    let start = tokio::time::Instant::now();
+    assert!(anchor.ping().await.expect("the call runs"));
+    assert!(
+        start.elapsed() >= WAIT.saturating_sub(Duration::from_millis(30)),
+        "an immovable grain waits"
+    );
+    assert_eq!(activations(&nodes), [1, 0, 1]);
 }
