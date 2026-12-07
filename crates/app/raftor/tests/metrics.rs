@@ -72,12 +72,14 @@ async fn metrics_carry_the_grain_type_only() {
         .build();
 
     let relay: RelayRef = node.get(1);
-    assert!(
-        relay.forward(vec![2, 1]).await.is_err(),
-        "the cycle deadlocked"
+    let deadlock = CallError::<String>::Deadlock.to_string();
+    assert_eq!(
+        relay.forward(vec![2, 1]).await,
+        Err(CallError::Application(deadlock)),
+        "the cycle was not refused as a deadlock"
     );
-    let fragile: RelayRef = node.get(3);
-    assert_eq!(fragile.explode().await, Err(CallError::Poisoned));
+    let poisoned: RelayRef = node.get(3);
+    assert_eq!(poisoned.explode().await, Err(CallError::Poisoned));
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(node.activation_count(), 0, "the idle activations went");
 
