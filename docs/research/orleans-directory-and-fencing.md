@@ -295,7 +295,7 @@ rule to ADR 0004.
    registered. `advance` is already a compare-and-set for this reason.
 3. **Keep placed activations across a split** (#160). A split keeps the owner, so the
    directory is not lost. Slicer's bridge lease keeps unchanged keys available. This changes
-   the "Split" rule in the ADR 0003 amendment of 2026-12-07.
+   the "Split" rule in the placement amendment of ADR 0003 (2026-12-07, issue #127).
 4. **Give grain code the Epoch as a fencing token** (#161). ADR 0002 says effects that
    bypass the runtime are not protected. A token lets users fence their own external writes,
    as Kleppmann describes.
@@ -319,7 +319,7 @@ Already tracked, with input from this note:
 ### Do not
 
 - **Do not adopt a consistent-hash ring with view-synchronous transfer.** It solves the lack
-  of a consensus log, which Raftor does not have.
+  of a consensus log. Raftor has one: Raft orders its shard map.
 - **Do not activate optimistically** (Geo's `Doubtful` state). It gives up the guarantee that
   ADR 0002 makes for stored, gated grains.
 - **Do not use one lease per grain.** Slicer rejects it for scale. Raftor's per-node Lease
