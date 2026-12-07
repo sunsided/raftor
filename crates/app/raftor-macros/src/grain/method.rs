@@ -199,6 +199,22 @@ impl Hook {
         }
     }
 
+    /// `Grain::reminder`, calling the hook with the reminder's name and missed ticks.
+    pub(crate) fn reminder_fn(&self) -> TokenStream {
+        let name = &self.name;
+        let call = awaited(quote!(Self::#name(self, ctx, name, missed)), self.is_async);
+        quote! {
+            fn reminder<'a, 'b: 'a>(
+                &'a mut self,
+                ctx: &'a mut ::raftor::__private::ExclusiveContext<'b, Self>,
+                name: &'a str,
+                missed: u64,
+            ) -> ::raftor::__private::BoxFuture<'a, ()> {
+                ::std::boxed::Box::pin(async move { #call })
+            }
+        }
+    }
+
     /// `Grain::activate`, calling the hook.
     pub(crate) fn activate_fn(&self) -> TokenStream {
         let name = &self.name;

@@ -26,6 +26,7 @@ mod grain;
 mod host;
 mod metrics;
 mod outbox;
+mod reminders;
 mod storage;
 mod sync;
 pub mod wire;

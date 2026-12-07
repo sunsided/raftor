@@ -19,6 +19,7 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::lease::Lease;
 use raftor_domain::quarantine;
+use raftor_domain::reminder::ReminderStorage;
 use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
 use raftor_rt::Instant;
@@ -36,7 +37,7 @@ use crate::outbox::Outbox;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// How long an activation may go without calls before it is deactivated. Timers do not
-    /// count as calls. Checked every quarter of this period.
+    /// count as calls; reminder firings do. Checked every quarter of this period.
     pub idle_timeout: Duration,
     /// When grains that keep failing to activate are refused.
     pub quarantine: quarantine::Policy,
@@ -47,17 +48,22 @@ pub struct Config {
     /// How long a cancelled exclusive turn may keep running before it is dropped and its
     /// activation poisoned.
     pub cancel_grace: Duration,
+    /// How often the node looks for due reminders: a reminder fires up to this late, and a
+    /// failed firing is retried after it.
+    pub reminder_poll: Duration,
 }
 
 impl Default for Config {
     /// A 15-minute idle timeout and a 30-second call timeout (both as in Orleans), a 5-second
-    /// cancellation grace period (ADR 0006), and the default quarantine policy.
+    /// cancellation grace period (ADR 0006), the default quarantine policy, and a one-second
+    /// reminder poll.
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_mins(15),
             quarantine: quarantine::Policy::default(),
             call_timeout: Duration::from_secs(30),
             cancel_grace: Duration::from_secs(5),
+            reminder_poll: Duration::from_secs(1),
         }
     }
 }
@@ -84,6 +90,14 @@ trait ErasedArena: Send + Sync {
 
     /// Deactivate the grains `moved` names; see [`Arena::retire`].
     fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize;
+
+    /// Fire the reminder `name` of `id`; see [`Arena::fire_reminder`].
+    fn fire_reminder(
+        self: Arc<Self>,
+        id: GrainId,
+        name: String,
+        missed: u64,
+    ) -> BoxFuture<'static, Result<(), CallError>>;
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
@@ -110,6 +124,15 @@ impl<G: Grain> ErasedArena for Arena<G> {
         } else {
             Arena::unfence(self);
         }
+    }
+
+    fn fire_reminder(
+        self: Arc<Self>,
+        id: GrainId,
+        name: String,
+        missed: u64,
+    ) -> BoxFuture<'static, Result<(), CallError>> {
+        Arena::fire_reminder(&self, id, name, missed)
     }
 
     fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
@@ -175,6 +198,8 @@ pub struct HostBuilder {
     remote: Option<Arc<dyn Remote>>,
     /// The node's Lease; `None` serves always.
     lease: Option<Arc<dyn Lease>>,
+    /// Where reminders live; `None` refuses to register one.
+    reminders: Option<Arc<dyn ReminderStorage>>,
 }
 
 impl HostBuilder {
@@ -190,7 +215,16 @@ impl HostBuilder {
             interface_ids: HashSet::new(),
             remote: None,
             lease: None,
+            reminders: None,
         }
+    }
+
+    /// Keep reminders in `reminders` (ADR 0007). Without it, registering a reminder fails
+    /// with [`CallError::Unavailable`].
+    #[must_use]
+    pub fn reminders(mut self, reminders: Arc<dyn ReminderStorage>) -> Self {
+        self.reminders = Some(reminders);
+        self
     }
 
     /// Replace the default settings.
@@ -254,6 +288,7 @@ impl HostBuilder {
             arenas,
             remote,
             lease,
+            reminders,
             ..
         } = self;
         let host = Arc::new_cyclic(|weak: &Weak<Host>| {
@@ -273,10 +308,17 @@ impl HostBuilder {
                 arenas,
                 by_grain_type,
                 remote,
+                reminders: reminders.clone(),
+                config,
             }
         });
         for arena in host.arenas.values() {
             Arc::clone(arena).start_sweeper();
+        }
+
+        if let Some(store) = reminders {
+            let reminders = crate::reminders::run(Arc::downgrade(&host), store, runtime.clone());
+            runtime.spawn(Box::pin(reminders));
         }
 
         if let Some(lease) = lease {
@@ -316,9 +358,59 @@ pub struct Host {
     by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
     /// Where calls to grains owned by other nodes go; `None` on a single node.
     remote: Option<Arc<dyn Remote>>,
+    /// Where reminders live; `None` refuses to register one.
+    reminders: Option<Arc<dyn ReminderStorage>>,
+    /// Shared settings.
+    config: Config,
 }
 
 impl Host {
+    /// Fire the reminder `name` of `grain` as an exclusive turn of the grain's
+    /// [`Grain::reminder`], activating it if needed, and resolve once the turn committed.
+    /// `missed` counts earlier ticks that did not fire.
+    ///
+    /// The firing is admitted as a call: it is refused while the node is fenced or the
+    /// grain quarantined, and for a grain this node does not serve. Must be called inside
+    /// the runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] for a grain served elsewhere, of a type not registered
+    /// here, or while fenced; [`CallError::Quarantined`]; [`CallError::Poisoned`] when the
+    /// turn did not commit.
+    pub(crate) fn fire_reminder(
+        &self,
+        grain: GrainId,
+        name: String,
+        missed: u64,
+    ) -> BoxFuture<'static, Result<(), CallError>> {
+        match self.by_grain_type.get(&grain.type_id) {
+            Some(arena) if self.serves(&grain) => {
+                Arc::clone(arena).fire_reminder(grain, name, missed)
+            }
+            _ => Box::pin(std::future::ready(Err(CallError::Unavailable))),
+        }
+    }
+
+    /// Whether this node serves `grain`: it is of a type registered here and no other
+    /// node owns it.
+    pub(crate) fn serves(&self, grain: &GrainId) -> bool {
+        self.by_grain_type.contains_key(&grain.type_id)
+            && !self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.is_remote(grain))
+    }
+
+    /// The host's settings.
+    pub(crate) fn config(&self) -> Config {
+        self.config
+    }
+
+    /// Where reminders live, if the host keeps them.
+    pub(crate) fn reminder_storage(&self) -> Option<&Arc<dyn ReminderStorage>> {
+        self.reminders.as_ref()
+    }
     /// The ids of the grain types registered here, which a node states when it connects
     /// to another (ADR 0009).
     #[must_use]

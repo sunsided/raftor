@@ -33,7 +33,7 @@ use crate::account::AccountRef;
 use crate::support::node;
 
 /// A control view whose state the test sets.
-pub(crate) struct View(watch::Sender<Arc<ControlState>>);
+pub(crate) struct View(pub(crate) watch::Sender<Arc<ControlState>>);
 
 impl ControlView for View {
     fn current(&self) -> Arc<ControlState> {

@@ -66,6 +66,9 @@
 //!   turn's commit point (output gate) and is discarded if the turn is poisoned.
 //! - `#[timer] fn name(&mut self, ctx, name: &'static str)` runs for every timer the
 //!   grain registered with [`ExclusiveContext::register_timer`].
+//! - `#[reminder] fn name(&mut self, ctx, name: &str, missed: u64)` runs for every durable
+//!   reminder the grain registered with [`ExclusiveContext::register_reminder`]; `missed`
+//!   counts the ticks that an outage skipped.
 //! - `#[activate] fn name(&mut self, ctx) -> Result<(), String>` runs once the state is
 //!   loaded; an error or panic fails the activation.
 //! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
@@ -105,6 +108,8 @@ pub use raftor_domain::control::ControlView;
 pub use raftor_domain::control::NodeId;
 pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
+pub use raftor_domain::reminder;
+pub use raftor_domain::reminder::ReminderStorage;
 pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
@@ -191,6 +196,8 @@ pub struct NodeBuilder {
     runtime: Option<RuntimeRef>,
     /// Grain State storage; [`MemoryStorage`] unless set.
     storage: Option<Arc<dyn GrainStorage>>,
+    /// Reminder storage; the default [`MemoryStorage`] when no storage is set, else none.
+    reminders: Option<Arc<dyn ReminderStorage>>,
     /// Idle timeout and quarantine policy.
     config: Config,
     /// Grain types to register, in order.
@@ -224,6 +231,15 @@ impl NodeBuilder {
     #[must_use]
     pub fn storage(mut self, storage: Arc<dyn GrainStorage>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Keep reminders in `reminders` (ADR 0007), usually the provider passed to
+    /// [`storage`](Self::storage). Without it, a node with storage set refuses to register
+    /// reminders; a node without either keeps both in one [`MemoryStorage`].
+    #[must_use]
+    pub fn reminders(mut self, reminders: Arc<dyn ReminderStorage>) -> Self {
+        self.reminders = Some(reminders);
         self
     }
 
@@ -313,10 +329,18 @@ impl NodeBuilder {
         let runtime = self
             .runtime
             .unwrap_or_else(|| Arc::new(TokioRuntime::new()));
-        let storage = self
-            .storage
-            .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
+        let (storage, reminders) = if let Some(storage) = self.storage {
+            (storage, self.reminders)
+        } else {
+            let memory = Arc::new(MemoryStorage::new());
+            let reminders = self.reminders.unwrap_or_else(|| memory.clone());
+            let storage: Arc<dyn GrainStorage> = memory;
+            (storage, Some(reminders))
+        };
         let mut builder = HostBuilder::new(runtime.clone(), storage).config(self.config);
+        if let Some(reminders) = reminders {
+            builder = builder.reminders(reminders);
+        }
         if let Some(lease) = self.lease {
             builder = builder.lease(lease);
         }

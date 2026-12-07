@@ -81,6 +81,19 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
         Box::pin(async {})
     }
 
+    /// Run when the reminder `name` fires, as an exclusive turn. `missed` counts the earlier
+    /// ticks that did not fire, after an outage; 0 when on time. A reminder fires at least
+    /// once per tick: a turn that does not commit fires again.
+    fn reminder<'a, 'b: 'a>(
+        &'a mut self,
+        ctx: &'a mut ExclusiveContext<'b, Self>,
+        name: &'a str,
+        missed: u64,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (ctx, name, missed);
+        Box::pin(async {})
+    }
+
     /// Answer `request` with `error` without running it, as when the node stops serving.
     /// By default the request is dropped, which its caller sees as
     /// [`CallError::Poisoned`]; generated grains answer with `error` itself.

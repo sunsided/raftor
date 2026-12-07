@@ -78,3 +78,25 @@ refuses to start a cluster of more than one node when a grain type uses it.
     simulation does not use it.
   - Its tests run against a container (`task test:postgres`, and a service container in
     CI).
+- 2026-12-07: Reminder firing as built (issue #57).
+  - A grain registers a reminder with `ExclusiveContext::register_reminder(name, period)`
+    and removes it with `unregister_reminder`. Both write to the store when awaited, not
+    at the turn's commit point, and report a store failure to the turn. They act like a
+    call to another grain, which ADR 0006 does not recall when the turn is poisoned: a
+    failed commit undoes neither. Staging them behind the output gate, like one-way
+    messages, was rejected: the turn could not learn that the store refused them, and a
+    reminder lost without an error is worse than one that outlives a rolled-back turn.
+    A grain that needs the two in step registers before it changes state, or checks its
+    state in the hook.
+  - The node polls the store every `Config::reminder_poll` (1 s) and fires each due
+    reminder of a grain it serves as an exclusive turn of the grain's `#[reminder]` hook,
+    admitted like a call: refused while fenced or quarantined, activating the grain if
+    needed, under the call timeout. Each firing runs on its own task, so a hook that hangs
+    holds up only its own reminder.
+  - Only once that turn committed does the node `advance` the reminder. A firing that
+    fails stays due and fires again at the next poll: at least once per tick.
+  - Every node scans the whole store and skips grains it does not serve; scanning only
+    the node's shard ranges is left for when stores grow large.
+  - `NodeBuilder::reminders` sets the store. A node with neither storage nor reminders set
+    keeps both in one `MemoryStorage`; a node with storage but no reminder store refuses
+    to register reminders.

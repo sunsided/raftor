@@ -130,7 +130,8 @@ iceoryx2 is deferred (ADR 0014).
    `serve_raft`, cluster traffic on the same port), the serving binary (#99) and optional
    split ports.
 7. **Durable state** (ADR 0007): fjall provider (single node), `raftor-storage-postgres`,
-   `raftor-reminders`.
+   ~~reminders~~ (done: `register_reminder` and a `#[reminder]` hook; stored beside Grain
+   State by `ReminderStorage`, fired by each node for the grains it serves).
 8. **Later:** per-shard directory and placement policies, Migration, load-aware balancing and
    automatic splits, foca failure detection, version-aware routing, external clients via
    gateways, FoundationDB provider, replicated-shard storage tier, thread-per-core, WASM

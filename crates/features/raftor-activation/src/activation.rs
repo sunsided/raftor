@@ -246,6 +246,38 @@ impl<G: Grain> Activation<G> {
     }
 }
 
+/// The chain, control, request and hook of an exclusive turn's `envelope`. Hooks run on
+/// behalf of no caller; only a reminder has a deadline.
+fn unpack<G: Grain>(envelope: Envelope<G>) -> (CallChain, CallControl, Option<G::Request>, Hook) {
+    let (control, hook) = match envelope {
+        Envelope::Call {
+            request,
+            chain,
+            control,
+            ..
+        } => return (chain, control, Some(request), Hook::None),
+        Envelope::Timer(name) => (CallControl::none(), Hook::Timer(name)),
+        Envelope::Reminder {
+            name,
+            missed,
+            control,
+            done,
+        } => (control, Hook::Reminder(name, missed, done)),
+    };
+
+    (CallChain::root(), control, None, hook)
+}
+
+/// The hook an exclusive turn runs instead of a method.
+enum Hook {
+    /// None: the turn runs a method.
+    None,
+    /// The timer of this name.
+    Timer(&'static str),
+    /// The reminder of this name, with its missed ticks, and where to report the commit.
+    Reminder(String, u64, tokio::sync::oneshot::Sender<bool>),
+}
+
 /// Run an exclusive turn on `body`, commit, and release or fail its reply.
 ///
 /// Returns `false` when the turn panicked or its commit failed, so that the activation must
@@ -257,29 +289,27 @@ async fn run_exclusive<G: Grain>(
     envelope: Envelope<G>,
 ) -> bool {
     let Body { grain, state } = body;
-    let (chain, control, request, timer) = match envelope {
-        Envelope::Call {
-            request,
-            chain,
-            control,
-            ..
-        } => (chain, control, Some(request), None),
-        Envelope::Timer(name) => (CallChain::root(), CallControl::none(), None, Some(name)),
-    };
+    let (chain, control, request, hook) = unpack(envelope);
     // Nobody waits for a call that ended while it was queued; skip it.
     if control.is_over(arena.runtime().read()) {
         return true;
     }
 
     let mut ctx = ExclusiveContext::new(env(arena, id, chain, &control), state);
+    let mut done = None;
     let turn = AssertUnwindSafe(async {
-        match (request, timer) {
+        match (request, hook) {
             (Some(request), _) => Some(grain.exclusive(&mut ctx, request).await),
-            (None, Some(name)) => {
+            (None, Hook::Timer(name)) => {
                 grain.timer(&mut ctx, name).await;
                 None
             }
-            (None, None) => unreachable!("an envelope is a call or a timer"),
+            (None, Hook::Reminder(name, missed, sender)) => {
+                done = Some(sender);
+                grain.reminder(&mut ctx, &name, missed).await;
+                None
+            }
+            (None, Hook::None) => unreachable!("an envelope is a call, a timer or a reminder"),
         }
     })
     .catch_unwind();
@@ -304,6 +334,11 @@ async fn run_exclusive<G: Grain>(
     }
 
     let committed = ctx.finish().await;
+    if let Some(done) = done {
+        // The firing may have stopped waiting; then nobody needs to know.
+        done.send(committed).ok();
+    }
+
     match reply {
         Some(reply) if committed => reply.deliver(),
         Some(reply) => reply.fail(CallError::Poisoned),
@@ -448,6 +483,13 @@ fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
             grain = %id,
             grain_type = G::TYPE_ID.0,
             timer = name,
+        ),
+        Envelope::Reminder { name, missed, .. } => tracing::debug_span!(
+            "reminder",
+            grain = %id,
+            grain_type = G::TYPE_ID.0,
+            reminder = name.as_str(),
+            missed,
         ),
     }
 }

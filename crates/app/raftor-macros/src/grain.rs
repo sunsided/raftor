@@ -5,7 +5,8 @@
 //! - `<Name>Request`, one variant per `#[method]`, holding the arguments and reply channel;
 //! - `<Name>Ref`, the proxy, with one method per `#[method]` returning
 //!   `impl Future<Output = Result<T, CallError<E>>> + Send`;
-//! - the `Grain` implementation that dispatches requests, timers and the activation hook.
+//! - the `Grain` implementation that dispatches requests, timers, reminders and the
+//!   activation hook.
 
 mod args;
 mod method;
@@ -29,13 +30,13 @@ pub(crate) fn expand(args: TokenStream, mut item: ItemImpl) -> syn::Result<Token
     let args = Args::parse(args)?;
     check_impl(&item)?;
     let name = grain_name(&item)?;
-    let (methods, timer, activate) = collect(&mut item)?;
+    let (methods, hooks) = collect(&mut item)?;
 
     let request = format_ident!("{name}Request");
     let proxy = format_ident!("{name}Ref");
     let request_enum = request_enum(&request, &methods);
     let proxy_type = proxy_type(&name, &proxy, &request, &methods);
-    let grain_impl = grain_impl(&name, &request, &args, &methods, timer, activate);
+    let grain_impl = grain_impl(&name, &request, &args, &methods, &hooks);
 
     Ok(quote! {
         #item
@@ -75,9 +76,21 @@ fn grain_name(item: &ItemImpl) -> syn::Result<syn::Ident> {
     }
 }
 
-/// Take the `#[method]`, `#[timer]` and `#[activate]` functions out of `item`'s attributes.
-fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Option<Hook>, Option<Hook>)> {
-    let (mut methods, mut timer, mut activate) = (Vec::new(), None, None);
+/// The hook functions of a grain, each at most once.
+#[derive(Default)]
+struct Hooks {
+    /// `#[timer]`.
+    timer: Option<Hook>,
+    /// `#[activate]`.
+    activate: Option<Hook>,
+    /// `#[reminder]`.
+    reminder: Option<Hook>,
+}
+
+/// Take the `#[method]`, `#[timer]`, `#[reminder]` and `#[activate]` functions out of
+/// `item`'s attributes.
+fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Hooks)> {
+    let (mut methods, mut hooks) = (Vec::new(), Hooks::default());
     for impl_item in &mut item.items {
         let ImplItem::Fn(function) = impl_item else {
             continue;
@@ -88,13 +101,15 @@ fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Option<Hook>, Optio
             }
             methods.push(method);
         } else if let Some(hook) = Hook::take(function, "timer")? {
-            set_once(&mut timer, hook, function.sig.span(), "timer")?;
+            set_once(&mut hooks.timer, hook, function.sig.span(), "timer")?;
+        } else if let Some(hook) = Hook::take(function, "reminder")? {
+            set_once(&mut hooks.reminder, hook, function.sig.span(), "reminder")?;
         } else if let Some(hook) = Hook::take(function, "activate")? {
-            set_once(&mut activate, hook, function.sig.span(), "activate")?;
+            set_once(&mut hooks.activate, hook, function.sig.span(), "activate")?;
         }
     }
 
-    Ok((methods, timer, activate))
+    Ok((methods, hooks))
 }
 
 /// Store `hook` in `slot`, or fail if a hook of that kind was already found.
@@ -215,8 +230,7 @@ fn grain_impl(
     request: &syn::Ident,
     args: &Args,
     methods: &[Method],
-    timer: Option<Hook>,
-    activate: Option<Hook>,
+    hooks: &Hooks,
 ) -> TokenStream {
     let private = quote!(::raftor::__private);
     let Args {
@@ -232,8 +246,9 @@ fn grain_impl(
     let kinds = methods.iter().map(Method::kind_tokens);
     let ids = methods.iter().map(|m| m.id);
     let dispatch = dispatch_fns(request, methods);
-    let timer = timer.map(|hook| hook.timer_fn());
-    let activate = activate.map(|hook| hook.activate_fn());
+    let timer = hooks.timer.as_ref().map(Hook::timer_fn);
+    let reminder = hooks.reminder.as_ref().map(Hook::reminder_fn);
+    let activate = hooks.activate.as_ref().map(Hook::activate_fn);
     let wire = (!local).then(|| wire::wire_fns(request, methods));
 
     quote! {
@@ -271,6 +286,7 @@ fn grain_impl(
             #dispatch
 
             #timer
+            #reminder
             #activate
             #wire
         }
