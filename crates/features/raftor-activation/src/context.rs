@@ -239,7 +239,9 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     /// activation is deactivated or the timer is unregistered.
     ///
     /// Timers do not keep the activation alive. Registering a name that is already
-    /// registered does nothing.
+    /// registered does nothing. At most one tick of a timer waits at a time: while the
+    /// grain is busy for longer than `period`, the ticks it misses are dropped, not run
+    /// back to back later.
     pub fn register_timer(&self, name: &'static str, period: Duration) {
         self.env.arena.register_timer(&self.env.id, name, period);
     }
