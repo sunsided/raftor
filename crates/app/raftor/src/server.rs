@@ -15,8 +15,10 @@
 //! refuses to dial until it is attached. [`Server::stop`] leaves the cluster: the node
 //! hands off its Shards while it still serves.
 //!
-//! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)): a
-//! Shard that moves to another node starts its grains anew there.
+//! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)) unless
+//! `register` sets other storage: a Shard that moves to another node starts its grains anew
+//! there. [`FjallStorage`](crate::FjallStorage) keeps state on disk, on one node only, so
+//! [`Server::start`] refuses it when the configuration names a larger cluster (ADR 0007).
 
 mod config;
 
@@ -111,6 +113,11 @@ pub enum ServerError {
     Io(io::Error),
     /// Raft did not start or stop.
     Raft(String),
+    /// The grain storage keeps state on one node, and the cluster has more (ADR 0007).
+    SingleNodeStorage {
+        /// The cluster size the configuration names.
+        cluster_size: usize,
+    },
 }
 
 impl fmt::Display for ServerError {
@@ -119,6 +126,11 @@ impl fmt::Display for ServerError {
             Self::Security(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
             Self::Raft(reason) => write!(f, "Raft failed: {reason}"),
+            Self::SingleNodeStorage { cluster_size } => write!(
+                f,
+                "the grain storage keeps state on one node, but the cluster has \
+                 {cluster_size}; use it on a single node only"
+            ),
         }
     }
 }
@@ -139,7 +151,10 @@ impl Server {
     ///
     /// [`ServerError::Security`] when the security settings are refused, before anything
     /// binds; [`ServerError::Io`] when the data directory, the port or the Raft log fail;
-    /// [`ServerError::Raft`] when Raft does not start or the join fails.
+    /// [`ServerError::Raft`] when Raft does not start or the join fails;
+    /// [`ServerError::SingleNodeStorage`] when `register` sets storage that keeps state on
+    /// one node, such as [`FjallStorage`](crate::FjallStorage), and the configuration names
+    /// a cluster of more than one node.
     pub async fn start(
         config: &ServerConfig,
         register: impl FnOnce(NodeBuilder) -> NodeBuilder,
@@ -167,7 +182,15 @@ impl Server {
             Node::builder()
                 .runtime(Arc::clone(&runtime))
                 .cluster(id, control.clone(), &network);
-        let node = register(builder).build();
+        let builder = register(builder);
+        let cluster_size = config.cluster_size();
+        if cluster_size > 1 && builder.single_node_only() {
+            // Nothing serves yet; stop Raft so that its log closes before the error returns.
+            let _stopped = control.raft().shutdown().await;
+            return Err(ServerError::SingleNodeStorage { cluster_size });
+        }
+
+        let node = builder.build();
         network.serve_control(Arc::clone(&control));
         serve(&network, listener, cluster_listener, config, &*runtime);
 

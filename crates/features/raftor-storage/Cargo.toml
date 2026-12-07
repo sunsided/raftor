@@ -1,0 +1,22 @@
+[package]
+name = "raftor-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Grain State storage providers for Raftor"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+fjall.workspace = true
+raftor-domain.workspace = true
+
+[dev-dependencies]
+raftor-domain = { workspace = true, features = ["conformance"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

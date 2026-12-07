@@ -113,6 +113,7 @@ pub use raftor_rt::Runtime;
 pub use raftor_rt::RuntimeRef;
 pub use raftor_rt::SimRuntime;
 pub use raftor_rt::TokioRuntime;
+pub use raftor_storage::FjallStorage;
 
 use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
@@ -224,6 +225,15 @@ impl NodeBuilder {
         self
     }
 
+    /// Whether the storage set keeps state on this node only, such as [`FjallStorage`],
+    /// which a cluster of more than one node refuses (ADR 0007).
+    #[must_use]
+    pub fn single_node_only(&self) -> bool {
+        self.storage
+            .as_ref()
+            .is_some_and(|storage| storage.single_node_only())
+    }
+
     /// Replace the default idle timeout and quarantine policy.
     #[must_use]
     pub fn config(mut self, config: Config) -> Self {
@@ -284,9 +294,20 @@ impl NodeBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if two registered grain types share a type id or an interface id.
+    /// Panics if two registered grain types share a type id or an interface id, or if the
+    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
+    /// view already names more than one member (ADR 0007).
     #[must_use]
     pub fn build(self) -> Node {
+        if let Some(cluster) = &self.cluster {
+            let members = cluster.view.current().members().count();
+            assert!(
+                members <= 1 || !self.single_node_only(),
+                "storage that keeps state on one node runs in a cluster of {members} nodes \
+                 (ADR 0007)"
+            );
+        }
+
         let runtime = self
             .runtime
             .unwrap_or_else(|| Arc::new(TokioRuntime::new()));

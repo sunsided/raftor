@@ -1820,11 +1820,13 @@ dependencies = [
  "raftor-raft-store",
  "raftor-routing",
  "raftor-rt",
+ "raftor-storage",
  "raftor-telemetry",
  "raftor-transport",
  "rcgen",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1982,6 +1984,16 @@ dependencies = [
  "tokio",
  "tracing",
  "turmoil",
+]
+
+[[package]]
+name = "raftor-storage"
+version = "0.1.0"
+dependencies = [
+ "fjall",
+ "raftor-domain",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

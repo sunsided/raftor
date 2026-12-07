@@ -18,6 +18,8 @@ mod quarantine;
 #[cfg(test)]
 mod raft_tcp;
 mod registration;
+#[cfg(test)]
+mod storage;
 mod support;
 #[cfg(test)]
 mod tcp;
