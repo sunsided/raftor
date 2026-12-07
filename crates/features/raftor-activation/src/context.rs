@@ -225,7 +225,8 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
         store.save(reminder).await.map_err(|e| unavailable(&e))
     }
 
-    /// Unregister the reminder `name`; it fires no more once this returns. Unregistering a
+    /// Unregister the reminder `name`; it fires no more once this returns, except for a
+    /// firing already queued for this grain, which may still run once. Unregistering a
     /// name that is not registered does nothing. As with registering, the change stands
     /// even if the turn's commit fails.
     ///

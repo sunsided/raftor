@@ -1,6 +1,6 @@
 //! The reminder loop: fire the reminders of the grains this node serves when they are due.
 //!
-//! Every [`Config::reminder_poll`](crate::Config::reminder_poll) the loop scans the
+//! Sleeping [`Config::reminder_poll`](crate::Config::reminder_poll) between polls, the loop scans the
 //! reminder store, fires each due reminder of a grain served here as an exclusive turn
 //! ([`Host::fire_reminder`]), and moves the reminder to its next tick once the turn
 //! committed, with a compare-and-set from the tick that fired. A firing that fails stays

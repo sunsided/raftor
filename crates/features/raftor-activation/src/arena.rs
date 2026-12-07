@@ -324,7 +324,7 @@ impl<G: Grain> Arena<G> {
     }
 
     /// Queue a turn for the reminder `name` of `id` with `missed` earlier ticks, activating
-    /// the grain if needed. Resolves to whether the turn committed.
+    /// the grain if needed. Resolves to `Ok` once the turn committed.
     ///
     /// # Errors
     ///
