@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use futures_util::future::Either;
+use futures_util::future::select;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::Epoch;
@@ -15,6 +17,7 @@ use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
+use raftor_rt::RuntimeRef;
 
 use crate::Route;
 use crate::Router;
@@ -44,15 +47,30 @@ impl Outbound {
 
 impl Outbound {
     /// Ask the Shard Owner of `call`'s grain to move its activation to node `to` (issue
-    /// #128); `call` names the grain and how long to wait, its method and arguments are
-    /// not used. Returns whether the grain runs on `to` now.
+    /// #128); `call` names the grain and how long to wait, as `runtime` tells, its method
+    /// and arguments are not used. Returns whether the grain runs on `to` now.
     ///
     /// # Errors
     ///
     /// [`CallError::Unavailable`] when the grain has no owner, its shard is moving, or the
-    /// route was stale twice; a [`CallError`] of the transport when the owner cannot be
-    /// reached.
-    pub async fn migrate(&self, call: RemoteCall, to: NodeId) -> Result<bool, CallError> {
+    /// route was stale twice; [`CallError::Timeout`] when the time ran out; a
+    /// [`CallError`] of the transport when the owner cannot be reached.
+    pub async fn migrate(
+        &self,
+        call: RemoteCall,
+        to: NodeId,
+        runtime: &RuntimeRef,
+    ) -> Result<bool, CallError> {
+        let timeout = call.timeout.unwrap_or_default();
+        let asked = std::pin::pin!(self.ask_migrate(call, to));
+        match select(asked, runtime.sleep(timeout)).await {
+            Either::Left((answer, _)) => answer,
+            Either::Right(((), _)) => Err(CallError::Timeout),
+        }
+    }
+
+    /// [`Outbound::migrate`] without its time bound.
+    async fn ask_migrate(&self, call: RemoteCall, to: NodeId) -> Result<bool, CallError> {
         let mut route = self
             .router
             .route(&call.grain)

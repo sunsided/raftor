@@ -240,7 +240,7 @@ impl Inbound {
         let fits = placements.of(grain) != Placement::Owner
             && state.status(to) == Some(Status::Active)
             && state.at_least_as_new(to, self.local);
-        let Some(moving) = fits.then(|| placements.begin_move(grain, route)).flatten() else {
+        let Some(mut moving) = fits.then(|| placements.begin_move(grain, route)).flatten() else {
             return REFUSED;
         };
 
@@ -255,6 +255,7 @@ impl Inbound {
             return REFUSED;
         };
 
+        moving.released(to);
         let generation = placements.next_generation();
         let adopted = self.ask(to, request, route, Op::Adopt, generation, context);
         if adopted.await.is_none() {

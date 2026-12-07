@@ -96,9 +96,9 @@ struct Book {
 }
 
 /// A move of a grain's activation under way ([`Placements::begin_move`]). Dropped without
-/// [`Move::finish`], as when the request that asked for it is cancelled, it keeps the grain
-/// on its source under a new generation, which the source accepts even if it released the
-/// grain meanwhile.
+/// [`Move::finish`], as when the request that asked for it is cancelled, it places the
+/// grain under a new generation on its source, or on its target once the source released
+/// it ([`Move::released`]); either node accepts the new generation.
 pub(crate) struct Move<'a> {
     /// The owner's placements.
     placements: &'a Placements,
@@ -106,7 +106,8 @@ pub(crate) struct Move<'a> {
     grain: GrainId,
     /// The route the owner moves it under.
     route: Route,
-    /// The node that runs it.
+    /// The node it runs on if the move ends without [`Move::finish`]: its source, until
+    /// that released it.
     source: NodeId,
     /// The generation it runs there under.
     generation: u64,
@@ -118,6 +119,12 @@ impl Move<'_> {
     /// The node the grain runs on, and the generation it runs there under.
     pub(crate) fn source(&self) -> (NodeId, u64) {
         (self.source, self.generation)
+    }
+
+    /// Note that the source released the grain for `to`: from now on a move that ends
+    /// without [`Move::finish`] places it on `to`, which may already run it.
+    pub(crate) fn released(&mut self, to: NodeId) {
+        self.source = to;
     }
 
     /// End the move: the grain runs on `node` under `generation`, and the calls that waited
@@ -769,6 +776,15 @@ mod tests {
             decide(),
             Decision::There(NodeId(3), generation.saturating_add(1)),
             "a move dropped keeps the grain where it was, under a new generation"
+        );
+
+        let mut released = placements.begin_move(&grain(), route(&state)).unwrap();
+        released.released(NodeId(1));
+        drop(released);
+        assert_eq!(
+            placements.decide(&grain(), route(&state), NodeId(2), &state, later),
+            Decision::Here,
+            "a move dropped after the release places the grain on its target"
         );
     }
 }

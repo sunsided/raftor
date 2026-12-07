@@ -172,9 +172,9 @@ mod server;
 pub struct Node {
     /// The activations.
     host: Arc<Host>,
-    /// Calls to other nodes, and how long a migration waits; `None` for a node without a
-    /// cluster.
-    outbound: Option<(Arc<Outbound>, Duration)>,
+    /// Calls to other nodes, how long a migration waits, and the time it waits by; `None`
+    /// for a node without a cluster.
+    outbound: Option<(Arc<Outbound>, Duration, RuntimeRef)>,
 }
 
 impl Node {
@@ -211,10 +211,10 @@ impl Node {
     /// # Errors
     ///
     /// [`CallError::Unavailable`] on a node without a cluster, or when the grain's owner
-    /// is unknown or its shard is moving; a [`CallError`] of the transport when the owner
-    /// cannot be reached.
+    /// is unknown or its shard is moving; [`CallError::Timeout`] after the call timeout;
+    /// a [`CallError`] of the transport when the owner cannot be reached.
     pub async fn migrate(&self, grain: GrainId, to: NodeId) -> Result<bool, CallError> {
-        let (outbound, timeout) = self.outbound.clone().ok_or(CallError::Unavailable)?;
+        let (outbound, timeout, runtime) = self.outbound.clone().ok_or(CallError::Unavailable)?;
         let call = RemoteCall {
             grain,
             interface: InterfaceId(0),
@@ -225,7 +225,7 @@ impl Node {
             timeout: Some(timeout),
         };
 
-        outbound.migrate(call, to).await
+        outbound.migrate(call, to, &runtime).await
     }
 
     /// The interfaces of the grain types registered here, with the versions each accepts.
@@ -458,7 +458,11 @@ impl NodeBuilder {
                 Inbound::new(router.clone(), cluster.id, runtime.clone()).migrating(&sending);
             inbound = Some((receiver, Arc::clone(&transport), router.clone()));
             let sender = Arc::new(Outbound::new(router, cluster.id, transport));
-            outbound = Some((Arc::clone(&sender), self.config.call_timeout));
+            outbound = Some((
+                Arc::clone(&sender),
+                self.config.call_timeout,
+                runtime.clone(),
+            ));
             builder = builder.remote(sender);
         }
 
