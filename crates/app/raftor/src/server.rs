@@ -248,7 +248,7 @@ async fn open_raft(
     config: &ServerConfig,
 ) -> Result<Control, ServerError> {
     let raft_error = |error: &dyn fmt::Display| ServerError::Raft(error.to_string());
-    let log_store = FjallLogStore::<TypeConfig>::open(config.data_dir.join("raft"))?.inline_io();
+    let log_store = FjallLogStore::<TypeConfig>::open(config.data_dir.join("raft"))?;
     let machine = ControlStateMachine::with_store(log_store.snapshots()?)?;
     let settings = openraft::Config {
         heartbeat_interval: HEARTBEAT_MS,

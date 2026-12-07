@@ -17,8 +17,6 @@ use grain::Account;
 use grain::AccountRef;
 use raftor::Server;
 use raftor::ServerConfig;
-use tokio::signal::unix::SignalKind;
-use tokio::signal::unix::signal;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -68,7 +66,11 @@ async fn run(config: &ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Wait for SIGTERM or SIGINT.
+#[cfg(unix)]
 async fn stopped() -> std::io::Result<()> {
+    use tokio::signal::unix::SignalKind;
+    use tokio::signal::unix::signal;
+
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
@@ -77,4 +79,10 @@ async fn stopped() -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Wait for Ctrl-C, where there is no SIGTERM.
+#[cfg(not(unix))]
+async fn stopped() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }
