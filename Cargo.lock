@@ -2210,6 +2210,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "raftor-replica"
+version = "0.1.0"
+dependencies = [
+ "fjall",
+ "futures-util",
+ "openraft",
+ "postcard",
+ "raftor-domain",
+ "raftor-raft-store",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "raftor-routing"
 version = "0.1.0"
 dependencies = [

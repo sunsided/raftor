@@ -1,0 +1,27 @@
+[package]
+name = "raftor-replica"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raftor's replicated grain storage: a Raft group per replicated shard (ADR 0015)"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+[dependencies]
+futures-util.workspace = true
+openraft = { workspace = true, features = ["serde", "type-alias"] }
+postcard.workspace = true
+raftor-domain.workspace = true
+raftor-raft-store.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+fjall.workspace = true
+openraft = { workspace = true, features = ["serde", "type-alias"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
