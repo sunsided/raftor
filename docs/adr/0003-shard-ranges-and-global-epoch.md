@@ -45,3 +45,34 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   second `Stale` fails the call with `CallError::Unavailable`, so a request reaches at most
   two nodes and the rejection never reaches the caller as an error of its own. A one-way
   message is checked the same way, but the receiver does not wait for a newer table.
+- 2026-12-07: Placement (issue #127). A grain type may be `prefer_local`: it activates
+  on the node of the call that activates it, not necessarily on the Shard Owner. The
+  rules:
+  - **Directory.** The owner keeps an in-memory directory of where each such grain
+    runs. A call goes to the owner, which runs the grain itself or answers `Placed` with
+    the node that runs it. The caller then sends the call to that node, marked as
+    granted, under the same route.
+  - **Grant.** A node runs a placed grain only while three things hold: the shard keeps
+    the Epoch the grant was made under, the shard is not moving, and the node itself is
+    active. Otherwise the node retires the activation.
+  - **Lost directory.** The directory is neither transferred on Handoff nor rebuilt
+    after a crash. Every event that loses it gives the shard a new Epoch, which voids
+    every grant made under the old one: a Handoff, a crash reassignment, and a restart
+    of the owner. At every start the owner commits `Command::Renew` with a random
+    incarnation, which gives each of its shards a new Epoch. It places nothing until
+    the control state lists that incarnation.
+  - **Wait.** A node that has not yet applied a new Epoch may still run the grain under
+    its old grant. So the owner places a grain only once the lease plus its drift
+    (5 s) has passed since it first saw the shard's current Epoch. Likewise it moves a
+    grain off a host that stopped being active only once the same time has passed
+    since it first saw that. By then, a host that missed the change has lost its lease
+    and fenced itself. Like the Handoff drain, this assumes that a node holding its
+    lease applies the log promptly.
+  - **Version.** The owner places a grain near its caller only if the caller is active
+    and at least as new as the owner (issue #123). Otherwise it keeps the grain itself.
+  - **Cost.** Every Epoch change makes a placed grain wait up to 5 s, including after a
+    completed Handoff, where it is not needed. Skipping the wait in that case is a
+    follow-up.
+  - **Not done.** Resource-aware placement, transfer of the directory on Handoff, a
+    rebuild after a crash, and sender-side caching of placements with invalidations
+    piggy-backed on replies.

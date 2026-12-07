@@ -116,6 +116,26 @@ mod state_machine {
         assert_eq!(restored.current(), machine.current());
     }
 
+    /// A snapshot written before members had incarnations (format 2, issue #127) still
+    /// installs: its bytes are this format's without the last field, an empty map.
+    #[tokio::test]
+    async fn snapshot_before_incarnations_installs() {
+        let mut machine = Machine::default();
+        apply(&mut machine, 1, bootstrap()).await;
+        let snapshot = machine.build_snapshot().await.unwrap();
+        let mut data = snapshot.snapshot.into_inner();
+        assert_eq!(data.pop(), Some(0), "the empty map of incarnations ends it");
+        *data.first_mut().unwrap() = 2;
+
+        let mut restored = Machine::default();
+        restored
+            .install_snapshot(&snapshot.meta, std::io::Cursor::new(data))
+            .await
+            .unwrap();
+
+        assert_eq!(restored.current(), machine.current());
+    }
+
     /// A member's stated versions survive a snapshot, and a later statement replaces them.
     #[tokio::test]
     async fn served_versions_survive_a_snapshot() {

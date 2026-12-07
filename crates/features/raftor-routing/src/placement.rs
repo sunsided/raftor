@@ -214,3 +214,168 @@ impl Placements {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The owner's decisions: when it waits, and where it places.
+
+    use raftor_domain::GrainKey;
+    use raftor_domain::Uuid;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::Settings;
+    use raftor_rt::MonotonicClock as _;
+    use raftor_rt::TokioRuntime;
+
+    use super::*;
+
+    /// The wait after an Epoch change in these tests.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A cluster of nodes 1 to 3, node 1 owning every shard, after `more` commands.
+    fn cluster(more: &[Command]) -> ControlState {
+        let mut state = ControlState::default();
+        let bootstrap = Command::Bootstrap {
+            cluster_id: Uuid::from_u128(1),
+            node: NodeId(1),
+            settings: Settings { voters: 1 },
+        };
+        let joins = [2, 3].map(|node| Command::Join { node: NodeId(node) });
+        let commands = [bootstrap]
+            .into_iter()
+            .chain(joins)
+            .chain(more.iter().copied());
+        for (index, command) in (1..).zip(commands) {
+            state.apply(index, command).unwrap();
+        }
+
+        state
+    }
+
+    /// The grain of the tests, of type 9.
+    fn grain() -> GrainId {
+        GrainId::new(GrainTypeId(9), GrainKey::from_u64(1))
+    }
+
+    /// The route to [`grain`] in `state`.
+    fn route(state: &ControlState) -> Route {
+        let shard = state.shard_of(&grain()).unwrap();
+        Route {
+            owner: shard.owner,
+            shard: shard.first,
+            epoch: shard.epoch,
+            table_version: state.last_applied(),
+            moving_to: shard.moving_to,
+        }
+    }
+
+    /// Placements of type 9 as `placement`, waiting [`WAIT`], for a node that drew
+    /// `incarnation` if any.
+    fn placements(placement: Placement, incarnation: Option<u64>) -> Placements {
+        Placements::new(
+            HashMap::from([(GrainTypeId(9), placement)]),
+            WAIT,
+            incarnation,
+        )
+    }
+
+    /// The owner places nothing until the wait since it first saw the shard's Epoch has
+    /// passed, and waits anew when the Epoch changes.
+    #[test]
+    fn waits_after_an_epoch_change() {
+        let placements = placements(Placement::PreferLocal, None);
+        let state = cluster(&[]);
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let decide = |state: &ControlState, now| {
+            placements.decide(&grain(), route(state), NodeId(2), state, now)
+        };
+
+        assert_eq!(decide(&state, start), Decision::Wait(WAIT));
+        assert_eq!(
+            decide(&state, at(4)),
+            Decision::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(decide(&state, at(5)), Decision::There(NodeId(2)));
+
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 1,
+        }]);
+        assert_eq!(
+            decide(&renewed, at(6)),
+            Decision::Wait(WAIT),
+            "the entry is void"
+        );
+        assert_eq!(decide(&renewed, at(11)), Decision::There(NodeId(2)));
+    }
+
+    /// A grain on a host that stopped being active moves only once the wait since that was
+    /// first seen has passed.
+    #[test]
+    fn waits_before_moving_off_a_host_gone() {
+        let placements = placements(Placement::PreferLocal, None);
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let state = cluster(&[]);
+        let decide = |state: &ControlState, from, now| {
+            placements.decide(&grain(), route(state), NodeId(from), state, now)
+        };
+        assert_eq!(decide(&state, 2, at(0)), Decision::Wait(WAIT));
+        assert_eq!(decide(&state, 2, at(5)), Decision::There(NodeId(2)));
+
+        let gone = cluster(&[Command::Drain { node: NodeId(2) }]);
+        assert_eq!(decide(&gone, 3, at(10)), Decision::Wait(WAIT));
+        assert_eq!(decide(&gone, 3, at(15)), Decision::There(NodeId(3)));
+        assert_eq!(
+            decide(&gone, 2, at(16)),
+            Decision::There(NodeId(3)),
+            "it stays"
+        );
+    }
+
+    /// The caller gets the grain only if the type prefers it and the caller is active;
+    /// otherwise the owner keeps it.
+    #[test]
+    fn places_near_the_caller_only_when_it_may() {
+        let start = TokioRuntime::new().read();
+        let later = start.checked_add(WAIT).unwrap();
+        let leaving = cluster(&[Command::Drain { node: NodeId(2) }]);
+        let state = cluster(&[]);
+        let cases = [
+            (Placement::PreferLocal, &state, Decision::There(NodeId(2))),
+            (Placement::Owner, &state, Decision::Here),
+            (Placement::PreferLocal, &leaving, Decision::Here),
+        ];
+
+        for (placement, state, expected) in cases {
+            let placements = placements(placement, None);
+            let route = route(state);
+            assert_eq!(
+                placements.decide(&grain(), route, NodeId(2), state, start),
+                Decision::Wait(WAIT)
+            );
+            let decided = placements.decide(&grain(), route, NodeId(2), state, later);
+            assert_eq!(decided, expected, "{placement:?}");
+        }
+    }
+
+    /// A restarted owner places nothing until the control state lists its incarnation.
+    #[test]
+    fn a_restarted_owner_waits_for_its_renewal() {
+        let placements = placements(Placement::PreferLocal, Some(7));
+        let now = TokioRuntime::new().read();
+        let earlier = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 6,
+        }]);
+        let decided = placements.decide(&grain(), route(&earlier), NodeId(2), &earlier, now);
+        assert_eq!(decided, Decision::Renewing);
+
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 7,
+        }]);
+        let decided = placements.decide(&grain(), route(&renewed), NodeId(2), &renewed, now);
+        assert_eq!(decided, Decision::Wait(WAIT));
+    }
+}

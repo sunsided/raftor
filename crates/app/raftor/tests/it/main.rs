@@ -11,6 +11,7 @@ mod gate;
 mod idle;
 mod lease;
 mod one_way;
+mod placement;
 mod poison;
 #[cfg(test)]
 mod process;

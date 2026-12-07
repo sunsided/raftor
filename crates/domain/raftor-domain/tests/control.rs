@@ -405,4 +405,41 @@ mod control {
             "Assign ends the Handoff"
         );
     }
+
+    /// `Renew` gives the node's shards, and only those, a new Epoch, and records its
+    /// incarnation; a non-member cannot renew.
+    #[test]
+    fn renew_moves_only_the_nodes_epochs() {
+        let mut state = bootstrapped();
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+        let assign = Command::Assign {
+            shard: 0,
+            owner: NodeId(2),
+        };
+        state.apply(3, assign).unwrap();
+        let last = state.shards().last().unwrap().first;
+        assert_eq!(state.incarnation(FOUNDER), None);
+
+        let renew = Command::Renew {
+            node: FOUNDER,
+            incarnation: 9,
+        };
+        state.apply(4, renew).unwrap();
+        assert_eq!(epoch_at(&state, last), Epoch(4));
+        assert_eq!(
+            epoch_at(&state, 0),
+            Epoch(3),
+            "node 2's shard keeps its Epoch"
+        );
+        assert_eq!(state.incarnation(FOUNDER), Some(9));
+
+        let stranger = Command::Renew {
+            node: NodeId(8),
+            incarnation: 1,
+        };
+        assert_eq!(
+            state.apply(5, stranger),
+            Err(Rejection::UnknownNode(NodeId(8)))
+        );
+    }
 }
