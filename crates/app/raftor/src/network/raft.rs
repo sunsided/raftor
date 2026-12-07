@@ -56,7 +56,6 @@ use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
 use raftor_domain::control::ControlNode;
-use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_transport::read_frame;
 use raftor_transport::security::Stream;
@@ -433,9 +432,10 @@ where
 }
 
 /// Whether `peer` may send the RPCs only members may send: it states a Cluster Id, and it
-/// is in this node's Raft membership, as voter or learner. A fresh node, which belongs to
-/// no cluster yet, admits any peer that states one, since the leader replicates to it
-/// before it applied the bootstrap; it has no vote to protect.
+/// is in this node's Raft membership, as voter or learner. A node that is not in its own
+/// membership yet admits any peer that states an id: it is fresh, or a learner still
+/// catching up, which may apply the bootstrap long before the entry that made its current
+/// leader a member. Such a node has no vote to protect.
 ///
 /// A stated id alone proves nothing: a node that belongs to no cluster can repeat the id
 /// it learned. A wiped node keeps its id but states none, so it stays out until it joins
@@ -445,16 +445,11 @@ fn admitted<C: ControlConfig>(control: &RaftControlNode<C>, peer: ClusterPeer) -
         return false;
     }
 
-    if control.current().cluster_id().is_none() {
-        return true;
-    }
-
     let metrics = control.raft().metrics().borrow_watched().clone();
-    metrics
-        .membership_config
-        .membership()
-        .get_node(&peer.node.0)
-        .is_some()
+    let membership = metrics.membership_config.membership();
+    let member = |node: NodeId| membership.get_node(&node.0).is_some();
+
+    !member(control.id()) || member(peer.node)
 }
 
 /// The reply frame to the Raft RPC `kind` with `payload`.

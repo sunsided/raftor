@@ -99,6 +99,9 @@ async fn raft(id: u64, network: &TcpNetwork, disk: &Scratch) -> Control {
         heartbeat_interval: 100,
         election_timeout_min: 300,
         election_timeout_max: 600,
+        // One entry per batch, so a joining node applies the bootstrap before it sees the
+        // later membership entries, as on a long log.
+        max_payload_entries: 1,
         ..Default::default()
     };
     let raft = openraft::Raft::new(
@@ -344,4 +347,29 @@ async fn a_stated_cluster_id_admits_no_stranger() {
         answers(&mut fresh, 4, &()).await,
         "the Cluster Id was not answered"
     );
+}
+
+/// A node that joins after the leader changed catches up one entry at a time. It applies
+/// the bootstrap long before the entry that made its leader a member: it must not refuse
+/// that leader meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_joins_under_a_later_leader() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let [first, second, third] = &members;
+    first.serving.abort();
+    first.control.raft().shutdown().await.unwrap();
+    let leader = drain_on_new_leader([second, third]).await;
+
+    let late = start(4, &security).await;
+    // The leader admits a learner once it caught up, so a refused leader hangs the join.
+    let joining = join(&late, &leader.address);
+    tokio::time::timeout(Duration::from_secs(20), joining)
+        .await
+        .expect("the late node caught up with its leader");
+    let applied = leader.control.current().last_applied();
+    eventually("the late node catches up", || {
+        late.control.current().last_applied() >= applied
+    })
+    .await;
 }
