@@ -94,3 +94,12 @@ application error from an infrastructure error.
     interface or version answers `CallError::VersionMismatch` and does not run.
   - Format 1 peers are refused by the format byte, so no node reads a call without the
     version fields.
+- 2026-12-07: Multiaddrs (issue #87). Nodes, shards and grains have a multiaddr text
+  form (`raftor_domain::multiaddr`): `/dns/node-1/tcp/9000`, `/…/udp/9000/quic-v1`,
+  `/unix/<escaped path>`, `/raftor-shard/<first hash>`, `/raftor-grain/<type>/<escaped key>`;
+  a shard on its owner is the node's form followed by the shard's. Raftor's protocols use
+  no multicodec codes: only the text form exists, for logs, tooling and configuration, and
+  no binary multiaddr goes on the wire. A key is escaped as its `Display` form with `%`,
+  `/`, `"` and non-printable bytes as `%XX`, so `1/42` and `1/"42"` stay apart. Node
+  addresses in the membership and the transport keep their plain form (`host:port`,
+  `unix:<path>`, `quic:host:port`); `RAFTOR_*` address variables accept either.
