@@ -128,8 +128,7 @@ async fn a_component_keeps_its_state_through_the_storage() {
 }
 
 /// An error, a trap, running out of fuel or growing past the memory limit leaves the state
-/// as it was, and the next call
-/// runs on a new instance.
+/// as it was, and the next call runs on a new instance.
 #[tokio::test]
 async fn a_failed_call_keeps_the_state() {
     let node = node(Arc::new(MemoryStorage::new()));
