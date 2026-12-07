@@ -133,6 +133,8 @@ struct Shared<C: ControlConfig> {
     published: watch::Sender<Arc<ControlState>>,
     /// Where snapshots are saved; `None` keeps them in memory only.
     store: Option<SnapshotStore>,
+    /// Applying waits while this is held ([`ControlStateMachine::stall_apply`]).
+    gate: Arc<futures_util::lock::Mutex<()>>,
 }
 
 /// openraft's state machine over [`ControlState`]: a cheap, cloneable handle; clones share
@@ -157,6 +159,7 @@ impl<C: ControlConfig> Default for ControlStateMachine<C> {
             }),
             published: watch::Sender::new(Arc::new(ControlState::default())),
             store: None,
+            gate: Arc::default(),
         }))
     }
 }
@@ -186,7 +189,16 @@ impl<C: ControlConfig> ControlStateMachine<C> {
             inner: Mutex::new(Inner { applied, snapshot }),
             published: watch::Sender::new(state),
             store: Some(store),
+            gate: Arc::default(),
         })))
+    }
+
+    /// Stop applying log entries until the returned guard drops, as a stuck or slow node
+    /// would; for tests of what depends on applying (issue #158). `None` while another
+    /// stall holds it.
+    #[must_use]
+    pub fn stall_apply(&self) -> Option<futures_util::lock::OwnedMutexGuard<()>> {
+        self.0.gate.try_lock_owned()
     }
 
     /// Keep `snapshot` as the latest, saving it to the store first, if there is one.
@@ -311,6 +323,7 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
     where
         S: Stream<Item = Result<EntryResponder<C>, io::Error>> + Unpin + OptionalSend,
     {
+        drop(self.0.gate.lock().await);
         while let Some((entry, responder)) = entries.try_next().await? {
             let outcome = self.apply_entry(entry);
             if let Some(responder) = responder {

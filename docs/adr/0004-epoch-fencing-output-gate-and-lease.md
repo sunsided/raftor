@@ -71,3 +71,14 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   2 s, so its `L` is 3 s, which leaves `D` = 2 s. `L + D` equals `DEAD_AFTER` (5 s)
   exactly, with no slack beyond `D`. Compile-time assertions keep `L` above the
   election timeout and `L + D` at most `DEAD_AFTER`.
+- 2026-12-07: The Lease is tied to the log (issue #158). A contact with the leader, or on
+  the leader a quorum acknowledgement, renews the Lease only once the node has applied
+  the commit index it knew at that contact (openraft's `cluster_committed`). A node that
+  keeps hearing heartbeats while its apply is stuck or far behind loses its Lease `L`
+  after the last contact it applied, as a node cut off does. A lag shorter than `L` costs
+  nothing, since a later contact renews the Lease once the node has caught up.
+  - Every metrics change records the contact, because the Host follows the Lease. A
+    follower learns a commit with the next heartbeat, so the Lease can run up to one
+    heartbeat interval past `L` after the commit it did not apply.
+  - At most 1,024 contacts wait for their index to be applied. Past that the oldest is
+    dropped, which only shortens the Lease.
