@@ -127,3 +127,7 @@ refuses to start a cluster of more than one node when a grain type uses it.
   only unsafe call is the client network's start (`foundationdb::boot`) in its test,
   under a scoped `#[expect]`. An application starts that network itself and hands the
   provider an open `Database`.
+- 2026-12-08: The FoundationDB provider's clear does not count an ambiguous retry as
+  success. A retry after a commit that may have succeeded, which finds the record gone,
+  cannot tell its own clear from a newer owner's write and clear in between, so it fails
+  with `StorageError::Unavailable` instead.

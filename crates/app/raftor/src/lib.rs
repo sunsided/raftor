@@ -237,10 +237,11 @@ impl Node {
     }
 
     /// Move every grain placed on this node by another owner back to that owner, with the
-    /// migration context of its `#[dehydrate]` hook, one after the other until `limit`
-    /// passes; how many moved (issue #171). The limit is checked before each move, so a
-    /// zero limit moves nothing; a move under way when it passes ends within the call
-    /// timeout, which bounds every move. Call it before the node leaves: while it is
+    /// migration context of its `#[dehydrate]` hook, one after the other; how many moved
+    /// (issue #171). `limit` is a deadline measured from the call, not a budget per move:
+    /// it is checked before each move, so a zero limit moves nothing, and a move under way
+    /// when it passes ends within the call timeout, which bounds every move. A grain that
+    /// is refused or fails is logged and skipped. Call it before the node leaves: while it is
     /// still active, each move commits at its release answer, so its grain answers on the
     /// owner at once, without the wait that guards a placement after its host left.
     ///
@@ -259,8 +260,10 @@ impl Node {
             if routes.runtime.read().saturating_duration_since(start) >= limit {
                 break;
             }
-            if self.migrate(grain, owner).await == Ok(true) {
-                moved = moved.saturating_add(1);
+            match self.migrate(grain.clone(), owner).await {
+                Ok(true) => moved = moved.saturating_add(1),
+                Ok(false) => tracing::debug!(%grain, owner = owner.0, "the owner refused the move"),
+                Err(error) => tracing::warn!(%grain, owner = owner.0, %error, "a move failed"),
             }
         }
 
