@@ -341,6 +341,8 @@ fn encode_op(op: Op, out: &mut Vec<u8>) {
         }
         Op::Release => out.push(2),
         Op::Adopt => out.push(3),
+        Op::Idle => out.push(4),
+        Op::Forget => out.push(5),
     }
 }
 
@@ -353,6 +355,8 @@ fn decode_op(input: &mut Reader<'_>) -> Result<Op, DecodeError> {
         }),
         2 => Ok(Op::Release),
         3 => Ok(Op::Adopt),
+        4 => Ok(Op::Idle),
+        5 => Ok(Op::Forget),
         other => Err(DecodeError::Op(other)),
     }
 }

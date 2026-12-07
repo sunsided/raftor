@@ -165,6 +165,44 @@ impl Remote for Outbound {
     /// The waits have no bound of their own: the caller's deadline cancels them. A call of
     /// an interface version the owner does not accept fails with
     /// [`CallError::VersionMismatch`] before it is sent (issue #123).
+    /// Report a placed grain whose activation here went for being idle to its owner
+    /// ([`Op::Idle`]), once, if this node holds a grant of it.
+    fn idle(&self, grain: &GrainId) -> BoxFuture<'static, ()> {
+        let held = self.router.placements.held(grain);
+        let owner = held
+            .and_then(|_| self.router.route(grain))
+            .map(|route| route.owner);
+        let (Some((route, generation)), Some(owner)) = (held, owner) else {
+            return Box::pin(std::future::ready(()));
+        };
+
+        let request = Request {
+            call: RemoteCall {
+                grain: grain.clone(),
+                interface: raftor_domain::InterfaceId(0),
+                version: 0,
+                method: raftor_domain::MethodId(0),
+                args: Vec::new(),
+                chain: raftor_domain::CallChain::root(),
+                timeout: Some(crate::ONE_WAY_WAIT),
+            },
+            shard: route.shard,
+            epoch: route.epoch,
+            table_version: route.table_version,
+            from: self.local,
+            granted: false,
+            generation,
+            op: Op::Idle,
+        };
+        let (transport, grain) = (Arc::clone(&self.transport), grain.clone());
+        Box::pin(async move {
+            // Best effort: a lost report only leaves the owner's entry in place.
+            if let Err(error) = transport.send(owner, request).await {
+                tracing::debug!(%grain, "idle report not delivered: {error}");
+            }
+        })
+    }
+
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let (router, transport) = (self.router.clone(), Arc::clone(&self.transport));
         let local = self.local;

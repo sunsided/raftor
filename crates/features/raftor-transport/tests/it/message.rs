@@ -75,6 +75,8 @@ fn op() -> impl Strategy<Value = Op> {
         any::<u64>().prop_map(|to| Op::Migrate { to: NodeId(to) }),
         Just(Op::Release),
         Just(Op::Adopt),
+        Just(Op::Idle),
+        Just(Op::Forget),
     ]
 }
 

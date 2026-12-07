@@ -461,15 +461,22 @@ impl<G: Grain> Arena<G> {
     pub(crate) fn deactivate_idle(&self, now: Instant) -> usize {
         let timeout = self.config.idle_timeout;
         let mut inner = lock(&self.inner);
-        let before = inner.entries.len();
-        inner.entries.retain(|_, entry| {
-            !(entry.is_quiet() && now.saturating_duration_since(entry.last_call) >= timeout)
+        let mut gone = Vec::new();
+        inner.entries.retain(|id, entry| {
+            let idle =
+                entry.is_quiet() && now.saturating_duration_since(entry.last_call) >= timeout;
+            if idle {
+                gone.push(id.clone());
+            }
+            !idle
         });
-        let deactivated = before.saturating_sub(inner.entries.len());
         drop(inner);
 
-        self.metrics.deactivated(deactivated);
-        deactivated
+        self.metrics.deactivated(gone.len());
+        if let Some(host) = self.host.upgrade() {
+            host.report_idle(&gone, &self.runtime);
+        }
+        gone.len()
     }
 
     /// Stop serving: refuse new calls and timers with [`CallError::Unavailable`], answer
@@ -585,6 +592,13 @@ impl<G: Grain> Arena<G> {
     /// How many activations exist, parked or running.
     pub(crate) fn activation_count(&self) -> usize {
         lock(&self.inner).entries.len()
+    }
+
+    /// Whether `id` has an activation, parked or running, or a migration context waiting
+    /// for its next one.
+    pub(crate) fn is_active(&self, id: &GrainId) -> bool {
+        let inner = lock(&self.inner);
+        inner.entries.contains_key(id) || inner.contexts.contains_key(id)
     }
 
     /// The calls queued for each activation since the last time this ran, by the grain's

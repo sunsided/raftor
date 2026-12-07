@@ -114,6 +114,17 @@ pub enum Op {
     /// To the node the grain moves to: run it under the request's generation, starting
     /// from the migration context in the call's arguments.
     Adopt,
+    /// To the Shard Owner, from the node the grain was placed on under the request's
+    /// generation: it no longer runs there, so the owner may forget the placement
+    /// ([`Op::Forget`], issue #141). Answered with [`MIGRATED`] once the owner forgot it,
+    /// else [`REFUSED`]. Sent at most once and never retried: a lost one only leaves the
+    /// entry in place.
+    Idle,
+    /// To the node a grain was placed on under the request's generation, from the Shard
+    /// Owner: give up the placement if no activation of the grain runs there, and from
+    /// then on refuse calls placed under that generation or an older one. Answered with
+    /// [`MIGRATED`] when given up, else [`REFUSED`].
+    Forget,
 }
 
 /// The first byte of a migration answer that succeeded.
@@ -171,6 +182,13 @@ pub trait Remote: Send + Sync {
     /// grains only through a gateway that answers every call, cannot (issue #125).
     fn carries_one_way(&self) -> bool {
         true
+    }
+
+    /// The activation of `grain` went for being idle; tell whoever keeps its placement, so
+    /// that it can forget it ([`Op::Idle`]). Best effort; by default nothing.
+    fn idle(&self, grain: &GrainId) -> BoxFuture<'static, ()> {
+        let _ = grain;
+        Box::pin(std::future::ready(()))
     }
 
     /// Deliver `call` to the grain's owner and return the encoded reply.
