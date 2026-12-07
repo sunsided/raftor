@@ -24,6 +24,7 @@ mod arena;
 mod context;
 mod grain;
 mod host;
+mod metrics;
 mod outbox;
 mod storage;
 mod sync;

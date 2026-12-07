@@ -10,9 +10,9 @@ description = "Tracing setup for Raftor nodes"
 publish = false
 
 [dependencies]
-opentelemetry = { workspace = true, features = ["trace"], optional = true }
-opentelemetry-otlp = { workspace = true, features = ["trace", "http-proto", "reqwest-blocking-client"], optional = true }
-opentelemetry_sdk = { workspace = true, features = ["trace"], optional = true }
+opentelemetry = { workspace = true, features = ["trace", "metrics"], optional = true }
+opentelemetry-otlp = { workspace = true, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client"], optional = true }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics"], optional = true }
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["env-filter", "fmt", "std", "ansi", "registry"] }

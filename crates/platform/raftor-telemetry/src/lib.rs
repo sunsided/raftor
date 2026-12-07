@@ -43,6 +43,9 @@ pub struct Telemetry {
     /// Exports spans, if OTLP is on.
     #[cfg(feature = "otlp")]
     provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    /// Exports metrics, if OTLP is on.
+    #[cfg(feature = "otlp")]
+    meters: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
 }
 
 impl Drop for Telemetry {
@@ -53,12 +56,21 @@ impl Drop for Telemetry {
         {
             eprintln!("telemetry: flushing spans failed: {error}");
         }
+
+        #[cfg(feature = "otlp")]
+        if let Some(meters) = self.meters.take()
+            && let Err(error) = meters.shutdown()
+        {
+            eprintln!("telemetry: flushing metrics failed: {error}");
+        }
     }
 }
 
 /// Install a global subscriber that prints spans and events to stderr, filtered by
 /// [`FILTER_ENV`], and exports them over OTLP if the `otlp` feature is on and
-/// `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Then metrics are exported too, every 60 s and at
+/// drop: call this before building the node, whose instruments bind to the meter provider
+/// installed when it is built.
 ///
 /// # Errors
 ///
@@ -71,7 +83,11 @@ pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
-        return otlp::install(filters, otlp::batched(exporter));
+        let meters = otlp::meters()?;
+        let mut telemetry = otlp::install(filters, otlp::batched(exporter))?;
+        opentelemetry::global::set_meter_provider(meters.clone());
+        telemetry.meters = Some(meters);
+        return Ok(telemetry);
     }
 
     tracing_subscriber::registry()
@@ -82,6 +98,8 @@ pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
     Ok(Telemetry {
         #[cfg(feature = "otlp")]
         provider: None,
+        #[cfg(feature = "otlp")]
+        meters: None,
     })
 }
 

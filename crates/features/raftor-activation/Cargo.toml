@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 futures-util.workspace = true
+opentelemetry = { workspace = true, features = ["metrics"] }
 raftor-codec.workspace = true
 raftor-domain.workspace = true
 raftor-rt.workspace = true
