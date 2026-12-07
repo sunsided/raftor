@@ -60,8 +60,9 @@ with no reload from external storage. That makes failover warm.
   nodes in the turmoil simulation with `enable_elect` and `enable_heartbeat` off. Its
   results:
   - `Raft::initialize` campaigns by itself, so the node that initializes leads at once.
-    Only the owner initializes a group. The followers start empty and learn the
-    membership from its first append.
+    Only the owner initializes a group. In the spike only node 1 called `initialize`:
+    nodes 2 and 3 started empty, accepted its appends (the writes needed their votes for
+    a quorum), and node 2 later led with every committed write.
   - A node that led before a restart campaigns again at start unless
     `enable_leader_restore` is `Some(false)`. Groups set it, so a returning old owner
     stays a follower.
