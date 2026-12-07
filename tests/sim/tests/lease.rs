@@ -20,6 +20,19 @@ fn holds(members: &Members, host: &str) -> bool {
     members.leases.get(host).copied().unwrap_or(false)
 }
 
+/// How many voters the leader's membership has; 0 without a leader.
+fn voters(members: &Members) -> usize {
+    members
+        .nodes
+        .values()
+        .find_map(|node| {
+            let metrics = node.raft().metrics().borrow_watched().clone();
+            (metrics.current_leader == Some(metrics.id))
+                .then(|| metrics.membership_config.membership().voter_ids().count())
+        })
+        .unwrap_or(0)
+}
+
 /// The host that leads.
 fn leader(members: &Members) -> Option<String> {
     members.nodes.iter().find_map(|(host, node)| {
@@ -28,15 +41,19 @@ fn leader(members: &Members) -> Option<String> {
     })
 }
 
-/// Three hosts, formed until every one joined and holds its lease.
+/// Three hosts that maintain their voters, formed until every one joined, votes and holds
+/// its lease. With a single voter, a cut-off leader would keep its lease: it alone forms the
+/// quorum.
 fn formed(seed: u64) -> Formation {
-    let mut formation = Formation::new(seed);
+    let mut formation = Formation::maintained(seed);
     for host in HOSTS {
         formation.add(host, host == "node-1", static_discovery(&HOSTS));
     }
 
     let ready = formation.run_until(Duration::from_secs(60), |members| {
-        members.joined.len() == HOSTS.len() && HOSTS.iter().all(|host| holds(members, host))
+        members.joined.len() == HOSTS.len()
+            && voters(members) == HOSTS.len()
+            && HOSTS.iter().all(|host| holds(members, host))
     });
     assert!(
         ready,

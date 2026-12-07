@@ -13,6 +13,7 @@ use openraft::LogIdOptionExt as _;
 use openraft::Raft;
 use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver as _;
+use openraft::metrics::SerdeInstant;
 use openraft::type_config::alias::AsyncRuntimeOf;
 use openraft::type_config::alias::InstantOf;
 use raftor_domain::BoxFuture;
@@ -66,9 +67,9 @@ impl<C: ControlConfig> RaftLease<C> {
         let contact = if alone {
             Some(InstantOf::<C>::now())
         } else if leader {
-            metrics.last_quorum_acked.map(|at| at.into_inner())
+            metrics.last_quorum_acked.map(SerdeInstant::into_inner)
         } else {
-            metrics.last_leader_contact.map(|at| at.into_inner())
+            metrics.last_leader_contact.map(SerdeInstant::into_inner)
         };
         let contact = contact.map(|at| (metrics.cluster_committed.index(), at));
         let applied = metrics.last_applied.index();
