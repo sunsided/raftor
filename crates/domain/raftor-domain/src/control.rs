@@ -153,10 +153,11 @@ pub struct ControlState {
     /// gaps or overlaps.
     shards: BTreeMap<u64, Shard>,
     /// The interface versions each member stated it accepts ([`Command::Serve`]); a member
-    /// that stated none is not listed. Last, so that a snapshot without it decodes with an
-    /// empty map appended.
+    /// that stated none is not listed. Last but one, so that a snapshot without it and
+    /// [`ControlState::incarnations`] decodes with two empty maps appended.
     serves: BTreeMap<NodeId, BTreeMap<InterfaceId, Versions>>,
     /// The incarnation each member last renewed its shards under ([`Command::Renew`]).
+    /// Last, so that a snapshot without it decodes with an empty map appended.
     incarnations: BTreeMap<NodeId, u64>,
 }
 

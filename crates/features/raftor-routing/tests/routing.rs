@@ -33,10 +33,15 @@ mod routing {
     use raftor_routing::Inbound;
     use raftor_routing::ONE_WAY_WAIT;
     use raftor_routing::Outbound;
+    use raftor_routing::Placements;
     use raftor_routing::Route;
     use raftor_routing::Router;
     use raftor_rt::SimRuntime;
+    use std::collections::HashMap;
     use std::sync::Mutex;
+
+    use raftor_domain::remote::Placement;
+    use raftor_rt::MonotonicClock as _;
     use tokio::sync::watch;
 
     /// A control view whose state the test sets.
@@ -305,6 +310,112 @@ mod routing {
             Inbound::new(Router::new(view.clone()), NodeId(local), runtime),
             view,
         )
+    }
+
+    /// An inbound check over `state` for node `local`, where grains of [`grain`]'s type
+    /// prefer their caller's node, the owner waits `wait`, and node `local` drew
+    /// `incarnation` if any.
+    fn placing(
+        state: ControlState,
+        local: u64,
+        wait: Duration,
+        incarnation: Option<u64>,
+    ) -> (Inbound, Arc<View>) {
+        let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
+        let runtime = Arc::new(SimRuntime::new(1));
+        let types = HashMap::from([(grain().type_id, Placement::PreferLocal)]);
+        let placements = Placements::new(types, wait, incarnation, runtime.clone());
+        let router = Router::placing(view.clone(), placements);
+        (Inbound::new(router, NodeId(local), runtime), view)
+    }
+
+    /// The request from node 2 to [`grain`] along its route in `state`, with `timeout`
+    /// left.
+    fn from_two(state: &ControlState, timeout: Duration, granted: bool) -> Request {
+        let route = Router::new(Arc::new(View(watch::Sender::new(Arc::new(state.clone())))))
+            .route(&grain())
+            .unwrap();
+        Request {
+            from: NodeId(2),
+            granted,
+            ..request(route, Some(timeout))
+        }
+    }
+
+    /// The owner holds a call until the wait after the shard's Epoch has passed, then
+    /// places the grain on the caller; a call with less time left than the wait is
+    /// answered stale.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_places_after_the_wait() {
+        let state = founded();
+        let (owner, _view) = placing(state.clone(), 1, Duration::from_secs(5), None);
+        let clock = SimRuntime::new(1);
+
+        let start = clock.read();
+        let answer = owner
+            .admit(&from_two(&state, Duration::from_secs(1), false))
+            .await;
+        assert_eq!(answer, Err(Response::Stale { table_version: 2 }));
+
+        let answer = owner
+            .admit(&from_two(&state, Duration::from_secs(10), false))
+            .await;
+        assert_eq!(answer, Err(Response::Placed { node: NodeId(2) }));
+        let took = clock.read().duration_since(start);
+        assert_eq!(
+            took,
+            Duration::from_secs(5),
+            "the wait started at the first call"
+        );
+    }
+
+    /// A restarted owner holds a call until it applied its renewal; that renewal gives the
+    /// shard a new Epoch, so the call is answered stale for the caller to follow.
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_owner_holds_calls_until_renewed() {
+        let state = founded();
+        let (owner, view) = placing(state.clone(), 1, Duration::ZERO, Some(7));
+        let request = from_two(&state, Duration::from_secs(10), false);
+        let admitted = tokio::spawn(async move { owner.admit(&request).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!admitted.is_finished(), "placed before the renewal");
+
+        let mut renewed = state;
+        let renew = Command::Renew {
+            node: NodeId(1),
+            incarnation: 7,
+        };
+        renewed.apply(3, renew).unwrap();
+        view.0.send_replace(Arc::new(renewed));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(admitted.is_finished(), "still held after the renewal");
+        assert_eq!(
+            admitted.await.unwrap(),
+            Err(Response::Stale { table_version: 3 })
+        );
+    }
+
+    /// A granted call runs on an active node; a leaving node refuses it as stale, and a
+    /// moving shard as moving.
+    #[tokio::test(start_paused = true)]
+    async fn a_granted_call_needs_an_active_node_and_a_settled_shard() {
+        let state = founded();
+        let second = Duration::from_secs(1);
+        let (host, _view) = placing(state.clone(), 2, Duration::ZERO, None);
+        assert_eq!(host.admit(&from_two(&state, second, true)).await, Ok(()));
+
+        let mut leaving = state.clone();
+        leaving
+            .apply(3, Command::Drain { node: NodeId(2) })
+            .unwrap();
+        let (host, _view) = placing(leaving.clone(), 2, Duration::ZERO, None);
+        let answer = host.admit(&from_two(&leaving, second, true)).await;
+        assert_eq!(answer, Err(Response::Stale { table_version: 3 }));
+
+        let (begun, _done) = handoff(&state);
+        let (host, _view) = placing(begun.clone(), 2, Duration::ZERO, None);
+        let answer = host.admit(&from_two(&begun, second, true)).await;
+        assert_eq!(answer, Err(Response::Moving { to: NodeId(2) }));
     }
 
     /// The owner admits a request routed by its own table, and another node rejects it

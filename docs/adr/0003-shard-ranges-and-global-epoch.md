@@ -63,9 +63,9 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     the control state lists that incarnation.
   - **Wait.** A node that has not yet applied a new Epoch may still run the grain under
     its old grant. So the owner places a grain only once the lease plus its drift
-    (5 s) has passed since it first saw the shard's current Epoch. Likewise it moves a
+    (5 s) has passed since it applied the shard's current Epoch. Likewise it moves a
     grain off a host that stopped being active only once the same time has passed
-    since it first saw that. By then, a host that missed the change has lost its lease
+    since it applied that. It notes both on every table change, not at the next call. By then, a host that missed the change has lost its lease
     and fenced itself. Like the Handoff drain, this assumes that a node holding its
     lease applies the log promptly.
   - **Version.** The owner places a grain near its caller only if the caller is active
@@ -75,4 +75,7 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     follow-up.
   - **Not done.** Resource-aware placement, transfer of the directory on Handoff, a
     rebuild after a crash, and sender-side caching of placements with invalidations
-    piggy-backed on replies.
+    piggy-backed on replies. Without that cache, every call from a node that does not
+    host the grain takes two hops: to the owner, then to the host.
+  - **Split.** Unlike activations on their owner (2026-12-04), a split retires placed
+    activations: their grants carry the parent's Epoch. The next call places them again.

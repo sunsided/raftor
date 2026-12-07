@@ -41,6 +41,8 @@ mod control {
         Begin(usize, usize),
         /// Complete a shard's Handoff.
         Complete(usize),
+        /// Renew a member's shards.
+        Renew(usize),
     }
 
     /// Any [`Op`], splits weighted up so that tables get deep.
@@ -54,6 +56,7 @@ mod control {
             4 => pick().prop_map(Op::Split),
             2 => (pick(), pick()).prop_map(|(s, n)| Op::Begin(s, n)),
             2 => pick().prop_map(Op::Complete),
+            1 => pick().prop_map(Op::Renew),
         ]
     }
 
@@ -103,6 +106,10 @@ mod control {
             },
             Op::Complete(s) => Command::CompleteHandoff {
                 shard: shard(state, s),
+            },
+            Op::Renew(n) => Command::Renew {
+                node: member(state, n),
+                incarnation: 1,
             },
         }
     }

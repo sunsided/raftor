@@ -56,6 +56,11 @@ pub enum Placement {
     /// On the node of the call that activates it, if that node is active and runs a build
     /// at least as new as the owner's; otherwise on the owner. The owner keeps a directory
     /// of where each such grain runs, so that it stays a single activation.
+    ///
+    /// Only a node started by `raftor::Server` waits out the lease after an Epoch change
+    /// and renews its shards at start. A node built directly with `NodeBuilder` does
+    /// neither, which is safe only where nodes cannot restart or lose their lease, as in
+    /// tests.
     PreferLocal,
 }
 

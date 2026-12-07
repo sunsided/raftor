@@ -363,7 +363,7 @@ async fn calls_route_by_interface_version() {
         let runtime = TokioRuntime::new();
         raftor_membership::announce(
             NodeId(id),
-            1,
+            id,
             &serves,
             &member.network,
             &*member.control,
@@ -375,6 +375,13 @@ async fn calls_route_by_interface_version() {
         members
             .iter()
             .all(|m| m.control.current().versions(NodeId(3), interface).is_some())
+    })
+    .await;
+    // Node 3 follows, so its renewal went to the leader over the membership RPC.
+    eventually("every member sees node 3's renewal", || {
+        members
+            .iter()
+            .all(|m| m.control.current().incarnation(NodeId(3)) == Some(3))
     })
     .await;
 

@@ -15,9 +15,12 @@
 //! wait has passed since it first saw that. With the wait at least the lease plus its clock
 //! drift, a node that missed the change has fenced itself by then.
 //!
-//! shortcut: grants and directory entries stay until their Epoch changes; neither is pruned
-//! when an activation deactivates, so both grow with the grains ever placed. Prune them on
-//! deactivation if that matters.
+//! Each wait starts when this node applied the change ([`Placements::observe`], on every
+//! table change), not at the next call.
+//!
+//! shortcut: grants and directory entries are never removed, only voided by a new Epoch,
+//! so both grow with the grains ever placed. Prune them on deactivation and on Epoch
+//! changes if that matters.
 //!
 //! [`Response::Placed`]: raftor_domain::remote::Response::Placed
 //! [`Command::Renew`]: raftor_domain::control::Command::Renew
@@ -128,7 +131,9 @@ impl Placements {
     }
 
     /// The Epoch of the grant node `local` holds for `grain`, if it is still valid on
-    /// `state` under `route`: same shard, same Epoch, not moving, and `local` active.
+    /// `state` under `route`: same shard, same Epoch, not moving, and `local` active or
+    /// the owner. A leaving owner keeps running its grains until their shard's Handoff
+    /// begins, as it does for grains of [`Placement::Owner`].
     pub(crate) fn granted(
         &self,
         grain: &GrainId,
@@ -140,7 +145,7 @@ impl Placements {
         let valid = grant.shard == route.shard
             && grant.epoch == route.epoch
             && route.moving_to.is_none()
-            && state.status(local) == Some(Status::Active);
+            && (route.owner == local || state.status(local) == Some(Status::Active));
 
         valid.then_some(grant.epoch)
     }
@@ -202,6 +207,7 @@ impl Placements {
 
         let node = self.target(grain, from, local, state);
         book.directory.insert(grain.clone(), (node, route.epoch));
+        book.gone.remove(&node);
         if node != local {
             return Decision::There(node);
         }
@@ -219,6 +225,46 @@ impl Placements {
             && state.at_least_as_new(from, local);
 
         if near { from } else { local }
+    }
+
+    /// Note what changed in `state`, seen by node `local` now: the shards it owns whose
+    /// Epoch changed, and the hosts of its directory that stopped or started being
+    /// active. Call it on every table change, so that each wait starts when the change
+    /// was applied, not at the next call; [`Placements::decide`] notes what it finds
+    /// unnoted as a fallback.
+    pub(crate) fn observe(&self, state: &ControlState, local: NodeId) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        if self
+            .types
+            .values()
+            .all(|placement| *placement == Placement::Owner)
+        {
+            return;
+        }
+
+        self.note(state, local, clock.read());
+    }
+
+    /// [`Placements::observe`] at `now`.
+    fn note(&self, state: &ControlState, local: NodeId, now: Instant) {
+        let mut book = self.lock();
+        for shard in state.shards().filter(|shard| shard.owner == local) {
+            let seen = book.seen.entry(shard.first).or_insert((shard.epoch, now));
+            if seen.0 != shard.epoch {
+                *seen = (shard.epoch, now);
+            }
+        }
+
+        let hosts: Vec<NodeId> = book.directory.values().map(|(node, _)| *node).collect();
+        for host in hosts {
+            if state.status(host) == Some(Status::Active) {
+                book.gone.remove(&host);
+            } else {
+                book.gone.entry(host).or_insert(now);
+            }
+        }
     }
 
     /// What is left at `now` of the wait that started at `since`.
@@ -327,6 +373,19 @@ mod tests {
             "the entry is void"
         );
         assert_eq!(decide(&renewed, at(11)), Decision::There(NodeId(2)));
+    }
+
+    /// A table change noted on arrival starts the wait then, not at the next call.
+    #[test]
+    fn the_wait_starts_when_the_change_is_noted() {
+        let placements = placements(Placement::PreferLocal, None);
+        let start = TokioRuntime::new().read();
+        let state = cluster(&[]);
+        placements.note(&state, NodeId(1), start);
+
+        let later = start.checked_add(WAIT).unwrap();
+        let decided = placements.decide(&grain(), route(&state), NodeId(2), &state, later);
+        assert_eq!(decided, Decision::There(NodeId(2)));
     }
 
     /// A grain on a host that stopped being active moves only once the wait since that was

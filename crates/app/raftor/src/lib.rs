@@ -393,7 +393,7 @@ impl NodeBuilder {
             let router = Router::placing(Arc::clone(&cluster.view), placements);
             let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
             let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());
-            inbound = Some((receiver, Arc::clone(&transport)));
+            inbound = Some((receiver, Arc::clone(&transport), router.clone()));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 
@@ -402,12 +402,17 @@ impl NodeBuilder {
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
-        if let (Some(cluster), Some((inbound, loopback))) = (&self.cluster, inbound) {
+        if let (Some(cluster), Some((inbound, loopback, router))) = (&self.cluster, inbound) {
             loopback.attach(&host, inbound.clone());
             cluster
                 .network
                 .attach(cluster.id, &host, inbound, Arc::clone(&cluster.view));
-            let follow = follow_routes(Arc::downgrade(&host), Arc::clone(&cluster.view));
+            let follow = follow_routes(
+                Arc::downgrade(&host),
+                Arc::clone(&cluster.view),
+                router,
+                cluster.id,
+            );
             runtime.spawn(Box::pin(follow));
         }
 
@@ -415,13 +420,21 @@ impl NodeBuilder {
     }
 }
 
-/// Retire the activations of grains `host` no longer serves whenever the routes in `view`
-/// change, such as when a Handoff of their shard begins, for as long as the host exists.
-async fn follow_routes(host: Weak<Host>, view: Arc<dyn ControlView>) {
+/// Whenever the routes in `view` change, note the change for placement as node `local`
+/// ([`Router::observe`]) and retire the activations of grains `host` no longer serves, such
+/// as when a Handoff of their shard begins, for as long as the host exists.
+async fn follow_routes(
+    host: Weak<Host>,
+    view: Arc<dyn ControlView>,
+    router: Router,
+    local: NodeId,
+) {
+    router.observe(local);
     let mut seen = view.current().last_applied();
     loop {
         seen = view.applied_past(seen).await.last_applied();
         let Some(host) = host.upgrade() else { return };
+        router.observe(local);
         host.retire_moved();
     }
 }

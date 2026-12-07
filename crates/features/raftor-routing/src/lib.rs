@@ -108,6 +108,12 @@ impl Router {
             .granted(grain, &route, &self.view.current(), local)
     }
 
+    /// Note what changed in the current table for placement, as node `local`
+    /// ([`Placements`]). Call it on every table change.
+    pub fn observe(&self, local: NodeId) {
+        self.placements.observe(&self.view.current(), local);
+    }
+
     /// The version of this node's table: the log index of the last command applied.
     #[must_use]
     pub fn current_version(&self) -> u64 {

@@ -139,10 +139,11 @@ async fn the_owner_calling_first_keeps_it() {
 }
 
 /// A new Epoch of the shard retires the placed activation, and the next call places the
-/// grain anew: after a crash reassignment, a completed Handoff, and a restart of the owner.
+/// grain anew: after a crash reassignment, a completed Handoff, a split, and a restart of
+/// the owner.
 #[tokio::test(start_paused = true)]
 async fn a_new_epoch_retires_the_placed_grain() {
-    for case in 0..3 {
+    for case in 0..4 {
         let (routes, nodes) = trio();
         assert_eq!(hit(&nodes[1]).await, 1);
         let shard = routes
@@ -169,6 +170,7 @@ async fn a_new_epoch_retires_the_placed_grain() {
                     Command::CompleteHandoff { shard },
                 ],
             ),
+            2 => (0, vec![Command::Split { shard }]),
             _ => (
                 0,
                 vec![Command::Renew {
@@ -246,4 +248,17 @@ async fn a_reminder_follows_the_placed_grain() {
         refired > fired,
         "the reminder fired on the owner: {fired} then {refired}"
     );
+}
+
+/// A leaving owner keeps serving the grains it placed on itself until its shard's Handoff
+/// begins, as it does for grains that always run on their owner.
+#[tokio::test(start_paused = true)]
+async fn a_leaving_owner_keeps_its_own_grains() {
+    let (routes, nodes) = trio();
+    assert_eq!(hit(&nodes[0]).await, 1);
+    commit(&routes, Command::Drain { node: NodeId(1) }).await;
+
+    assert_eq!(activations(&nodes), [1, 0, 0]);
+    assert_eq!(hit(&nodes[0]).await, 2);
+    assert_eq!(hit(&nodes[2]).await, 3);
 }
