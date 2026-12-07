@@ -111,7 +111,8 @@ const APPLY_LIMIT: Duration = Duration::from_secs(60);
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long [`Server::stop`] moves placed grains to their owners before the handoff,
-/// which then has its own [`LEAVE_LIMIT`].
+/// which then has its own [`LEAVE_LIMIT`]. A move under way at the deadline may overrun
+/// it by up to one call timeout, so the drain starts at most that much later.
 const EVACUATE_LIMIT: Duration = Duration::from_secs(30);
 
 openraft::declare_raft_types!(
