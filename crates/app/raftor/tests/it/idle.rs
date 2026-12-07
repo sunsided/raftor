@@ -112,8 +112,9 @@ async fn a_busy_grain_queues_one_tick() {
 
     assert_eq!(ticker.stall().await, Err(raftor::CallError::Timeout));
 
-    let ticks = ticker.ticks().await.unwrap();
-    assert!(ticks <= 2, "{ticks} ticks ran back to back");
+    // The stall spans the default call timeout of many periods; without the fix, every
+    // missed tick runs here (29 of them).
+    assert_eq!(ticker.ticks().await, Ok(1), "only the queued tick runs");
 }
 
 /// A grain without methods: only a timer and an activation hook.
