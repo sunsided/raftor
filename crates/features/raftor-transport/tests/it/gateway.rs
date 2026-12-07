@@ -11,12 +11,14 @@ use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::Uuid;
 use raftor_transport::Exchange;
+use raftor_transport::TraceContext;
 use raftor_transport::gateway::ClientCall;
 use raftor_transport::gateway::Gateway;
 use raftor_transport::gateway::admit;
 use raftor_transport::gateway::offer;
 
-/// Any client call, with up to 256 argument bytes and a whole number of microseconds.
+/// Any client call, with up to 256 argument bytes, a whole number of microseconds, and
+/// a trace context or none.
 fn call() -> impl Strategy<Value = ClientCall> {
     (
         any::<u32>(),
@@ -24,15 +26,21 @@ fn call() -> impl Strategy<Value = ClientCall> {
         any::<(u32, u16, u16)>(),
         prop::collection::vec(any::<u8>(), 0..256),
         any::<u64>(),
+        prop::option::of(any::<([u8; 16], [u8; 8], u8)>()),
     )
         .prop_map(
-            |(type_id, key, (interface, version, method), args, micros)| ClientCall {
+            |(type_id, key, (interface, version, method), args, micros, trace)| ClientCall {
                 grain: GrainId::new(GrainTypeId(type_id), GrainKey::from_canonical(key)),
                 interface: InterfaceId(interface),
                 version,
                 method: MethodId(method),
                 args,
                 timeout: Duration::from_micros(micros),
+                trace: trace.map(|(trace_id, span_id, flags)| TraceContext {
+                    trace_id,
+                    span_id,
+                    flags,
+                }),
             },
         )
 }
@@ -73,6 +81,7 @@ fn frames_keep_their_side() {
         method: MethodId(4),
         args: vec![5],
         timeout: Duration::from_secs(1),
+        trace: None,
     };
     let frame = Gateway::encode_call(1, call).unwrap();
     assert!(Gateway::decode_answer(&frame).is_err());

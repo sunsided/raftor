@@ -26,6 +26,7 @@ use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
 use raftor_rt::RuntimeRef;
 use raftor_rt::TokioRuntime;
+use raftor_transport::TraceContext;
 use raftor_transport::gateway::ClientCall;
 use raftor_transport::gateway::Gateway;
 use raftor_transport::gateway::offer;
@@ -304,6 +305,11 @@ impl Remote for Gateways {
     /// ([`Remote::carries_one_way`]).
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let reach = Arc::clone(&self.0);
+        let trace = raftor_telemetry::current_context().map(|context| TraceContext {
+            trace_id: context.trace_id,
+            span_id: context.span_id,
+            flags: context.flags,
+        });
 
         Box::pin(async move {
             let timeout = call.timeout.ok_or(CallError::Unavailable)?;
@@ -314,6 +320,7 @@ impl Remote for Gateways {
                 method: call.method,
                 args: call.args,
                 timeout,
+                trace,
             };
             reach.deliver(call).await
         })

@@ -5,7 +5,8 @@
 //! [`admit`]), so a client can never reach member traffic, even in a plaintext mode. Then
 //! the client sends [`ClientCall`]s, pipelined like member calls ([`Gateway`]), and the
 //! gateway answers each with the encoded reply. A call carries only what a client may say:
-//! the grain, the method, its arguments and how long it waits. Its frames have a version of
+//! the grain, the method, its arguments, how long it waits, and the trace it was made in.
+//! Its frames have a version of
 //! their own ([`GATEWAY_PROTOCOL`]), so a change to the members' call frames does not
 //! break clients.
 //!
@@ -32,6 +33,7 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
 use crate::DecodeError;
+use crate::TraceContext;
 use crate::connection::Exchange;
 use crate::frame::read_frame;
 use crate::frame::write_frame;
@@ -39,8 +41,9 @@ use crate::message::Reader;
 use crate::message::decode_grain;
 use crate::message::encode_grain;
 
-/// The version of the gateway protocol this build speaks: the hello and the frames.
-pub const GATEWAY_PROTOCOL: u16 = 1;
+/// The version of the gateway protocol this build speaks: the hello and the frames. 2
+/// added the trace context to calls (issue #198).
+pub const GATEWAY_PROTOCOL: u16 = 2;
 
 /// The bytes that open a client's hello; the members' hello opens with other bytes.
 const MAGIC: [u8; 4] = *b"RFGW";
@@ -50,6 +53,9 @@ const CALL: u8 = 1;
 
 /// The kind byte of an answer frame.
 const ANSWER: u8 = 2;
+
+/// The flag bit for a trace context in a call.
+const HAS_TRACE: u8 = 1;
 
 /// A call from a client: what the generated proxy encodes, and how long the client waits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +72,9 @@ pub struct ClientCall {
     pub args: Vec<u8>,
     /// How long the client still waits for the reply.
     pub timeout: Duration,
+    /// The W3C trace context of the span the client called in, if it exports spans. A
+    /// client is not a member, so the gateway decides how far to trust it.
+    pub trace: Option<TraceContext>,
 }
 
 /// The connections between a client and a gateway: [`ClientCall`]s, each answered with the
@@ -85,6 +94,15 @@ impl Exchange for Gateway {
         out.extend_from_slice(&call.method.0.to_be_bytes());
         let micros = u64::try_from(call.timeout.as_micros()).unwrap_or(u64::MAX);
         out.extend_from_slice(&micros.to_be_bytes());
+        match call.trace {
+            Some(trace) => {
+                out.push(HAS_TRACE);
+                out.extend_from_slice(&trace.trace_id);
+                out.extend_from_slice(&trace.span_id);
+                out.push(trace.flags);
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&call.args);
 
         Ok(out)
@@ -127,6 +145,15 @@ fn read_call(input: &mut Reader<'_>) -> Result<(u64, ClientCall), DecodeError> {
     let version = input.u16()?;
     let method = MethodId(input.u16()?);
     let timeout = Duration::from_micros(input.u64()?);
+    let trace = if input.u8()? & HAS_TRACE == 0 {
+        None
+    } else {
+        Some(TraceContext {
+            trace_id: input.array()?,
+            span_id: input.array()?,
+            flags: input.u8()?,
+        })
+    };
     let call = ClientCall {
         grain,
         interface,
@@ -134,6 +161,7 @@ fn read_call(input: &mut Reader<'_>) -> Result<(u64, ClientCall), DecodeError> {
         method,
         args: input.rest(),
         timeout,
+        trace,
     };
 
     Ok((id, call))
