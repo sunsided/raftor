@@ -429,6 +429,20 @@ async fn a_host_that_goes_hands_the_grain_on() {
     );
     assert_eq!(hit(&nodes[0]).await, 2);
     assert_eq!(activations(&nodes), [0, 1]);
+
+    // A dead host the leader removes at once, as a dead ephemeral member (issue #170),
+    // still holds its grain for the whole wait.
+    let (routes, mut nodes) = trio();
+    assert_eq!(hit(&nodes[1]).await, 1);
+    commit(&routes, Command::Dead { node: NodeId(2) }).await;
+    commit(&routes, Command::Leave { node: NodeId(2) }).await;
+    nodes.remove(1);
+    let start = tokio::time::Instant::now();
+    assert_eq!(hit(&nodes[1]).await, 1, "placed anew on node 3");
+    assert!(
+        start.elapsed() >= WAIT.saturating_sub(Duration::from_millis(30)),
+        "no wait after the removal"
+    );
 }
 
 /// An owner restarted under its id places nothing until its renewal is applied, which

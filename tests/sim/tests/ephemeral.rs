@@ -1,6 +1,7 @@
-//! An ephemeral member against the real control plane (issue #169): it joins a balancing,
-//! maintained cluster and leaves again without ever owning or receiving a shard or
-//! holding a vote, though the cluster has fewer stable nodes than voters.
+//! Ephemeral members against the real control plane: one joins a balancing, maintained
+//! cluster and leaves again without ever owning or receiving a shard or holding a vote,
+//! though the cluster has fewer stable nodes than voters (issue #169), and ones that crash
+//! are removed, so they do not pile up (issue #170).
 
 use std::time::Duration;
 
@@ -111,5 +112,46 @@ fn an_ephemeral_member_joins_and_leaves_without_shards_or_votes() {
             gone,
             "seed {seed}: the leader did not remove the ephemeral node"
         );
+    }
+}
+
+/// How many ephemeral nodes crash in turn, each under a new id.
+const CRASHES: usize = 20;
+
+/// Ephemeral nodes that crash one after the other, each started anew under a new id, as a
+/// short-lived node without a lasting disk would be: the leader removes each dead one, so
+/// afterwards the members and the Raft learners hold only the nodes still running.
+#[test]
+fn crashed_ephemeral_members_do_not_pile_up() {
+    let stable = ["node-1", "node-2"];
+    for seed in SEEDS {
+        let mut formation = Formation::maintained(seed);
+        for host in stable {
+            formation.add(host, host == "node-1", static_discovery(&stable));
+        }
+
+        for round in 0..CRASHES {
+            let host = format!("ephemeral-{round}");
+            formation.add_ephemeral(&host, static_discovery(&stable));
+            let joined = formation.run_until(Duration::from_secs(60), |members| {
+                members.joined.contains(&host)
+            });
+            assert!(joined, "seed {seed}: {host} did not join");
+            formation.crash(&host);
+        }
+
+        let clean = formation.run_until(Duration::from_secs(120), |members| {
+            let live: Vec<NodeId> = stable.iter().filter_map(|h| id(members, h)).collect();
+            members.nodes.values().any(|control| {
+                let Some(view) = control.leader_view() else {
+                    return false;
+                };
+                let state = control.current();
+                let members_live = state.members().all(|(node, _)| live.contains(&node));
+                let learners_live = view.learners.iter().all(|node| live.contains(node));
+                members_live && learners_live
+            })
+        });
+        assert!(clean, "seed {seed}: dead ephemeral members piled up");
     }
 }

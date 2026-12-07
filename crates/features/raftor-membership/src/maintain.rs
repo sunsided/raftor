@@ -15,7 +15,8 @@
 //! ```
 //!
 //! A member silent for [`DEAD_AFTER`] is declared dead and loses its vote. A leaving member
-//! loses its vote at once, and is removed once it holds no shard. The voters are
+//! loses its vote at once, and is removed once it holds no shard; so is a dead ephemeral
+//! member, and a learner the control state no longer lists. The voters are
 //! the leader, then the other responsive voters, then responsive learners by id, up to the
 //! configured count and always odd.
 
@@ -103,7 +104,7 @@ async fn carry_out(local: &dyn ControlNode, plan: Plan) {
 
     for node in plan.removed {
         match local.remove(node).await {
-            Ok(()) => tracing::info!(node = node.0, "leaving node removed"),
+            Ok(()) => tracing::info!(node = node.0, "node removed"),
             Err(error) => tracing::debug!(%error, node = node.0, "removing a node failed"),
         }
     }
@@ -151,17 +152,24 @@ pub fn plan(view: &LeaderView, state: &ControlState, silent: &BTreeMap<NodeId, D
     }
 }
 
-/// The leaving members that hold no shard and no vote, and so can go.
+/// The members that can go: leaving ones and dead ephemeral ones (issue #170) that hold no
+/// shard and no vote. A short-lived node gets a new id at most starts, so without this each
+/// crash would leave a dead member and a learner behind for good. Also the learners the
+/// control state no longer lists, whose removal from Raft failed after their `Leave`
+/// committed: a learner is added only after its `Join`, so none of them is still joining.
 fn removable(view: &LeaderView, state: &ControlState) -> Vec<NodeId> {
-    state
-        .members()
-        .filter(|(node, status)| {
-            *status == Status::Leaving
-                && !view.voters.contains(node)
-                && !state.shards().any(|shard| shard.involves(*node))
-        })
-        .map(|(node, _)| node)
-        .collect()
+    let members = state.members().filter(|&(node, status)| {
+        let goes =
+            status == Status::Leaving || (status == Status::Dead && state.is_ephemeral(node));
+        goes && !view.voters.contains(&node) && !state.shards().any(|shard| shard.involves(node))
+    });
+    let unlisted = view
+        .learners
+        .iter()
+        .copied()
+        .filter(|node| state.status(*node).is_none());
+
+    members.map(|(node, _)| node).chain(unlisted).collect()
 }
 
 /// The largest odd number not above `n`, and at least one.
