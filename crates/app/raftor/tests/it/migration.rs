@@ -321,7 +321,13 @@ async fn a_leaving_node_moves_its_grains_to_their_owner() {
     assert!(anchor.ping().await.expect("the call runs"));
     assert_eq!(activations(&nodes), [0, 2, 0]);
 
-    assert_eq!(nodes[1].evacuate(Duration::from_secs(60)).await, 1);
+    assert_eq!(
+        nodes[1].evacuate(Duration::ZERO).await,
+        0,
+        "no time, no move"
+    );
+    assert_eq!(activations(&nodes), [0, 2, 0]);
+    assert_eq!(nodes[1].evacuate(WAIT).await, 1);
     commit(&routes, Command::Drain { node: NodeId(2) }).await;
     assert_eq!(activations(&nodes), [0, 0, 0], "the anchor was retired");
 

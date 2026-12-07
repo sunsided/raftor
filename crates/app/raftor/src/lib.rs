@@ -233,7 +233,9 @@ impl Node {
 
     /// Move every grain placed on this node by another owner back to that owner, with the
     /// migration context of its `#[dehydrate]` hook, one after the other until `limit`
-    /// passes; how many moved (issue #171). Call it before the node leaves: while it is
+    /// passes; how many moved (issue #171). The limit is checked before each move, so a
+    /// zero limit moves nothing; a move under way when it passes ends within the call
+    /// timeout, which bounds every move. Call it before the node leaves: while it is
     /// still active, each move commits at its release answer, so its grain answers on the
     /// owner at once, without the wait that guards a placement after its host left.
     ///
