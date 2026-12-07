@@ -4,8 +4,9 @@
 //! at most one move ([`next_move`]):
 //!
 //! 1. **Split** the busiest shard whose calls exceed [`Thresholds::split_above`] even
-//!    without its busiest grain, in place (ADR 0003); a later move takes one half away. One
-//!    hot grain stays in one half, so the calls of the busiest grain alone never split.
+//!    without its busiest grain, in place (ADR 0003); a later move takes one half away. A
+//!    split cannot divide one grain's calls, so they do not count toward it: a shard whose
+//!    calls are mostly one grain's does not split, and balancing cannot spread that grain.
 //! 2. **Move by load**: when the most and the least loaded active nodes differ by more
 //!    than [`Thresholds::tolerance_percent`] of the mean node load, hand the busiest
 //!    shard whose calls are below that difference from the one to the other, which
@@ -50,10 +51,10 @@ pub enum Move {
     },
 }
 
-/// When [`next_move`] acts; loads are calls over one `pace` of [`run`].
+/// When [`next_move`] acts. Every figure counts calls over one `pace` of [`run`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
-    /// A shard with more calls than this, apart from its busiest grain's, is split.
+    /// A shard is split when its calls apart from its busiest grain's exceed this.
     pub split_above: u64,
     /// Below this many calls in the whole cluster, shard counts are balanced instead of
     /// loads.
@@ -64,8 +65,8 @@ pub struct Thresholds {
 }
 
 impl Default for Thresholds {
-    /// For a pace of 5 s: split above 5 000 calls per second, idle below 20, move when
-    /// the loads differ by more than a fifth of the mean.
+    /// Split above 25 000 calls per pace, idle below 100 calls per pace, and move when the
+    /// loads differ by more than a fifth of the mean.
     fn default() -> Self {
         Self {
             split_above: 25_000,
@@ -91,6 +92,12 @@ pub async fn run(
         }
 
         let load = loads.shard_loads().await;
+        // Asking took a while; a node that lost the lead meanwhile leaves the move to the
+        // new leader.
+        if local.leader_view().is_none() {
+            continue;
+        }
+
         let Some(step) = next_move(&local.current(), &load, Thresholds::default()) else {
             continue;
         };
@@ -214,20 +221,20 @@ fn by_load(
             .iter()
             .fold(0_u64, |sum, &s| sum.saturating_add(calls(s)))
     };
-    let (&busy_node, busiest) = owned
+    let (&busy_node, busiest_shards) = owned
         .iter()
         .max_by_key(|&(node, shards)| (load_of(shards), std::cmp::Reverse(*node)))?;
-    let (&idlest, idle) = owned
+    let (&idlest, idlest_shards) = owned
         .iter()
         .filter(|&(&node, _)| state.at_least_as_new(node, busy_node))
         .min_by_key(|&(node, shards)| (load_of(shards), *node))?;
-    let gap = load_of(busiest).saturating_sub(load_of(idle));
+    let gap = load_of(busiest_shards).saturating_sub(load_of(idlest_shards));
     let nodes = u64::try_from(owned.len()).unwrap_or(u64::MAX);
     if gap.saturating_mul(nodes).saturating_mul(100) <= total.saturating_mul(tolerance_percent) {
         return None;
     }
 
-    let shard = busiest
+    let shard = busiest_shards
         .iter()
         .copied()
         .filter(|&shard| (1..gap).contains(&calls(shard)))
@@ -473,11 +480,25 @@ mod tests {
         let all: Vec<u64> = log.state.shards().map(|shard| shard.first).collect();
         let loads = busy(&all, 10);
 
+        let first = log.next(&loads);
         assert!(
-            matches!(log.next(&loads), Some(Move::Handoff { to: NodeId(6), .. })),
-            "{:?}",
-            log.next(&loads)
+            matches!(first, Some(Move::Handoff { to: NodeId(6), .. })),
+            "{first:?}"
         );
+
+        // A shard's load moves with it, so the loads stay valid as the moves run.
+        while let Some(step) = log.next(&loads) {
+            log.step(step);
+        }
+        let per_node: Vec<u64> = (1..=6)
+            .map(|node| u64::try_from(shards_of(&log, node).len()).unwrap() * 10)
+            .collect();
+        let (min, max) = (
+            per_node.iter().min().unwrap(),
+            per_node.iter().max().unwrap(),
+        );
+        let total: u64 = per_node.iter().sum();
+        assert!((max - min) * 6 * 100 <= total * 20, "{per_node:?}");
     }
 
     /// With balanced counts but skewed load, shards move from the busy node until the

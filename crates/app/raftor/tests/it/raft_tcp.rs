@@ -25,6 +25,7 @@ use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
 use raftor::CallError;
 use raftor::ControlView;
+use raftor::GrainId;
 use raftor::InterfaceId;
 use raftor::Listener;
 use raftor::Node;
@@ -428,6 +429,12 @@ async fn members_report_the_load_on_their_shards() {
     let hottest = loads.values().map(|load| load.hottest).max();
     assert_eq!((calls, hottest), (15, Some(5)), "{loads:?}");
     let state = first.control.current();
+    let fifth = state
+        .shard_of(&GrainId::new(Account::TYPE_ID, 5_u64))
+        .unwrap();
+    let load = loads[&fifth.first];
+    assert_eq!(load.hottest, 5, "grain 5 took 5 calls: {load:?}");
+    assert!(load.calls >= 5, "{load:?}");
     assert!(
         loads
             .keys()
