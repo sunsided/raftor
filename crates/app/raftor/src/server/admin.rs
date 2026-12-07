@@ -1,0 +1,377 @@
+//! The admin endpoint (issue #126): a read-only view of the cluster over HTTP, for operators.
+//!
+//! It listens on an address of its own (`RAFTOR_ADMIN_LISTEN`), never on the grain or
+//! cluster port, and answers only `GET`:
+//!
+//! | Path | What |
+//! |---|---|
+//! | `/` | a dashboard page that shows the tables below |
+//! | `/api/members` | every member and its status |
+//! | `/api/shards` | the shard table: range, owner, Epoch, Handoff target |
+//! | `/api/handoffs` | the shards being handed off |
+//! | `/api/activations` | the activations of each grain type, on this node only |
+//!
+//! Members, shards and Handoffs are this node's view of the control state, so every node
+//! answers the same once it has applied the same log. Node ids and shard hashes are JSON
+//! strings: they reach past 2^53, which a JavaScript number cannot hold exactly. Epochs are
+//! log indices and stay numbers.
+//!
+//! It is plaintext and unauthenticated: bind it to loopback or a pod-local address. Each
+//! connection carries one request, its header must arrive within [`HEADER_TIMEOUT`], and at
+//! most [`MAX_CONNECTIONS`] are served at once.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::Weak;
+use std::time::Duration;
+
+use http_body_util::Full;
+use hyper::Method;
+use hyper::Request;
+use hyper::Response;
+use hyper::StatusCode;
+use hyper::body::Bytes;
+use hyper::header::CONTENT_TYPE;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use hyper_util::rt::TokioTimer;
+use raftor_activation::Host;
+use raftor_domain::control::ControlState;
+use raftor_domain::control::ControlView;
+use raftor_domain::control::Status;
+use raftor_domain::multiaddr;
+use raftor_rt::RuntimeRef;
+use raftor_rt::net::TcpListener;
+use serde::Serialize;
+use tokio::sync::Semaphore;
+
+/// How long a client may take to send a request's header before the connection closes.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many connections are served at once; more wait to be accepted.
+const MAX_CONNECTIONS: usize = 16;
+
+/// The dashboard page: static, it fetches the tables from the API.
+const DASHBOARD: &str = include_str!("admin/dashboard.html");
+
+/// A member of the cluster.
+#[derive(Serialize)]
+struct MemberRow {
+    /// Its node id, in decimal.
+    node: String,
+    /// `active`, `leaving` or `dead`.
+    status: &'static str,
+}
+
+/// A shard of the shard table.
+#[derive(Serialize)]
+struct ShardRow {
+    /// Its multiaddr, `/raftor-shard/<first>`.
+    shard: String,
+    /// The first hash in its range, in hex.
+    first: String,
+    /// The last hash in its range, inclusive, in hex.
+    last: String,
+    /// The node id of its owner.
+    owner: String,
+    /// The log index that last assigned it.
+    epoch: u64,
+    /// The node a Handoff is moving it to, if one is running.
+    moving_to: Option<String>,
+}
+
+/// A running Handoff.
+#[derive(Serialize)]
+struct HandoffRow {
+    /// The shard's multiaddr.
+    shard: String,
+    /// The node id of its owner.
+    from: String,
+    /// The node id it moves to.
+    to: String,
+}
+
+/// The activations of one grain type on this node.
+#[derive(Serialize)]
+struct ActivationRow {
+    /// The grain type id.
+    grain_type: u32,
+    /// How many activations of it exist.
+    activations: usize,
+}
+
+/// The listener that `address` names, and the address it bound; `None` when `address` is
+/// `None`.
+///
+/// # Errors
+///
+/// When the address does not bind.
+pub(crate) async fn bind(
+    address: Option<&str>,
+) -> std::io::Result<Option<(TcpListener, std::net::SocketAddr)>> {
+    let Some(address) = address else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
+
+    Ok(Some((listener, address)))
+}
+
+/// Serve the admin endpoint on `listener` from `control` and `host`, each connection a task
+/// on `runtime`, for as long as the process runs. Once the host is gone, no activations
+/// are shown.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    control: Arc<dyn ControlView>,
+    host: Weak<Host>,
+    runtime: RuntimeRef,
+) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                tracing::warn!(%error, "the admin endpoint failed to accept a connection");
+                runtime.sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+
+        let (control, host) = (Arc::clone(&control), host.clone());
+        runtime.spawn(Box::pin(async move {
+            let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                let response = respond(request.method(), request.uri().path(), &*control, &host);
+                async move { Ok::<_, Infallible>(response) }
+            });
+            let served = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+            if let Err(error) = served {
+                tracing::debug!(%error, "an admin connection failed");
+            }
+
+            drop(permit);
+        }));
+    }
+}
+
+/// The response to `method` on `path`.
+fn respond(
+    method: &Method,
+    path: &str,
+    control: &dyn ControlView,
+    host: &Weak<Host>,
+) -> Response<Full<Bytes>> {
+    if method != Method::GET {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
+    }
+
+    let state = control.current();
+    match path {
+        "/" => content(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD.into()),
+        "/api/members" => json(&members(&state)),
+        "/api/shards" => json(&shards(&state)),
+        "/api/handoffs" => json(&handoffs(&state)),
+        "/api/activations" => json(&activations(host)),
+        _ => plain(StatusCode::NOT_FOUND, "no such page"),
+    }
+}
+
+/// Every member of `state`.
+fn members(state: &ControlState) -> Vec<MemberRow> {
+    state
+        .members()
+        .map(|(node, status)| MemberRow {
+            node: node.0.to_string(),
+            status: match status {
+                Status::Active => "active",
+                Status::Leaving => "leaving",
+                Status::Dead => "dead",
+            },
+        })
+        .collect()
+}
+
+/// Every shard of `state`, in hash order.
+fn shards(state: &ControlState) -> Vec<ShardRow> {
+    state
+        .shards()
+        .map(|shard| ShardRow {
+            shard: multiaddr::shard(shard.first),
+            first: format!("{:#018x}", shard.first),
+            last: format!("{:#018x}", shard.last),
+            owner: shard.owner.0.to_string(),
+            epoch: shard.epoch.0,
+            moving_to: shard.moving_to.map(|node| node.0.to_string()),
+        })
+        .collect()
+}
+
+/// Every running Handoff of `state`.
+fn handoffs(state: &ControlState) -> Vec<HandoffRow> {
+    state
+        .shards()
+        .filter_map(|shard| {
+            Some(HandoffRow {
+                shard: multiaddr::shard(shard.first),
+                from: shard.owner.0.to_string(),
+                to: shard.moving_to?.0.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The activations of each grain type on `host`; none once it is gone.
+fn activations(host: &Weak<Host>) -> Vec<ActivationRow> {
+    let Some(host) = host.upgrade() else {
+        return Vec::new();
+    };
+
+    host.activations_per_type()
+        .into_iter()
+        .map(|(grain_type, activations)| ActivationRow {
+            grain_type: grain_type.0,
+            activations,
+        })
+        .collect()
+}
+
+/// `rows` as a JSON response.
+fn json<T: Serialize>(rows: &T) -> Response<Full<Bytes>> {
+    match serde_json::to_vec(rows) {
+        Ok(body) => content(StatusCode::OK, "application/json", body.into()),
+        Err(error) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+/// A plain-text response.
+fn plain(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
+    content(
+        status,
+        "text/plain; charset=utf-8",
+        Bytes::from(text.to_owned()),
+    )
+}
+
+/// A response with `status` and `body` of `content_type`.
+fn content(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(content_type),
+    );
+
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    //! Routing and the rows, over a fixed control state.
+
+    use http_body_util::BodyExt as _;
+    use raftor_domain::BoxFuture;
+    use raftor_domain::Uuid;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::NodeId;
+    use raftor_domain::control::Settings;
+
+    use super::*;
+
+    /// A control view that always shows one state.
+    struct Fixed(Arc<ControlState>);
+
+    impl ControlView for Fixed {
+        fn current(&self) -> Arc<ControlState> {
+            Arc::clone(&self.0)
+        }
+
+        fn applied_past(&self, _index: u64) -> BoxFuture<'_, Arc<ControlState>> {
+            Box::pin(std::future::ready(Arc::clone(&self.0)))
+        }
+    }
+
+    /// A cluster founded by node 1, with one shard moving to node 2.
+    fn view() -> Fixed {
+        let mut state = ControlState::default();
+        state
+            .apply(
+                1,
+                Command::Bootstrap {
+                    cluster_id: Uuid::nil(),
+                    node: NodeId(1),
+                    settings: Settings { voters: 3 },
+                },
+            )
+            .unwrap();
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+        let first = state.shards().next().unwrap().first;
+        state
+            .apply(
+                3,
+                Command::BeginHandoff {
+                    shard: first,
+                    to: NodeId(2),
+                },
+            )
+            .unwrap();
+
+        Fixed(Arc::new(state))
+    }
+
+    /// The body of the response to `GET path`, as JSON.
+    async fn get(path: &str) -> serde_json::Value {
+        let response = respond(&Method::GET, path, &view(), &Weak::new());
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Members, shards and Handoffs come from the control state, with ids as strings.
+    #[tokio::test]
+    async fn tables_show_the_control_state() {
+        let members = get("/api/members").await;
+        assert_eq!(
+            members,
+            serde_json::json!([
+                {"node": "1", "status": "active"},
+                {"node": "2", "status": "active"},
+            ])
+        );
+
+        let shards = get("/api/shards").await;
+        let shards = shards.as_array().unwrap();
+        assert_eq!(shards[0]["first"], "0x0000000000000000");
+        assert_eq!(shards[0]["moving_to"], "2");
+        assert_eq!(shards.last().unwrap()["last"], "0xffffffffffffffff");
+
+        let handoffs = get("/api/handoffs").await;
+        assert_eq!(
+            handoffs,
+            serde_json::json!([
+                {"shard": "/raftor-shard/0x0000000000000000", "from": "1", "to": "2"},
+            ])
+        );
+        assert_eq!(get("/api/activations").await, serde_json::json!([]));
+    }
+
+    /// Only `GET` on a known path is served.
+    #[test]
+    fn refuses_other_methods_and_paths() {
+        let refused = respond(&Method::POST, "/api/members", &view(), &Weak::new());
+        assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let missing = respond(&Method::GET, "/api/nothing", &view(), &Weak::new());
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let page = respond(&Method::GET, "/", &view(), &Weak::new());
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+}

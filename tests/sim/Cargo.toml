@@ -22,7 +22,7 @@ raftor-membership.workspace = true
 raftor-rt.workspace = true
 raftor-raft-store.workspace = true
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json.workspace = true
 tempfile = "3.4.0"
 tokio = { version = "1.39", features = ["io-util", "time", "macros", "rt"] }
 tracing = "0.1"

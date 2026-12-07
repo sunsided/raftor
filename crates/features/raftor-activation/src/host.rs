@@ -535,6 +535,15 @@ impl Host {
             .map(|arena| arena.activation_count())
             .sum()
     }
+
+    /// How many activations exist of each registered grain type, none included.
+    #[must_use]
+    pub fn activations_per_type(&self) -> std::collections::BTreeMap<GrainTypeId, usize> {
+        self.by_grain_type
+            .iter()
+            .map(|(&grain_type, arena)| (grain_type, arena.activation_count()))
+            .collect()
+    }
 }
 
 /// A Grain Reference to a grain of type `G`: the untyped core of every generated proxy.
