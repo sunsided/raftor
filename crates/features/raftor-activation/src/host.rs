@@ -335,10 +335,6 @@ impl HostBuilder {
             "interface id {} is implemented by two grain types",
             interface.0
         );
-        assert!(
-            typed.is_none_or(|typed| self.arenas.iter().all(|(other, _)| *other != Some(typed))),
-            "a Rust grain type is registered twice"
-        );
 
         let factory: ArenaFactory = Box::new(move |host, runtime, storage, config| {
             Arc::new(Arena::<G>::new(host, runtime, storage, config, kind))

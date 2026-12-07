@@ -450,7 +450,7 @@ impl NodeBuilder {
     /// [`NodeBuilder::build`] panics if the type id or the interface id is taken.
     #[must_use]
     pub fn kind<G: Grain>(mut self, kind: GrainKind<G>) -> Self {
-        self.placements.insert(kind.type_id(), G::PLACEMENT);
+        self.placements.insert(kind.type_id(), kind.placed());
         self.grains.push(Box::new(move |host| host.kind(kind)));
         self
     }

@@ -6,10 +6,11 @@ use std::sync::Arc;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::control::Versions;
+use raftor_domain::remote::Placement;
 
 use crate::Grain;
 
-/// A registered grain type's identity and constructor.
+/// A registered grain type's identity, placement and constructor.
 ///
 /// A type compiled into the node takes both from its [`Grain`] constants and
 /// [`Default`] ([`GrainKind::of`]). A type loaded while the node starts, such as a
@@ -22,6 +23,8 @@ pub struct GrainKind<G> {
     interface: InterfaceId,
     /// The interface versions whose calls it accepts.
     versions: Versions,
+    /// Which node runs an activation of it.
+    placement: Placement,
     /// Builds the grain of a new activation, and again when its rehydrate hook panicked.
     make: Arc<dyn Fn() -> G + Send + Sync>,
 }
@@ -34,11 +37,12 @@ impl<G: Grain> GrainKind<G> {
             min: G::MIN_VERSION,
             max: G::VERSION,
         };
-        Self::new(G::TYPE_ID, G::INTERFACE_ID, versions, G::default)
+        Self::new(G::TYPE_ID, G::INTERFACE_ID, versions, G::default).placement(G::PLACEMENT)
     }
 
-    /// Grain type `type_id`, implementing `interface` at `versions`, whose activations
-    /// start from `make`.
+    /// Grain type `type_id`, implementing `interface` at `versions`, placed on its shard's
+    /// owner ([`Placement::Owner`]). `make` builds the grain of every new activation, and
+    /// builds it again when the grain's rehydrate hook panics.
     #[must_use]
     pub fn new(
         type_id: GrainTypeId,
@@ -50,8 +54,22 @@ impl<G: Grain> GrainKind<G> {
             type_id,
             interface,
             versions,
+            placement: Placement::Owner,
             make: Arc::new(make),
         }
+    }
+
+    /// This grain type, with its activations placed by `placement`.
+    #[must_use]
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// Which node runs an activation of it.
+    #[must_use]
+    pub fn placed(&self) -> Placement {
+        self.placement
     }
 
     /// The grain type's id.
