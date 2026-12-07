@@ -121,12 +121,6 @@ impl Move<'_> {
         (self.source, self.generation)
     }
 
-    /// End the move with the grain where it runs, under the same generation: nothing moves.
-    pub(crate) fn abandon(mut self) {
-        self.done = true;
-        self.placements.lock().moving.remove(&self.grain);
-    }
-
     /// Note that the source released the grain for `to`: from now on a move that ends
     /// without [`Move::finish`] places it on `to`, which may already run it.
     pub(crate) fn released(&mut self, to: NodeId) {
@@ -776,16 +770,6 @@ mod tests {
         let generation = placements.next_generation();
         moving.finish(NodeId(3), generation);
         assert_eq!(decide(), Decision::There(NodeId(3), generation));
-
-        placements
-            .begin_move(&grain(), route(&state))
-            .unwrap()
-            .abandon();
-        assert_eq!(
-            decide(),
-            Decision::There(NodeId(3), generation),
-            "abandoned"
-        );
 
         drop(placements.begin_move(&grain(), route(&state)));
         assert_eq!(

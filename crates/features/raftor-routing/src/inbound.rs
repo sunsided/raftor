@@ -246,7 +246,9 @@ impl Inbound {
 
         let (source, placed_as) = moving.source();
         if source == to {
-            moving.abandon();
+            // Placed anew where it runs: the activation stays, and a node that never took
+            // the last grant, such as after a failed adopt, takes this one.
+            moving.finish(to, placements.next_generation());
             return MIGRATED;
         }
 
