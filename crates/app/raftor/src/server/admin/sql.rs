@@ -12,8 +12,8 @@
 //! - It runs one statement and no more, and it may attach no database.
 //! - A text or blob is capped at [`MAX_VALUE_BYTES`], the query at [`MAX_QUERY_BYTES`], and
 //!   the result at [`MAX_ROWS`] rows.
-//! - A query is aborted after about 10 million virtual machine steps ([`MAX_CHECKS`]), so an endless
-//!   recursive query ends.
+//! - A query is aborted once its time is up, checked every [`STEPS_PER_CHECK`] virtual
+//!   machine steps, so an endless or expensive query ends.
 
 use rusqlite::Connection;
 use rusqlite::hooks::AuthAction;
@@ -43,32 +43,33 @@ const MAX_QUERY_BYTES: usize = 4_096;
 const MAX_ROWS: usize = 10_000;
 
 /// The longest text or blob a query may make, in bytes.
-const MAX_VALUE_BYTES: i32 = 1_000_000;
+const MAX_VALUE_BYTES: i32 = 1_024;
 
 /// The virtual machine steps between two checks of the step budget.
 const STEPS_PER_CHECK: i32 = 1_000;
 
-/// How many checks a query may reach before it is aborted: about 10 million virtual
-/// machine steps, [`STEPS_PER_CHECK`] each.
-const MAX_CHECKS: u32 = 10_000;
-
 /// The result of `query` over `tables`, each named as in [`TABLES`] and holding the JSON
 /// array its route serves: an array with one object per row.
 ///
-/// The query runs on the calling thread. shortcut: it blocks for at most about 10 million
-/// steps ([`MAX_CHECKS`]), well under a second; move it to a blocking pool if the cap ever grows.
+/// The query runs on the calling thread until `expired` returns `true`, which it asks
+/// every [`STEPS_PER_CHECK`] steps. shortcut: it blocks one runtime worker for that long;
+/// move it to a blocking pool if queries need more time.
 ///
 /// # Errors
 ///
 /// A message when the query is too long, refused, fails, or returns too many rows.
-pub(super) fn query(query: &str, tables: &[(&str, Value)]) -> Result<Value, String> {
+pub(super) fn query(
+    query: &str,
+    tables: &[(&str, Value)],
+    expired: impl FnMut() -> bool + Send + 'static,
+) -> Result<Value, String> {
     if query.len() > MAX_QUERY_BYTES {
         return Err(format!("the query is longer than {MAX_QUERY_BYTES} bytes"));
     }
 
     let mut connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
     fill(&connection, tables).map_err(|error| error.to_string())?;
-    lock_down(&mut connection).map_err(|error| error.to_string())?;
+    lock_down(&mut connection, expired).map_err(|error| error.to_string())?;
 
     run(&connection, query).map_err(|error| error.to_string())
 }
@@ -113,9 +114,12 @@ fn sql_value(value: &Value) -> SqlValue {
     }
 }
 
-/// Make `connection` read-only for what comes next: the authorizer, the limits and the
-/// step budget.
-fn lock_down(connection: &mut Connection) -> rusqlite::Result<()> {
+/// Make `connection` read-only for what comes next, with the authorizer and the limits,
+/// and abort its statements once `expired` says so.
+fn lock_down(
+    connection: &mut Connection,
+    expired: impl FnMut() -> bool + Send + 'static,
+) -> rusqlite::Result<()> {
     connection.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -126,14 +130,7 @@ fn lock_down(connection: &mut Connection) -> rusqlite::Result<()> {
         _ => Authorization::Deny,
     }))?;
 
-    let mut checks = 0_u32;
-    connection.progress_handler(
-        STEPS_PER_CHECK,
-        Some(move || {
-            checks = checks.saturating_add(1);
-            checks > MAX_CHECKS
-        }),
-    )
+    connection.progress_handler(STEPS_PER_CHECK, Some(expired))
 }
 
 /// The rows `query` returns on `connection`, as JSON objects.
@@ -178,9 +175,23 @@ fn json_value(value: ValueRef<'_>) -> Value {
 mod tests {
     //! Reading works; everything else is refused.
 
+    use std::time::Duration;
+
+    use raftor_rt::MonotonicClock as _;
+    use raftor_rt::TokioRuntime;
     use serde_json::json;
 
     use super::*;
+
+    /// A deadline 200 ms from now.
+    fn soon() -> impl FnMut() -> bool + Send + 'static {
+        let clock = TokioRuntime::new();
+        let deadline = clock
+            .read()
+            .checked_add(Duration::from_millis(200))
+            .unwrap();
+        move || clock.read() >= deadline
+    }
 
     /// Two members and one shard.
     fn tables() -> Vec<(&'static str, Value)> {
@@ -214,6 +225,7 @@ mod tests {
             "SELECT m.node, s.moving_to, a.activations FROM members m \
              JOIN shards s ON s.owner = m.node, activations a",
             &tables(),
+            soon(),
         )
         .unwrap();
         assert_eq!(
@@ -221,7 +233,7 @@ mod tests {
             json!([{"node": "1", "moving_to": null, "activations": 2}])
         );
 
-        let empty = query("SELECT * FROM handoffs", &tables()).unwrap();
+        let empty = query("SELECT * FROM handoffs", &tables(), soon()).unwrap();
         assert_eq!(empty, json!([]));
     }
 
@@ -240,7 +252,7 @@ mod tests {
             "VACUUM INTO 'x.db'",
             "SELECT load_extension('x')",
         ] {
-            assert!(query(text, &tables()).is_err(), "{text} was served");
+            assert!(query(text, &tables(), soon()).is_err(), "{text} was served");
         }
     }
 
@@ -249,12 +261,27 @@ mod tests {
     fn caps_the_work() {
         let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
                        SELECT count(*) FROM n";
-        assert!(query(endless, &tables()).is_err());
-        assert!(query("SELECT zeroblob(100000000)", &tables()).is_err());
-        assert!(query(&format!("SELECT '{}'", "x".repeat(5_000)), &tables()).is_err());
+        assert!(query(endless, &tables(), soon()).is_err());
+        let heavy = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+                     WHERE i < 100000000) SELECT count(*) FROM n \
+                     WHERE hex(zeroblob(500 + i % 2)) LIKE '%1'";
+        let clock = TokioRuntime::new();
+        let start = clock.read();
+        assert!(query(heavy, &tables(), soon()).is_err());
+        let took = clock.read().duration_since(start);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(query("SELECT zeroblob(100000000)", &tables(), soon()).is_err());
+        assert!(
+            query(
+                &format!("SELECT '{}'", "x".repeat(5_000)),
+                &tables(),
+                soon()
+            )
+            .is_err()
+        );
 
         let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                     WHERE i < 20000) SELECT i FROM n";
-        assert!(query(many, &tables()).is_err());
+        assert!(query(many, &tables(), soon()).is_err());
     }
 }
