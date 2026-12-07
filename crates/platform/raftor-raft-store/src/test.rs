@@ -137,6 +137,14 @@ fn a_group_leaves_other_groups_alone() {
             Some(log_id::<TypeConfig>(9, 9, 10)),
             middle.get_log_state().await.unwrap().last_log_id
         );
+        // A group between and beside filled ones that never wrote reads back as empty.
+        let mut empty = FjallLogStore::<TypeConfig>::group(db.clone(), 9).unwrap();
+        let state = empty.get_log_state().await.unwrap();
+        assert_eq!((None, None), (state.last_purged_log_id, state.last_log_id));
+        assert!(empty.try_get_log_entries(..).await.unwrap().is_empty());
+        assert_eq!(None, empty.read_vote().await.unwrap());
+        assert_eq!(None, empty.snapshots().unwrap().load().unwrap());
+
         for other in [low, high] {
             assert_eq!(
                 (1..=20).collect::<Vec<_>>(),
