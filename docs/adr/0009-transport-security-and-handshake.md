@@ -107,8 +107,13 @@ reject mismatches.
     and depose the leader.
   - A member is a peer that states a Cluster Id **and** is in the node's Raft membership,
     checked on every frame. A stated id alone proves nothing, since anyone may ask for
-    it. A fresh node admits any peer that states an id: the leader replicates to it
-    before it has applied the bootstrap, and it has no vote to protect.
+    it.
+  - There is one exception, for replication only (`AppendEntries`, `InstallSnapshot`).
+    A node that is not in its own membership accepts replication from any peer that
+    states an id. Such a node is fresh, or a new learner. A new learner can apply the
+    bootstrap long before the entry that adds its current leader to the membership. It
+    must accept that leader in the meantime. It does not accept a vote: a higher term
+    from a stranger would make it refuse its leader.
   - `Join` admits only the node that the handshake named, so no peer joins another.
   - `Join` from a fresh peer is the point of admission. Under `tls` it needs a
     certificate that the cluster's CA signed. Under `mesh` it relies on the mesh's
