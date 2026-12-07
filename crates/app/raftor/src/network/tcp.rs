@@ -232,14 +232,19 @@ impl TcpNetwork {
         // Weak: the closure lives in `shared`, which must not keep itself alive.
         let shared = Arc::downgrade(&self.shared);
         let traffic: ClusterTraffic = Arc::new(move |stream, peer| {
+            let shared = shared.upgrade();
             let grain_address = shared
-                .upgrade()
+                .as_ref()
                 .and_then(|shared| shared.grain_address.get().cloned());
+            let host = shared
+                .as_ref()
+                .and_then(|shared| Some(shared.local.get()?.host.clone()));
             Box::pin(serve_control(
                 stream,
                 Arc::clone(&control),
                 peer,
                 grain_address,
+                host,
             ))
         });
         if self.shared.cluster_traffic.set(traffic).is_err() {

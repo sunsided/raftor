@@ -79,6 +79,9 @@ trait ErasedArena: Send + Sync {
     /// How many activations exist.
     fn activation_count(&self) -> usize;
 
+    /// The calls per grain since the last read; see [`Arena::take_calls`].
+    fn take_calls(&self) -> Vec<(u64, u64)>;
+
     /// The grain type the arena hosts.
     fn grain_type(&self) -> GrainTypeId;
 
@@ -111,6 +114,10 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn activation_count(&self) -> usize {
         Arena::activation_count(self)
+    }
+
+    fn take_calls(&self) -> Vec<(u64, u64)> {
+        Arena::take_calls(self)
     }
 
     fn grain_type(&self) -> GrainTypeId {
@@ -506,6 +513,18 @@ impl Host {
         self.remote
             .as_ref()
             .map_or(Some(Epoch::ZERO), |remote| remote.epoch(grain))
+    }
+
+    /// The calls each activation admitted since the last time this ran, as pairs of the
+    /// grain's shard hash and its call count, and reset them; the node's load, which the
+    /// leader balances by (issue #122). Grains without calls are left out, and so are
+    /// calls to activations that have gone since.
+    #[must_use]
+    pub fn take_calls(&self) -> Vec<(u64, u64)> {
+        self.arenas
+            .values()
+            .flat_map(|arena| arena.take_calls())
+            .collect()
     }
 
     /// How many activations exist across all grain types.

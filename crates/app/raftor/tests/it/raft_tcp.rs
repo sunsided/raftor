@@ -6,6 +6,7 @@
 //! leader. A node outside the cluster may ask for the Cluster Id, but not for a vote. A
 //! `cfg(test)` module, so helpers may unwrap.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -37,6 +38,7 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_domain::control::ShardLoads as _;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::PeerClient as _;
@@ -279,6 +281,36 @@ async fn the_control_plane_runs_over_tcp() {
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+}
+
+/// A node asks the members for the load on their shards (issue #122): the calls each
+/// grain took, summed per shard, read from the owner over TCP; asking again starts over.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_report_the_load_on_their_shards() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let [first, second, third] = &members;
+
+    for key in 1..=5_u64 {
+        let account: AccountRef = third.node.get(key);
+        for _ in 0..key {
+            assert_eq!(account.deposit(1).await.map(|_| ()), Ok(()));
+        }
+    }
+
+    // Node 2 owns nothing: every load is node 1's, read over the network.
+    let loads = second.network.shard_loads().await;
+    let calls: u64 = loads.values().map(|load| load.calls).sum();
+    let grains: u64 = loads.values().map(|load| load.grains).sum();
+    assert_eq!((calls, grains), (15, 5), "{loads:?}");
+    let state = first.control.current();
+    assert!(
+        loads
+            .keys()
+            .all(|&shard| state.shard(shard).is_some_and(|s| s.owner == NodeId(1)))
+    );
+
+    assert_eq!(second.network.shard_loads().await, BTreeMap::new());
 }
 
 /// Three nodes on Unix sockets form a cluster and call grains, with no TCP port (issue

@@ -319,8 +319,9 @@ impl Server {
     /// leads.
     fn run_background(&self) {
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
+        let network = self.network.clone();
         self.runtime.spawn(Box::pin(async move {
-            raftor_balancing::run(&*control, &*runtime, BALANCE_PACE).await;
+            raftor_balancing::run(&*control, &network, &*runtime, BALANCE_PACE).await;
         }));
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
         self.runtime.spawn(Box::pin(async move {
