@@ -19,7 +19,7 @@ use crate::support::node;
 
 /// An outside store that keeps one value and refuses a write under a token lower than the
 /// highest it has seen, as the token's documentation tells targets to do.
-static LEDGER: Mutex<(u64, &str)> = Mutex::new((0, ""));
+static LEDGER: Mutex<(u128, &str)> = Mutex::new((0, ""));
 
 /// Write `value` to the [`LEDGER`] under `token`; whether the ledger took it.
 fn write(token: FencingToken, value: &'static str) -> bool {
@@ -45,10 +45,10 @@ impl Writer {
         write(ctx.fencing_token(), value)
     }
 
-    /// The token the grain writes under.
+    /// The token the grain writes under, in fixed-width hex, which compares as it does.
     #[method(id = 2)]
-    fn token(&mut self, ctx: &mut ExclusiveContext<'_, Self>) -> u64 {
-        ctx.fencing_token().get()
+    fn token(&mut self, ctx: &mut ExclusiveContext<'_, Self>) -> String {
+        format!("{:032x}", ctx.fencing_token().get())
     }
 }
 

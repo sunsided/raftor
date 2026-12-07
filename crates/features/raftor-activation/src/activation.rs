@@ -114,8 +114,10 @@ impl<G: Grain> Activation<G> {
 
         let span =
             tracing::debug_span!("activate", grain = %self.id, grain_type = self.id.type_id.0);
+        let generation = self.arena.host().generation(&self.id);
         match load(&self.arena, &self.id, epoch).instrument(span).await {
-            Ok(body) => {
+            Ok(mut body) => {
+                body.state.generation = generation;
                 self.arena.activation_succeeded(&self.id);
                 self.arena.metrics().activated();
                 self.body = Some(Arc::new(body));

@@ -131,6 +131,17 @@ impl Remote for Outbound {
             .map(|route| route.epoch)
     }
 
+    fn generation(&self, grain: &GrainId) -> u64 {
+        if self.router.placements.of(grain) == Placement::Owner {
+            return 0;
+        }
+
+        self.router
+            .placements
+            .held(grain)
+            .map_or(0, |(_, generation)| generation)
+    }
+
     /// For a grain of a non-owner placement without a grant here: whether this node owns
     /// its shard and places it on itself now.
     fn claim(&self, grain: &GrainId) -> bool {

@@ -170,6 +170,13 @@ pub trait Remote: Send + Sync {
     /// no node does yet.
     fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
 
+    /// The placement generation of this node's grant of `grain`: it grows each time the
+    /// owner places the grain anew within one Epoch. 0 for a grain of the owner placement,
+    /// and by default.
+    fn generation(&self, _grain: &GrainId) -> u64 {
+        0
+    }
+
     /// Whether this node may run `grain` without a call that names it, as for a reminder
     /// that is due: it serves the grain, or owns its shard and, for a grain of a non-owner
     /// [`Placement`], has placed it on itself now. By default, whether it is not remote.

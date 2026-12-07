@@ -35,6 +35,8 @@ pub(crate) struct Staged<S> {
     epoch: Epoch,
     /// Whether `value` changed since the last commit.
     dirty: bool,
+    /// The placement generation the activation loaded under, for its [`FencingToken`].
+    pub(crate) generation: u64,
 }
 
 impl<S: Message> Staged<S> {
@@ -46,6 +48,7 @@ impl<S: Message> Staged<S> {
             etag,
             epoch,
             dirty: false,
+            generation: 0,
         }
     }
 
@@ -111,17 +114,24 @@ impl<G: Grain> TurnEnv<G> {
 /// committing or persisting state does not change it, and a stale activation keeps its
 /// stale token. It does not reflect the node's current table.
 ///
-/// It fences only targets that check it. Moving a grain of a non-owner placement to another
-/// node within one Epoch keeps the token, so it does not fence the old node of such a
-/// grain; only the Lease does.
+/// It is the Epoch followed by the placement generation: a grain of a non-owner placement
+/// that its owner places anew within one Epoch gets a higher token too. It fences only
+/// targets that check it. On nodes started without an incarnation a restarted owner can
+/// reuse a generation, as it can reuse a placement (ADR 0003).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FencingToken(u64);
+pub struct FencingToken {
+    /// The Epoch, compared first.
+    epoch: u64,
+    /// The placement generation, which orders the placements of one Epoch.
+    generation: u64,
+}
 
 impl FencingToken {
-    /// The token as a number, for the target to store and compare.
+    /// The token as a number, for the target to store and compare: the Epoch in the high
+    /// 64 bits and the placement generation in the low ones, so numbers compare as tokens do.
     #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
+    pub fn get(self) -> u128 {
+        (u128::from(self.epoch) << 64) | u128::from(self.generation)
     }
 }
 
@@ -153,7 +163,10 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     /// The token to send with writes to systems outside the cluster ([`FencingToken`]).
     #[must_use]
     pub fn fencing_token(&self) -> FencingToken {
-        FencingToken(self.staged.epoch.0)
+        FencingToken {
+            epoch: self.staged.epoch.0,
+            generation: self.staged.generation,
+        }
     }
 
     /// The grain this turn runs for.

@@ -690,6 +690,14 @@ impl Host {
             .map_or(Some(Epoch::ZERO), |remote| remote.epoch(grain))
     }
 
+    /// The placement generation `grain` activates under ([`Remote::generation`]); 0 on a
+    /// host without a remote.
+    pub(crate) fn generation(&self, grain: &GrainId) -> u64 {
+        self.remote
+            .as_ref()
+            .map_or(0, |remote| remote.generation(grain))
+    }
+
     /// The calls queued for each activation since the last time this ran, as pairs of the
     /// grain's shard hash and its call count, and reset them; the node's load, which the
     /// leader balances by (issue #122). Grains without calls are left out, and so are
