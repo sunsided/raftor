@@ -343,7 +343,7 @@ impl<C: ReplicaConfig> Groups<C> {
     /// replica that does not answer counts as holding one.
     async fn majority_empty(&self, group: u64, replicas: &BTreeSet<u64>) -> bool {
         let others = replicas.iter().filter(|&&node| node != self.node);
-        let probes = others.map(|&node| self.transport.call(node, group, GroupRequest::Probe));
+        let probes = others.map(|&node| self.ask(node, group, GroupRequest::Probe));
         let answers = futures_util::future::join_all(probes).await;
         let empty = answers
             .into_iter()
@@ -354,11 +354,24 @@ impl<C: ReplicaConfig> Groups<C> {
         empty.saturating_mul(2) > replicas.len()
     }
 
+    /// Send `request` for `group` to replica `node`, and wait for its reply for up to one
+    /// election timeout: a replica that is silent must not hold up the others' answers.
+    async fn ask(&self, node: u64, group: u64, request: GroupRequest) -> io::Result<GroupReply> {
+        let wait = Duration::from_millis(self.config.election_timeout_max);
+        tokio::select! {
+            reply = self.transport.call(node, group, request) => reply,
+            () = C::sleep(wait) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("replica {node} did not answer within {wait:?}"),
+            )),
+        }
+    }
+
     /// Ask every other replica of `group` to campaign, so that a caught-up one leads and
     /// brings this node's log up to date.
     async fn ask_for_help(&self, group: u64, replicas: &BTreeSet<u64>) {
         let others = replicas.iter().filter(|&&node| node != self.node);
-        let asks = others.map(|&node| self.transport.call(node, group, GroupRequest::Campaign));
+        let asks = others.map(|&node| self.ask(node, group, GroupRequest::Campaign));
         let _ = futures_util::future::join_all(asks).await;
     }
 
@@ -380,9 +393,16 @@ impl<C: ReplicaConfig> Groups<C> {
 /// log is behind to lead through a Helper.
 pub const DEFAULT_LIMIT: Duration = Duration::from_secs(10);
 
-/// `config` with what every group needs: elections, heartbeats and leader restore off.
+/// The most entries one append carries: each holds a whole record, and an append must fit
+/// in one frame of the transport.
+const MAX_PAYLOAD_ENTRIES: u64 = 64;
+
+/// `config` with what every group needs: elections, heartbeats and leader restore off, and
+/// appends of at most [`MAX_PAYLOAD_ENTRIES`].
 fn group_config(config: openraft::Config) -> io::Result<openraft::Config> {
+    let max_payload_entries = config.max_payload_entries.min(MAX_PAYLOAD_ENTRIES);
     openraft::Config {
+        max_payload_entries,
         enable_elect: false,
         enable_heartbeat: false,
         // A returning old owner must not campaign on its own.

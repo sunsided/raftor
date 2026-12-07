@@ -22,6 +22,7 @@
 pub mod formation;
 pub mod grains;
 pub mod network;
+pub mod replicas;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

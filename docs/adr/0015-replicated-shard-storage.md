@@ -123,3 +123,7 @@ with no reload from external storage. That makes failover warm.
   - A group's snapshot holds every record of its shard and travels in one frame, so a
     replicated shard's records must fit in 16 MiB. A larger shard fails to catch up a
     replica that needs a snapshot.
+- 2026-12-07: Two bounds found in review (issue #130). An append carries at most 64
+  entries, since each holds a whole record and the append travels in one frame. The
+  owner waits at most one election timeout for each replica's answer to a probe or a
+  campaign request, so a silent replica cannot use up the owner's whole time limit.
