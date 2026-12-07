@@ -21,6 +21,7 @@ pub use crate::network::raft::Dial;
 pub use crate::network::raft::RaftConnection;
 pub use crate::network::raft::RaftNetwork;
 pub use crate::network::tcp::AddressBook;
+pub use crate::network::tcp::Listener;
 pub use crate::network::tcp::TcpNetwork;
 
 mod raft;

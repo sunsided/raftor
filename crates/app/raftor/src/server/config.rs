@@ -13,10 +13,12 @@ use raftor_transport::security::TlsFiles;
 pub struct ServerConfig {
     /// Holds the node id and the Raft log; kept across restarts.
     pub data_dir: PathBuf,
-    /// Where the node listens (`host:port`), for grain and cluster traffic alike.
+    /// Where the node listens (`host:port`, or `unix:<path>` for a Unix domain socket on
+    /// Unix), for grain and cluster traffic alike.
     pub listen: String,
-    /// Where the other nodes reach it (`host:port`). The host part is the name its TLS
-    /// certificate must carry, and the address lands in the Raft membership.
+    /// Where the other nodes reach it (`host:port` or `unix:<path>`). The host part is the
+    /// name its TLS certificate must carry (`localhost` for a Unix socket), and the address
+    /// lands in the Raft membership.
     pub advertise: String,
     /// Where the node listens for cluster traffic, when apart from grain calls (ADR 0009);
     /// `None` serves both on [`ServerConfig::listen`].
@@ -113,16 +115,17 @@ impl ServerConfig {
 
     /// This configuration with port 0 in an advertised address replaced by the port its
     /// listener got: `grain` for [`ServerConfig::advertise`], `cluster` for
-    /// [`ServerConfig::cluster_advertise`]. Lets a node listen on any free port.
+    /// [`ServerConfig::cluster_advertise`]; `None` for a Unix socket, which has no port.
+    /// Lets a node listen on any free port.
     #[must_use]
-    pub(crate) fn with_bound_ports(&self, grain: u16, cluster: Option<u16>) -> Self {
+    pub(crate) fn with_bound_ports(&self, grain: Option<u16>, cluster: Option<u16>) -> Self {
         let bind = |address: &str, port: Option<u16>| match (address.strip_suffix(":0"), port) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             _ => address.to_owned(),
         };
 
         Self {
-            advertise: bind(&self.advertise, Some(grain)),
+            advertise: bind(&self.advertise, grain),
             cluster_advertise: self
                 .cluster_advertise
                 .as_deref()
@@ -241,12 +244,12 @@ mod tests {
             ("RAFTOR_CLUSTER_LISTEN", "0.0.0.0:0"),
             ("RAFTOR_CLUSTER_ADVERTISE", "h:0"),
         ];
-        let c = config(&vars).unwrap().with_bound_ports(7, Some(8));
+        let c = config(&vars).unwrap().with_bound_ports(Some(7), Some(8));
         assert_eq!(
             (c.advertise.as_str(), c.membership_address()),
             ("h:7", "h:8")
         );
-        assert_eq!(c.with_bound_ports(9, Some(9)).advertise, "h:7");
+        assert_eq!(c.with_bound_ports(Some(9), Some(9)).advertise, "h:7");
     }
 
     /// A cluster port of its own goes into the membership, advertised as listened by

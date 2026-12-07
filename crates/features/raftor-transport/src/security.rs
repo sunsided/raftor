@@ -238,9 +238,18 @@ impl PeerIdentity {
     }
 }
 
-/// The host part of `address`, `host:port` or `[v6]:port`.
+/// The TLS name of a node at a Unix socket address (`unix:<path>`), whose path names no
+/// host (ADR 0009).
+pub const UNIX_SOCKET_HOST: &str = "localhost";
+
+/// The host part of `address`, `host:port` or `[v6]:port`; [`UNIX_SOCKET_HOST`] for a
+/// Unix socket address, `unix:<path>`.
 #[must_use]
 pub fn host_of(address: &str) -> &str {
+    if address.starts_with("unix:") {
+        return UNIX_SOCKET_HOST;
+    }
+
     let host = address
         .rsplit_once(':')
         .map_or(address, |(host, _port)| host);

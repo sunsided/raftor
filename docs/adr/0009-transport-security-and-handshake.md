@@ -168,3 +168,19 @@ reject mismatches.
   - Each node needs a certificate with its own name. A wildcard or a shared certificate
     lets every holder speak for every node it covers, as before this amendment.
   - `mesh` and `insecure_dev` prove no identity, so they skip the check.
+- 2026-12-07: Unix domain sockets (issue #102).
+  - Wherever an address takes `host:port`, it also takes `unix:<path>`: listen and
+    advertise settings, the address book, Raft membership entries and seeds. Nodes on one
+    host can then run without a TCP port each. Unix platforms only; elsewhere such an
+    address fails with `Unsupported`.
+  - The same `Security` mode and handshake protect a socket connection. Under `tls`, a
+    `unix:` address has the TLS name `localhost`, since a path names no host: it is the
+    name the dialer checks and the name a peer's certificate must carry (#97). The cost:
+    any cluster certificate for `localhost` proves any node with a `unix:` address. A
+    socket is reachable only from its host, so this is weaker than #97 only among local
+    processes.
+  - Under `mesh` and `insecure_dev`, the socket's file permissions guard it. Raftor sets no
+    mode: the process umask and the directory's permissions decide.
+  - Binding replaces a socket file that no listener answers on, left by a node that is
+    gone; it refuses a live socket or a path that is not a socket. Dropping the listener
+    removes the file.

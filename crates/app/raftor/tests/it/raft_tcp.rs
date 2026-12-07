@@ -21,6 +21,7 @@ use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
 use raftor::ControlView;
+use raftor::Listener;
 use raftor::Node;
 use raftor::NodeId;
 use raftor::RaftNetwork;
@@ -124,6 +125,12 @@ async fn raft(id: u64, network: &TcpNetwork, disk: &Scratch) -> Control {
 async fn start(id: u64, security: &Security) -> Member {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("{NAME}:{}", listener.local_addr().unwrap().port());
+    start_at(id, security, listener.into(), address).await
+}
+
+/// Start node `id` serving `listener`, which others reach at `address`, as [`start`]
+/// does.
+async fn start_at(id: u64, security: &Security, listener: Listener, address: String) -> Member {
     let slot = Arc::new(OnceLock::new());
     let network = TcpNetwork::new(
         security.clone(),
@@ -188,11 +195,17 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 /// Nodes 1 to 3, members of one cluster with three voters; returns once each applied the
 /// joins.
 async fn cluster(security: &Security) -> [Member; 3] {
-    let members = [
+    form([
         start(1, security).await,
         start(2, security).await,
         start(3, security).await,
-    ];
+    ])
+    .await
+}
+
+/// Make nodes 1 to 3, `members`, one cluster with three voters; returns once each
+/// applied the joins.
+async fn form(members: [Member; 3]) -> [Member; 3] {
     let seed = members[0].address.clone();
     for member in &members {
         join(member, &seed).await;
@@ -257,6 +270,37 @@ async fn the_control_plane_runs_over_tcp() {
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+}
+
+/// Three nodes on Unix sockets form a cluster and call grains, with no TCP port (issue
+/// #102). Under mutual TLS, each dials a socket under the name `localhost` (ADR 0009).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn three_nodes_run_over_unix_sockets() {
+    let (_files, security) = tls();
+    let dir = tempfile::tempdir().unwrap();
+    let mut started = Vec::new();
+    for id in 1..=3 {
+        let path = dir.path().join(format!("node-{id}.sock"));
+        let address = format!("unix:{}", path.display());
+        let listener = Listener::bind(&address).await.unwrap();
+        started.push(start_at(id, &security, listener, address).await);
+    }
+    let Ok(members) = <[Member; 3]>::try_from(started) else {
+        unreachable!("three nodes started")
+    };
+    let members = form(members).await;
+
+    let account: AccountRef = members[2].node.get(9);
+    assert_eq!(account.deposit(5).await, Ok(5));
+    let account: AccountRef = members[1].node.get(9);
+    assert_eq!(account.balance().await, Ok(5));
+    let counts: Vec<usize> = members.iter().map(|m| m.node.activation_count()).collect();
+    assert_eq!(
+        counts,
+        [1, 0, 0],
+        "node 1 owns every shard after the bootstrap"
+    );
 }
 
 /// A node outside the cluster learns the Cluster Id, but its vote request is refused: a

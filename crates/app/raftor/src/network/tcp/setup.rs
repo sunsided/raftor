@@ -11,7 +11,6 @@ use raftor_domain::CallError;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Response;
 use raftor_rt::Runtime as _;
-use raftor_rt::net::TcpStream;
 use raftor_telemetry::W3cContext;
 use raftor_transport::Handler;
 use raftor_transport::TrafficKind;
@@ -58,8 +57,7 @@ impl Shared {
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
 
-        let stream = TcpStream::connect(address).await?;
-        stream.set_nodelay(true)?;
+        let stream = super::socket::connect(address).await?;
         let mut stream = self.security.connect(stream, host_of(address)).await?;
         let theirs = raftor_transport::initiate(&mut stream, &local.hello(kind))
             .await
@@ -89,7 +87,7 @@ impl Shared {
     /// the connection ends or `closed` says that the listener stopped.
     pub(super) async fn connection(
         self: Arc<Self>,
-        stream: TcpStream,
+        stream: Box<dyn Stream>,
         mut closed: watch::Receiver<()>,
         only: Option<TrafficKind>,
     ) {
@@ -123,12 +121,15 @@ impl Shared {
     /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
     /// the peer asks for a kind this port does not serve, or for cluster traffic while the
     /// control plane is not served here.
-    async fn accept(&self, stream: TcpStream, only: Option<TrafficKind>) -> io::Result<Accepted> {
+    async fn accept(
+        &self,
+        stream: Box<dyn Stream>,
+        only: Option<TrafficKind>,
+    ) -> io::Result<Accepted> {
         let local = self
             .local
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
-        stream.set_nodelay(true)?;
         let (mut stream, identity) = self.security.accept(stream).await?;
         // The answer names the kind the peer asked for; the grain kind here is a default.
         let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
