@@ -110,6 +110,10 @@ const APPLY_LIMIT: Duration = Duration::from_secs(60);
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long [`Server::stop`] moves placed grains to their owners before the handoff,
+/// which then has its own [`LEAVE_LIMIT`].
+const EVACUATE_LIMIT: Duration = Duration::from_secs(30);
+
 openraft::declare_raft_types!(
     /// The control plane's Raft types in a server: commands on tokio, nodes by address.
     pub TypeConfig:
@@ -404,7 +408,7 @@ impl Server {
     /// Raft does not shut down.
     pub async fn stop(self) -> Result<bool, ServerError> {
         // While this node is still active, so each grain moves without a wait (issue #171).
-        let moved = self.node.evacuate(LEAVE_LIMIT).await;
+        let moved = self.node.evacuate(EVACUATE_LIMIT).await;
         tracing::info!(moved, "moved placed grains to their owners");
         let left = raftor_membership::leave(
             self.id,
