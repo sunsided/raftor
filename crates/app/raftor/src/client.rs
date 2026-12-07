@@ -223,10 +223,26 @@ impl Reach {
         }
     }
 
-    /// Send `call` to the gateway in use, and its reply back.
+    /// Send `call` to the gateway in use, and its reply back, within the call's timeout.
+    /// A connection that fails or does not answer in time is forgotten, so a gateway that
+    /// hangs after the hello does not keep the calls that follow.
     async fn deliver(&self, call: ClientCall) -> Result<Vec<u8>, CallError> {
-        let connection = self.connection().await?;
-        let reply = connection.exchange(call).await;
+        let timeout = call.timeout;
+        let deadline = self.runtime.read().checked_add(timeout);
+        let left = || {
+            deadline.map_or(timeout, |deadline| {
+                deadline.saturating_duration_since(self.runtime.read())
+            })
+        };
+        let connection = tokio::select! {
+            connection = self.connection() => connection?,
+            () = self.runtime.sleep(left()) => return Err(CallError::Timeout),
+        };
+
+        let reply = tokio::select! {
+            reply = connection.exchange(call) => reply,
+            () = self.runtime.sleep(left()) => Err(CallError::Timeout),
+        };
         if reply.is_err() {
             self.forget(&connection).await;
         }
@@ -269,10 +285,7 @@ impl Remote for Gateways {
                 args: call.args,
                 timeout,
             };
-            tokio::select! {
-                reply = reach.deliver(call) => reply,
-                () = reach.runtime.sleep(timeout) => Err(CallError::Timeout),
-            }
+            reach.deliver(call).await
         })
     }
 }

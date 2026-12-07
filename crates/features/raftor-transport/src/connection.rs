@@ -290,15 +290,31 @@ async fn call_pipelined<E: Exchange>(
         }
         waiting.calls.insert(id, answer);
     }
+    let _waiting = Waits { shared, id };
 
     let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
     if let Err(error) = written {
-        lock(&shared.pending).calls.remove(&id);
         tracing::debug!(%error, "sending a call failed");
         return Err(CallError::Unavailable);
     }
 
     answered.await.map_err(|_| CallError::Unavailable)
+}
+
+/// A call waiting for its answer on a pipelined connection. Dropping it, once the answer
+/// came, or the write failed, or the caller stopped waiting, removes the call's entry, so
+/// a call whose answer never comes does not stay for the life of the connection.
+struct Waits<'a, E: Exchange> {
+    /// The connection the call was sent on.
+    shared: &'a Shared<E>,
+    /// The call's id.
+    id: u64,
+}
+
+impl<E: Exchange> Drop for Waits<'_, E> {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).calls.remove(&self.id);
+    }
 }
 
 /// Open a stream on `streams`, send `call` on it, close its sending side, and read the
@@ -474,4 +490,48 @@ async fn answer<E: Exchange, S: AsyncWrite>(
         tracing::debug!(%error, "writing an answer failed");
     }
     drop(slot);
+}
+
+#[cfg(test)]
+mod tests {
+    //! The bookkeeping of calls in flight.
+
+    use std::time::Duration;
+
+    use raftor_domain::GrainId;
+    use raftor_domain::GrainKey;
+    use raftor_domain::GrainTypeId;
+    use raftor_domain::InterfaceId;
+    use raftor_domain::MethodId;
+    use raftor_rt::TokioRuntime;
+
+    use super::*;
+    use crate::gateway::ClientCall;
+    use crate::gateway::Gateway;
+
+    /// A call whose caller stops waiting leaves no entry behind, though no answer came.
+    #[tokio::test]
+    async fn a_call_given_up_leaves_nothing() {
+        let runtime = TokioRuntime::new();
+        let (ours, _silent) = tokio::io::duplex(1 << 16);
+        let client = Client::<Gateway>::new(ours, &runtime);
+        let Inner::Pipelined(shared) = &client.inner else {
+            unreachable!("a client of one stream pipelines");
+        };
+
+        let call = ClientCall {
+            grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
+            interface: InterfaceId(1),
+            version: 1,
+            method: MethodId(1),
+            args: Vec::new(),
+            timeout: Duration::from_secs(1),
+        };
+        tokio::select! {
+            _ = client.exchange(call) => unreachable!("nobody answers"),
+            () = runtime.sleep(Duration::from_millis(20)) => {}
+        }
+
+        assert!(lock(&shared.pending).calls.is_empty());
+    }
 }
