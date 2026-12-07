@@ -118,8 +118,11 @@ application error from an infrastructure error.
     new as its owner: for every interface the owner stated, the target stated it too and
     accepts every version the owner accepts. While the newest node owns the most shards,
     none flow back to older nodes; those balance among themselves, and the newest node
-    spreads its shards once the others run its build. Shards flow toward the new build. The crash path and leaving
-    moves fall back to any node, because the shard must go somewhere.
+    spreads its shards once the others run its build. Shards flow toward the new build.
+    A node that has not stated every interface yet, such as one that just joined, is no
+    target. An owner that stated nothing, as on a build before issue #123, may move its
+    shards to any node. The crash path and leaving moves fall back to any node, because
+    the shard must go somewhere.
   - The procedure:
     1. Ship version N+1 with `min_version = N`, as a build that keeps N's methods.
     2. Replace nodes one at a time. Shards move to the new nodes, which serve callers of

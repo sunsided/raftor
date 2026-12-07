@@ -509,6 +509,19 @@ mod tests {
         );
     }
 
+    /// A node that joined but has stated nothing yet is no target for a stating owner.
+    #[test]
+    fn a_silent_node_is_no_target() {
+        let mut log = founded(&[2]);
+        log.apply(Command::Serve {
+            node: NodeId(1),
+            interface: InterfaceId(7),
+            versions: Versions { min: 1, max: 1 },
+        });
+
+        assert_eq!(log.next(&BTreeMap::new()), None);
+    }
+
     /// A node that has not stated an interface its owner serves yet is no target.
     #[test]
     fn an_unstated_interface_is_no_match() {

@@ -288,17 +288,18 @@ impl ControlState {
     /// Whether shards may move from `from` to `to` without leaving callers behind: for
     /// every interface `from` stated, `to` stated one and accepts every version `from`
     /// accepts. So during a rolling upgrade shards flow toward the new build, which still
-    /// accepts the old version, never back (issue #123). A node still stating its
-    /// interfaces one by one is not a target yet. When either stated nothing, as a node on
-    /// a build before issue #123, the move is allowed, as before.
+    /// accepts the old version, never back (issue #123). A node that has not yet stated
+    /// all of them, such as one that just joined, is not a target. When `from` stated
+    /// nothing, as a node on a build before issue #123, any target is allowed, as before.
     #[must_use]
     pub fn at_least_as_new(&self, to: NodeId, from: NodeId) -> bool {
-        let (Some(to), Some(from)) = (self.serves.get(&to), self.serves.get(&from)) else {
+        let Some(from) = self.serves.get(&from) else {
             return true;
         };
+        let to = self.serves.get(&to);
 
         from.iter().all(|(interface, from)| {
-            to.get(interface)
+            to.and_then(|to| to.get(interface))
                 .is_some_and(|to| to.min <= from.min && from.max <= to.max)
         })
     }
