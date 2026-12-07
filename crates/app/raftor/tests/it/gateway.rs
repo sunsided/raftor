@@ -236,6 +236,9 @@ async fn a_silent_connection_is_dropped() {
         .build();
     let account: AccountRef = client.get(5);
     assert_eq!(account.balance().await, Err(CallError::Timeout));
+    // The caller stops waiting at its deadline; the call's own task gives up on the
+    // connection at the same deadline, read a moment later, and forgets it then.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(account.balance().await, Err(CallError::Timeout));
     // The accept loop may count the second connection a moment after the call gave up.
     for _ in 0..50 {
