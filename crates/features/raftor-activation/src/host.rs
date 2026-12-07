@@ -81,6 +81,9 @@ trait ErasedArena: Send + Sync {
     /// How many activations exist.
     fn activation_count(&self) -> usize;
 
+    /// Whether `id` has an activation here, or a migration context waiting for one.
+    fn is_active(&self, id: &GrainId) -> bool;
+
     /// The calls per grain since the last read; see [`Arena::take_calls`].
     fn take_calls(&self) -> Vec<(u64, u64)>;
 
@@ -170,6 +173,10 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn movable(&self) -> bool {
         !G::IMMOVABLE
+    }
+
+    fn is_active(&self, id: &GrainId) -> bool {
+        Arena::is_active(self, id)
     }
 
     fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>> {
@@ -478,6 +485,26 @@ impl Host {
         self.by_grain_type
             .get(&grain.type_id)
             .is_some_and(|arena| arena.movable())
+    }
+
+    /// Whether `grain` has an activation here, or a migration context waiting for one;
+    /// `false` for a type not registered here.
+    #[must_use]
+    pub fn is_active(&self, grain: &GrainId) -> bool {
+        self.by_grain_type
+            .get(&grain.type_id)
+            .is_some_and(|arena| arena.is_active(grain))
+    }
+
+    /// Tell the [`Remote`], if any, that the activations of `grains` went for being idle
+    /// ([`Remote::idle`]), each on a task of its own on `runtime`.
+    pub(crate) fn report_idle(&self, grains: &[GrainId], runtime: &RuntimeRef) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        for grain in grains {
+            runtime.spawn(remote.idle(grain));
+        }
     }
 
     /// Stop the activation of `grain`, placed under `generation`, for a migration (issue

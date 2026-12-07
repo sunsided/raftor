@@ -210,6 +210,80 @@ impl Inbound {
         })
     }
 
+    /// As Shard Owner, forget where `request`'s grain runs, as the node it was placed on
+    /// reports it idle ([`Op::Idle`]), and answer [`MIGRATED`] or [`REFUSED`].
+    ///
+    /// The owner holds calls to the grain as for a move, and asks the reporting node to
+    /// give the placement up ([`Op::Forget`]). If it does, the entry goes, and the next
+    /// call places the grain anew. If it refuses, because the grain runs there again, the
+    /// placement stays as it was. Without an answer, the grain stays placed there under a
+    /// new generation, which that node accepts again. A report about another placement
+    /// than the directory's current one is refused.
+    pub fn idle(&self, request: &Request) -> BoxFuture<'static, Response> {
+        let (this, request) = (self.clone(), request.clone());
+
+        Box::pin(async move {
+            let route = match this.route_of(&request).await {
+                Ok(route) if route.owner == this.local => route,
+                Ok(_) => return this.stale(),
+                Err(refusal) => return refusal,
+            };
+
+            Response::Reply(vec![this.retire(&request, route).await])
+        })
+    }
+
+    /// [`Inbound::idle`] of `request`'s grain under `route`.
+    async fn retire(&self, request: &Request, route: Route) -> u8 {
+        let placements = &self.router.placements;
+        let Some(moving) = placements.begin_move(&request.call.grain, route) else {
+            return REFUSED;
+        };
+        if moving.source() != (request.from, request.generation) {
+            moving.cancel();
+            return REFUSED;
+        }
+
+        let (source, placed_as) = moving.source();
+        let answer = self.exchange(source, request, route, Op::Forget, placed_as, Vec::new());
+        match answer.await.as_deref() {
+            Some([MIGRATED, ..]) => {
+                moving.forget();
+                MIGRATED
+            }
+            Some(_) => {
+                moving.cancel();
+                REFUSED
+            }
+            // Dropping the move places the grain where it ran, under a new generation.
+            None => REFUSED,
+        }
+    }
+
+    /// As the node `request`'s grain was placed on, give that placement up if `active`
+    /// finds no activation of it here ([`Op::Forget`]).
+    ///
+    /// # Errors
+    ///
+    /// The answer to send instead, as for [`Inbound::admit`].
+    pub fn forget(
+        &self,
+        request: &Request,
+        active: impl FnOnce() -> bool + Send + 'static,
+    ) -> BoxFuture<'static, Result<bool, Response>> {
+        let (this, request) = (self.clone(), request.clone());
+
+        Box::pin(async move {
+            let route = this.route_of(&request).await?;
+            let grain = &request.call.grain;
+
+            Ok(this
+                .router
+                .placements
+                .forget(grain, route, request.generation, active))
+        })
+    }
+
     /// As Shard Owner, move the activation of `request`'s grain to node `to`
     /// ([`Op::Migrate`]), and answer [`MIGRATED`] or [`REFUSED`].
     ///
@@ -281,6 +355,26 @@ impl Inbound {
         generation: u64,
         context: Vec<u8>,
     ) -> Option<Vec<u8>> {
+        let answer = self
+            .exchange(to, request, route, op, generation, context)
+            .await?;
+
+        match answer.split_first() {
+            Some((&MIGRATED, rest)) => Some(rest.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// [`Inbound::ask`], returning the whole reply; `None` when there was none in time.
+    async fn exchange(
+        &self,
+        to: NodeId,
+        request: &Request,
+        route: Route,
+        op: Op,
+        generation: u64,
+        context: Vec<u8>,
+    ) -> Option<Vec<u8>> {
         let transport = self.transport.as_ref()?.upgrade()?;
         let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
         let mut call = request.call.clone();
@@ -304,10 +398,7 @@ impl Inbound {
             return None;
         };
 
-        match answer.split_first() {
-            Some((&MIGRATED, rest)) => Some(rest.to_vec()),
-            _ => None,
-        }
+        Some(answer)
     }
 
     /// Where this node, owning `grain`'s shard under `route`, runs a call from `from`: here,

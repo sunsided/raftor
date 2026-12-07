@@ -158,6 +158,14 @@ pub(crate) async fn receive(host: &Arc<Host>, inbound: &Inbound, request: Reques
             }
             None
         }),
+        Op::Idle => return inbound.idle(&request).await,
+        Op::Forget => {
+            let (host, grain) = (Arc::clone(host), grain.clone());
+            inbound
+                .forget(&request, move || host.is_active(&grain))
+                .await
+                .map(|forgot| Some(vec![if forgot { MIGRATED } else { REFUSED }]))
+        }
         Op::Migrate { .. } | Op::Release | Op::Adopt if !movable => Ok(Some(vec![REFUSED])),
         Op::Migrate { to } => return inbound.migrate(&request, to).await,
         Op::Release => match inbound.release(&request).await {

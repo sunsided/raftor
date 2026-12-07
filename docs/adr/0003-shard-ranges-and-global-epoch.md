@@ -114,3 +114,19 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   counts only its own directory, so the spread is even per owner, not across the cluster,
   and a deactivated grain counts until its entry is pruned. Everything else is as for
   `prefer_local`: the directory, the waits, the grants and migration.
+- 2026-12-07: Forgetting idle placements (issue #141). When a placed activation goes for
+  being idle, its host reports it to the owner (`Op::Idle`), at most once. The owner holds
+  calls to the grain as for a move, and asks the host to give the placement up
+  (`Op::Forget`). The host refuses when an activation of the grain runs there again;
+  otherwise it raises its floor to the placement's generation and drops the grant, and
+  the owner drops the directory entry. Without an answer, the owner keeps the grain where
+  it ran under a new generation, as for a failed move. Consequences:
+  - The next call places the grain anew, so a `prefer_local` grain follows its next
+    caller after it went idle.
+  - The lost-call window of a move applies: a call admitted on the host just before it
+    gave the placement up fails with `Unavailable`.
+  - The host keeps one floor per grain it gave up until the shard's Epoch changes. Floors
+    do not expire by time, because a late granted request, such as a one-way message,
+    has no time bound.
+  - An owner that does not know the two ops fails to decode them; the report is lost and
+    the entry stays, as before.

@@ -19,10 +19,16 @@
 //! table change), not at the next call.
 //!
 //! Grants and directory entries that a new Epoch voided are dropped at the next table
-//! change, and so are the sightings of shards this node no longer owns. shortcut: valid
-//! ones stay for as long as their Epoch, also after the activation
-//! deactivated, so both grow with the grains placed per shard Epoch. Removing them on
-//! deactivation needs the host to tell the owner (issue #141).
+//! change, and so are the sightings of shards this node no longer owns. When a placed
+//! activation goes for being idle, its host tells the owner ([`Op::Idle`]); the owner
+//! holds calls to the grain as for a move, asks the host to give the placement up
+//! ([`Op::Forget`]), and drops the entry once it did. The host refuses while an
+//! activation of the grain runs there. shortcut: the host keeps a floor per grain it gave
+//! up until the shard's Epoch changes, because a late granted request has no time bound
+//! (issue #141).
+//!
+//! [`Op::Idle`]: raftor_domain::remote::Op::Idle
+//! [`Op::Forget`]: raftor_domain::remote::Op::Forget
 //!
 //! [`Response::Placed`]: raftor_domain::remote::Response::Placed
 //! [`Command::Renew`]: raftor_domain::control::Command::Renew
@@ -132,6 +138,25 @@ impl Move<'_> {
     pub(crate) fn finish(mut self, node: NodeId, generation: u64) {
         self.placements
             .finish_move(&self.grain, self.route, node, generation);
+        self.done = true;
+    }
+
+    /// End the move with the grain placed nowhere, as its source gave the placement up:
+    /// the calls that waited place it anew.
+    pub(crate) fn forget(mut self) {
+        let mut book = self.placements.lock();
+        book.directory.remove(&self.grain);
+        if self.source == self.route.owner {
+            book.grants.remove(&self.grain);
+        }
+        book.moving.remove(&self.grain);
+        self.done = true;
+    }
+
+    /// End the move with the grain where it ran, under the same generation, as its source
+    /// refused to give it up and so still holds that placement.
+    pub(crate) fn cancel(mut self) {
+        self.placements.lock().moving.remove(&self.grain);
         self.done = true;
     }
 }
@@ -301,6 +326,62 @@ impl Placements {
 
         book.grants.remove(grain);
         true
+    }
+
+    /// The route and generation of this node's grant of `grain`, if it holds one.
+    pub(crate) fn held(&self, grain: &GrainId) -> Option<(Route, u64)> {
+        self.lock().grants.get(grain).copied()
+    }
+
+    /// Give up the grant of `grain` placed under `route` and `generation`, as the owner
+    /// asks after an idle report, unless `active` finds an activation of it here: from
+    /// then on a granted request of that generation or an older one is refused. Returns
+    /// whether it was given up; `false` too when this node holds another grant.
+    ///
+    /// `active` runs without the book's lock. A granted request that arrives while it
+    /// runs is refused as stale, and its sender retries through the owner.
+    pub(crate) fn forget(
+        &self,
+        grain: &GrainId,
+        route: Route,
+        generation: u64,
+        active: impl FnOnce() -> bool,
+    ) -> bool {
+        let prior = {
+            let mut book = self.lock();
+            let held = book.grants.get(grain).copied();
+            if held.is_some_and(|(held, held_generation)| {
+                held.epoch != route.epoch || held_generation != generation
+            }) {
+                return false;
+            }
+
+            let prior = book.floors.get(grain).copied();
+            let floor = prior
+                .filter(|(epoch, _)| *epoch == route.epoch)
+                .map_or(generation, |(_, floor)| floor.max(generation));
+            book.floors.insert(grain.clone(), (route.epoch, floor));
+            book.grants.remove(grain);
+            (prior, held, floor)
+        };
+
+        if !active() {
+            return true;
+        }
+
+        let (prior, held, floor) = prior;
+        let mut book = self.lock();
+        if book.floors.get(grain) == Some(&(route.epoch, floor)) {
+            match prior {
+                Some(prior) => book.floors.insert(grain.clone(), prior),
+                None => book.floors.remove(grain),
+            };
+        }
+        if let Some(held) = held {
+            book.grants.entry(grain.clone()).or_insert(held);
+        }
+
+        false
     }
 
     /// Start moving the activation of `grain`, whose shard this node owns under `route`
@@ -777,6 +858,61 @@ mod tests {
         };
         assert!(placements.claim_at(&other, route, &state, later));
         assert_eq!(placements.lock().directory[&other].0, NodeId(1));
+    }
+
+    /// A host that gave a placement up refuses a late granted request of it; one that
+    /// finds the grain active again keeps it; one asked about another placement refuses.
+    #[test]
+    fn forgetting_a_placement_refuses_it_later() {
+        let state = cluster(&[]);
+        let accept = |placements: &Placements, generation| {
+            placements.accept(&grain(), route(&state), generation, 0, &state, NodeId(2))
+        };
+
+        let forgot = placements(Placement::PreferLocal, None);
+        assert!(accept(&forgot, 3));
+        assert!(forgot.forget(&grain(), route(&state), 3, || false));
+        assert_eq!(forgot.held(&grain()), None);
+        assert!(!accept(&forgot, 3), "a late granted request");
+        assert!(accept(&forgot, 4), "a newer placement");
+
+        let busy = placements(Placement::PreferLocal, None);
+        assert!(accept(&busy, 3));
+        assert!(!busy.forget(&grain(), route(&state), 3, || true));
+        assert_eq!(
+            busy.held(&grain()).map(|(_, generation)| generation),
+            Some(3)
+        );
+        assert!(accept(&busy, 3), "the placement stays");
+
+        let other = placements(Placement::PreferLocal, None);
+        assert!(accept(&other, 5));
+        assert!(!other.forget(&grain(), route(&state), 3, || false));
+        assert!(accept(&other, 5), "the newer grant stays");
+    }
+
+    /// While the owner retires an idle grain, calls to it wait; once it forgot the
+    /// placement, the next call places the grain anew, and a refused retire keeps it.
+    #[test]
+    fn a_retired_placement_is_placed_anew() {
+        let placements = placements(Placement::PreferLocal, None);
+        let state = cluster(&[]);
+        let start = TokioRuntime::new().read();
+        placements.note(&state, NodeId(1), start);
+        let later = start.checked_add(WAIT).unwrap();
+        let decide = |from| placements.decide(&grain(), route(&state), NodeId(from), &state, later);
+        assert_eq!(decide(2), Decision::There(NodeId(2), 1));
+
+        let refused = placements.begin_move(&grain(), route(&state)).unwrap();
+        assert_eq!(decide(3), Decision::Wait(MOVE_POLL));
+        refused.cancel();
+        assert_eq!(decide(3), Decision::There(NodeId(2), 1), "same generation");
+
+        let retired = placements.begin_move(&grain(), route(&state)).unwrap();
+        assert_eq!(retired.source(), (NodeId(2), 1));
+        assert_eq!(decide(3), Decision::Wait(MOVE_POLL));
+        retired.forget();
+        assert_eq!(decide(3), Decision::There(NodeId(3), 2), "placed anew");
     }
 
     /// A restarted owner places nothing until the control state lists its incarnation.

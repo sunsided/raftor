@@ -189,6 +189,32 @@ async fn least_loaded_grains_spread_over_the_nodes() {
     assert_eq!(activations(&nodes), [2, 2, 2]);
 }
 
+/// A placed grain that goes for being idle is forgotten by its owner, so its next call
+/// places it anew, near the new caller (issue #141).
+#[tokio::test(start_paused = true)]
+async fn an_idle_placed_grain_is_placed_anew() {
+    let (_routes, nodes) = trio();
+    assert_eq!(hit(&nodes[1]).await, 1);
+    assert_eq!(activations(&nodes), [0, 1, 0]);
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(activations(&nodes), [0, 0, 0], "it went for being idle");
+    assert_eq!(hit(&nodes[2]).await, 1, "a new activation");
+    assert_eq!(activations(&nodes), [0, 0, 1], "placed near its new caller");
+}
+
+/// An idle grain on the owner itself is forgotten too.
+#[tokio::test(start_paused = true)]
+async fn an_idle_grain_on_its_owner_is_placed_anew() {
+    let (_routes, nodes) = trio();
+    assert_eq!(hit(&nodes[0]).await, 1);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(activations(&nodes), [0, 0, 0], "it went for being idle");
+
+    assert_eq!(hit(&nodes[2]).await, 1);
+    assert_eq!(activations(&nodes), [0, 0, 1]);
+}
+
 /// The owner's own first call places the grain on the owner, and others then reach it there.
 #[tokio::test(start_paused = true)]
 async fn the_owner_calling_first_keeps_it() {
