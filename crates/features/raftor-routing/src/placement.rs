@@ -16,7 +16,9 @@
 //! drift, a node that missed the change has fenced itself by then.
 //!
 //! Each wait starts when this node applied the change ([`Placements::observe`], on every
-//! table change), not at the next call.
+//! table change), not at the next call. For a shard handed to this node, it starts when
+//! this node first saw the shard moving here: from then on every node refuses the shard's
+//! grants, so with a drain period at least the wait, the new owner places at once.
 //!
 //! Grants and directory entries that a new Epoch voided are dropped at the next table
 //! change, and so are the sightings of shards this node no longer owns. When a placed
@@ -97,6 +99,12 @@ struct Book {
     next_generation: u64,
     /// For each shard, by first hash, the Epoch this node last saw and when it first did.
     seen: HashMap<u64, (Epoch, Instant)>,
+    /// For each shard moving to this node, by first hash, the Epoch it moves under and
+    /// when this node first saw it moving here under that Epoch. From then on no grant of
+    /// the shard is valid anywhere, so the wait for the Epoch this node takes it under
+    /// starts then (issue #141). This node may miss table states in between, so a move
+    /// under another Epoch is a new one.
+    incoming: HashMap<u64, (Epoch, Instant)>,
     /// When this node first saw each host of a directory entry not active.
     gone: HashMap<NodeId, Instant>,
 }
@@ -568,12 +576,33 @@ impl Placements {
             .retain(|grain, (_, epoch, _)| current(grain, *epoch));
         self.renewed(&mut book, state, local);
 
-        for shard in state.shards().filter(|shard| shard.owner == local) {
-            let seen = book.seen.entry(shard.first).or_insert((shard.epoch, now));
+        for shard in state.shards() {
+            if shard.owner != local {
+                if shard.moving_to == Some(local) {
+                    let since = book
+                        .incoming
+                        .entry(shard.first)
+                        .or_insert((shard.epoch, now));
+                    if since.0 != shard.epoch {
+                        *since = (shard.epoch, now);
+                    }
+                } else {
+                    book.incoming.remove(&shard.first);
+                }
+                continue;
+            }
+
+            let since = book
+                .incoming
+                .remove(&shard.first)
+                .map_or(now, |(_, since)| since);
+            let seen = book.seen.entry(shard.first).or_insert((shard.epoch, since));
             if seen.0 != shard.epoch {
-                *seen = (shard.epoch, now);
+                *seen = (shard.epoch, since);
             }
         }
+        book.incoming
+            .retain(|first, _| state.shard(*first).is_some());
 
         book.seen.retain(|first, _| {
             state
@@ -913,6 +942,97 @@ mod tests {
         assert_eq!(decide(3), Decision::Wait(MOVE_POLL));
         retired.forget();
         assert_eq!(decide(3), Decision::There(NodeId(3), 2), "placed anew");
+    }
+
+    /// A node handed a shard starts its wait when it first saw the shard moving to it, so
+    /// after a drain as long as the wait it places at once; a shard it took without a
+    /// Handoff waits in full.
+    #[test]
+    fn the_wait_after_a_handoff_starts_when_the_shard_began_moving() {
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let shard = route(&cluster(&[])).shard;
+        let begin = Command::BeginHandoff {
+            shard,
+            to: NodeId(2),
+        };
+        let moving = cluster(std::slice::from_ref(&begin));
+        let handed = cluster(&[begin, Command::CompleteHandoff { shard }]);
+        let assigned = cluster(&[Command::Assign {
+            shard,
+            owner: NodeId(2),
+        }]);
+        let decide = |placements: &Placements, state: &ControlState, now| {
+            placements.decide(&grain(), route(state), NodeId(3), state, now)
+        };
+
+        let handed_off = placements(Placement::PreferLocal, None);
+        handed_off.note(&moving, NodeId(2), at(0));
+        handed_off.note(&handed, NodeId(2), at(5));
+        assert_eq!(
+            decide(&handed_off, &handed, at(5)),
+            Decision::There(NodeId(3), 1)
+        );
+
+        let short = placements(Placement::PreferLocal, None);
+        short.note(&moving, NodeId(2), at(0));
+        short.note(&handed, NodeId(2), at(2));
+        assert_eq!(
+            decide(&short, &handed, at(2)),
+            Decision::Wait(Duration::from_secs(3)),
+            "a short drain leaves the rest of the wait"
+        );
+
+        let taken = placements(Placement::PreferLocal, None);
+        taken.note(&assigned, NodeId(2), at(5));
+        assert_eq!(decide(&taken, &assigned, at(5)), Decision::Wait(WAIT));
+    }
+
+    /// A second move of a shard to this node, under another Epoch, starts its own wait,
+    /// though this node missed the table in which the first one ended.
+    #[test]
+    fn a_later_move_under_another_epoch_waits_anew() {
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let shard = route(&cluster(&[])).shard;
+        let moving = cluster(&[Command::BeginHandoff {
+            shard,
+            to: NodeId(2),
+        }]);
+        let decide = |placements: &Placements, state: &ControlState, now| {
+            placements.decide(&grain(), route(state), NodeId(3), state, now)
+        };
+
+        let again = cluster(&[
+            Command::Assign {
+                shard,
+                owner: NodeId(3),
+            },
+            Command::BeginHandoff {
+                shard,
+                to: NodeId(2),
+            },
+        ]);
+        let again_handed = cluster(&[
+            Command::Assign {
+                shard,
+                owner: NodeId(3),
+            },
+            Command::BeginHandoff {
+                shard,
+                to: NodeId(2),
+            },
+            Command::CompleteHandoff { shard },
+        ]);
+        let missed = placements(Placement::PreferLocal, None);
+        missed.note(&moving, NodeId(2), at(0));
+        missed.note(&again, NodeId(2), at(10));
+        missed.note(&again_handed, NodeId(2), at(12));
+        assert_eq!(
+            decide(&missed, &again_handed, at(12)),
+            Decision::Wait(Duration::from_secs(3)),
+            "a second move under another Epoch, its first unseen end missed, starts anew"
+        );
     }
 
     /// A restarted owner places nothing until the control state lists its incarnation.
