@@ -35,7 +35,7 @@ tracing.workspace = true
 hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
-serde_json = "1.0"
+serde_json.workspace = true
 form_urlencoded = { version = "1.2.3", optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "limits"], optional = true }
 
@@ -54,7 +54,6 @@ sql = ["dep:rusqlite", "dep:form_urlencoded"]
 tempfile.workspace = true
 rcgen.workspace = true
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio"] }
-serde_json = "1.0"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry", "std"] }
 trybuild = "1.0.125"

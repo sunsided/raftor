@@ -13,8 +13,9 @@
 //! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables ([`sql`]) |
 //!
 //! Members, shards and Handoffs are this node's view of the control state, so every node
-//! answers the same once it has applied the same log. Node ids, shard hashes and Epochs are
-//! JSON strings: they exceed 2^53, which a JavaScript number cannot hold exactly.
+//! answers the same once it has applied the same log. Node ids and shard hashes are JSON
+//! strings: they reach past 2^53, which a JavaScript number cannot hold exactly. Epochs are
+//! log indices and stay numbers.
 //!
 //! It is plaintext and unauthenticated: bind it to loopback or a pod-local address. Each
 //! connection carries one request, its header must arrive within [`HEADER_TIMEOUT`], and at
@@ -79,8 +80,8 @@ struct ShardRow {
     last: String,
     /// The node id of its owner.
     owner: String,
-    /// The log index that last assigned it, in decimal.
-    epoch: String,
+    /// The log index that last assigned it.
+    epoch: u64,
     /// The node a Handoff is moving it to, if one is running.
     moving_to: Option<String>,
 }
@@ -105,7 +106,8 @@ struct ActivationRow {
     activations: usize,
 }
 
-/// A listener on `address` and the address it got, or `None` without one.
+/// The listener that `address` names, and the address it bound; `None` when `address` is
+/// `None`.
 ///
 /// # Errors
 ///
@@ -244,7 +246,7 @@ fn shards(state: &ControlState) -> Vec<ShardRow> {
             first: format!("{:#018x}", shard.first),
             last: format!("{:#018x}", shard.last),
             owner: shard.owner.0.to_string(),
-            epoch: shard.epoch.0.to_string(),
+            epoch: shard.epoch.0,
             moving_to: shard.moving_to.map(|node| node.0.to_string()),
         })
         .collect()
