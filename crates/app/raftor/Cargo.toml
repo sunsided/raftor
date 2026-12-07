@@ -66,6 +66,7 @@ trybuild = "1.0.125"
 turmoil.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "testing"] }
 opentelemetry = { workspace = true, features = ["metrics"] }
+lobbyism-server.workspace = true
 
 [[bench]]
 name = "calls"

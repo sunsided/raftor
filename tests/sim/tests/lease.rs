@@ -27,8 +27,15 @@ fn voters(members: &Members) -> usize {
         .values()
         .find_map(|node| {
             let metrics = node.raft().metrics().borrow_watched().clone();
-            (metrics.current_leader == Some(metrics.id))
-                .then(|| metrics.membership_config.membership().voter_ids().count())
+            (metrics.current_leader == Some(metrics.id)).then(|| {
+                let membership = metrics.membership_config.membership();
+                // A joint configuration lists the voters of both; wait until it settles.
+                if membership.get_joint_config().len() == 1 {
+                    membership.voter_ids().count()
+                } else {
+                    0
+                }
+            })
         })
         .unwrap_or(0)
 }

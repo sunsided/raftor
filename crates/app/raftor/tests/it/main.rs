@@ -7,11 +7,14 @@ mod cluster;
 mod codec;
 mod deadline;
 mod deadlock;
+mod fencing;
 mod gate;
 #[cfg(test)]
 mod gateway;
 mod idle;
 mod lease;
+#[cfg(test)]
+mod lobby;
 mod migration;
 mod one_way;
 mod placement;

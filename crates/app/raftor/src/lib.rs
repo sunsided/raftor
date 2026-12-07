@@ -107,6 +107,7 @@ use std::time::Duration;
 
 pub use raftor_activation::Config;
 pub use raftor_activation::ExclusiveContext;
+pub use raftor_activation::FencingToken;
 pub use raftor_activation::GrainKind;
 pub use raftor_activation::Host;
 pub use raftor_activation::MemoryStorage;
