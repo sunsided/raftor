@@ -114,7 +114,7 @@ pub fn parse_node(multiaddr: &str) -> Result<String, ParseError> {
                 .parse()
                 .map_err(|_| error("has an invalid port"))?;
             match (transport, parts.next()) {
-                (Some("tcp"), _) => format!("{host}:{port}"),
+                (Some("tcp"), None) => format!("{host}:{port}"),
                 (Some("udp"), Some("quic-v1")) => format!("{QUIC}{host}:{port}"),
                 _ => return Err(error("names no tcp or udp/…/quic-v1 transport")),
             }
@@ -249,6 +249,9 @@ mod tests {
             "/ip6/10.0.0.1/tcp/9000",
             "/dns//tcp/9000",
             "/dns/node-1/tcp/9000/raftor-shard/0x0",
+            "/dns/node-1/tcp/9000/tls",
+            "/dns/node-1/tcp/9000/quic-v1",
+            "/dns/node-1/udp/9000/quic-v1/tls",
             "/unix/%2",
             "/unix/%zz",
             "/raftor-grain/1/42",
