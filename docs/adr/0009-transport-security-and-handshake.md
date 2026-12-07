@@ -237,8 +237,9 @@ reject mismatches.
   membership and shard table to anyone who can connect. It has no TLS and no
   authentication. Bind it to loopback or to a pod-local address. With the `sql`
   feature, `/api/sql?q=` runs a query on a fresh in-memory SQLite database that holds
-  the same tables. An authorizer allows only reading. `ATTACH`, `PRAGMA`, DDL and
-  writes fail. Value size (1 KiB), query length and result rows are capped. A query
+  the same tables. An authorizer allows only reading and an allow-list of aggregate,
+  string and number functions. `ATTACH`, `PRAGMA`, DDL, writes and every other
+  function, `load_extension` among them, fail. Value size (1 KiB), query length and result rows are capped. A query
   stops after 200 ms on the runtime's clock, and only one runs at a time, so at most
   one runtime worker is blocked, and for less than the shortest election timeout.
   DataFusion,

@@ -207,8 +207,8 @@ fn respond(
 }
 
 /// The result of the query in `query`'s `q` parameter over every table, as JSON, given
-/// [`SQL_TIME`] on `runtime`'s clock; 400 when it is missing or fails, 503 while another
-/// query runs.
+/// [`SQL_TIME`] on `runtime`'s clock; 400 when it is missing, refused or fails, 503 while
+/// another query runs, 500 when the tables cannot be built.
 #[cfg(feature = "sql")]
 fn sql_response(
     query: Option<&str>,
@@ -222,16 +222,10 @@ fn sql_response(
         return plain(StatusCode::BAD_REQUEST, "the query goes in the q parameter");
     };
 
-    let table = |rows: Result<serde_json::Value, serde_json::Error>| rows.unwrap_or_default();
-    let tables = [
-        ("members", table(serde_json::to_value(members(state)))),
-        ("shards", table(serde_json::to_value(shards(state)))),
-        ("handoffs", table(serde_json::to_value(handoffs(state)))),
-        (
-            "activations",
-            table(serde_json::to_value(activations(host))),
-        ),
-    ];
+    let tables = match sql_tables(state, host) {
+        Ok(tables) => tables,
+        Err(error) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
     let Ok(_running) = SQL_RUNNING.try_lock() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "another query is running");
     };
@@ -241,8 +235,27 @@ fn sql_response(
     let expired = move || deadline.is_none_or(|deadline| clock.read() >= deadline);
     match sql::query(&text, &tables, expired) {
         Ok(rows) => json(&rows),
-        Err(error) => plain(StatusCode::BAD_REQUEST, &error),
+        Err(sql::Failure::Query(error)) => plain(StatusCode::BAD_REQUEST, &error),
+        Err(sql::Failure::Server(error)) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
+}
+
+/// The tables SQL sees, named as in [`sql::TABLES`], with the rows the JSON routes serve.
+///
+/// # Errors
+///
+/// When a row does not serialise.
+#[cfg(feature = "sql")]
+fn sql_tables(
+    state: &ControlState,
+    host: &Weak<Host>,
+) -> Result<[(&'static str, serde_json::Value); 4], serde_json::Error> {
+    Ok([
+        ("members", serde_json::to_value(members(state))?),
+        ("shards", serde_json::to_value(shards(state))?),
+        ("handoffs", serde_json::to_value(handoffs(state))?),
+        ("activations", serde_json::to_value(activations(host))?),
+    ])
 }
 
 /// Every member of `state`.
@@ -433,6 +446,37 @@ mod tests {
             ])
         );
         assert_eq!(get("/api/activations").await, serde_json::json!([]));
+    }
+
+    /// The columns SQL creates are the fields the JSON routes write, so neither side can
+    /// gain one alone.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sql_columns_match_the_rows() {
+        let view = view();
+        let state = view.current();
+        let [members, shards, handoffs, _] = sql_tables(&state, &Weak::new()).unwrap();
+        let activations = serde_json::to_value([ActivationRow {
+            grain_type: 1,
+            activations: 1,
+        }])
+        .unwrap();
+        for (name, rows) in [members, shards, handoffs, ("activations", activations)] {
+            let mut keys: Vec<&str> = rows[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let (_, columns) = sql::TABLES
+                .iter()
+                .find(|(table, _)| *table == name)
+                .unwrap();
+            let mut columns = columns.to_vec();
+            columns.sort_unstable();
+            assert_eq!(keys, columns, "{name}");
+        }
     }
 
     /// Only `GET` on a known path is served.
