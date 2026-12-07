@@ -304,6 +304,84 @@ mod routing {
         assert_eq!(transport.sends.lock().unwrap().len(), 2);
     }
 
+    /// An outbound path for node 9 over `view`, where grains of [`grain`]'s type prefer
+    /// their caller's node, sending through `transport`.
+    fn placing_outbound(view: Arc<View>, transport: Arc<Scripted>) -> Outbound {
+        let runtime = Arc::new(SimRuntime::new(1));
+        let types = HashMap::from([(grain().type_id, Placement::PreferLocal)]);
+        let placements = Placements::new(types, Duration::ZERO, None, runtime);
+        Outbound::new(Router::placing(view, placements), NodeId(9), transport)
+    }
+
+    /// The nodes the sends of `transport` went to.
+    fn destinations(transport: &Scripted) -> Vec<u64> {
+        let sends = transport.sends.lock().unwrap();
+        sends.iter().map(|(node, ..)| node.0).collect()
+    }
+
+    /// A caller remembers where the owner placed a grain, and sends its next call there
+    /// directly, with the table version it learned the placement under (issue #141).
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_sends_straight_to_the_placed_node() {
+        let state = founded();
+        let view = Arc::new(View(watch::Sender::new(Arc::new(state.clone()))));
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new(|index| match index {
+                0 => Response::Placed {
+                    node: NodeId(2),
+                    generation: 1,
+                },
+                _ => Response::Reply(b"done".to_vec()),
+            }),
+        });
+        let outbound = placing_outbound(Arc::clone(&view), Arc::clone(&transport));
+
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+        let mut newer = state;
+        newer.apply(3, Command::Join { node: NodeId(3) }).unwrap();
+        view.0.send_replace(Arc::new(newer));
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+
+        assert_eq!(
+            destinations(&transport),
+            [1, 2, 2],
+            "one send for the second call"
+        );
+        let learned_at = transport.sends.lock().unwrap()[2].1;
+        assert_eq!(
+            learned_at, 2,
+            "the table version the placement was learned under"
+        );
+    }
+
+    /// A caller whose remembered node no longer runs the grain asks the owner again, and
+    /// the call runs where the owner placed it now.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_hint_falls_back_to_the_owner() {
+        let view = Arc::new(View(watch::Sender::new(Arc::new(founded()))));
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new(|index| match index {
+                0 => Response::Placed {
+                    node: NodeId(2),
+                    generation: 1,
+                },
+                2 => Response::Stale { table_version: 2 },
+                3 => Response::Placed {
+                    node: NodeId(1),
+                    generation: 2,
+                },
+                _ => Response::Reply(b"done".to_vec()),
+            }),
+        });
+        let outbound = placing_outbound(view, Arc::clone(&transport));
+
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+        assert_eq!(outbound.call(call(None)).await, Ok(b"done".to_vec()));
+        assert_eq!(destinations(&transport), [1, 2, 2, 1, 1]);
+    }
+
     /// An inbound check over `state` for node `local`.
     fn inbound(state: ControlState, local: u64) -> (Inbound, Arc<View>) {
         let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
