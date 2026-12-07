@@ -8,6 +8,8 @@
 //! fails at once with [`CallError::Unavailable`], since a gateway answers only calls.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use raftor_activation::Config;
 use raftor_activation::Grain;
@@ -121,7 +123,8 @@ impl ClientBuilder {
             addresses: self.gateways,
             security: self.security,
             runtime: Arc::clone(&runtime),
-            current: tokio::sync::Mutex::new(Current::default()),
+            next: tokio::sync::Mutex::new(0),
+            connection: Mutex::new(None),
         }));
         let builder = HostBuilder::new(runtime, Arc::new(MemoryStorage::new()))
             .config(self.config)
@@ -136,15 +139,6 @@ impl ClientBuilder {
     }
 }
 
-/// The gateway a client uses, and its connection.
-#[derive(Default)]
-struct Current {
-    /// The index of the gateway in use.
-    index: usize,
-    /// Its connection; `None` until the next call opens one.
-    connection: Option<raftor_transport::Client<Gateway>>,
-}
-
 /// Sends every call to a gateway.
 struct Gateways(Arc<Reach>);
 
@@ -156,28 +150,41 @@ struct Reach {
     security: ClientSecurity,
     /// Time and spawning.
     runtime: RuntimeRef,
-    /// The gateway in use. A lock held across the connecting, so that calls made at once
-    /// open one connection.
-    current: tokio::sync::Mutex<Current>,
+    /// The index of the gateway to try next. A lock held across the connecting, so that
+    /// calls made at once open one connection.
+    next: tokio::sync::Mutex<usize>,
+    /// The connection in use; `None` until the next call opens one. A lock never held
+    /// across an await, so that a call dropped mid-way can forget it at once.
+    connection: Mutex<Option<raftor_transport::Client<Gateway>>>,
 }
 
 impl Reach {
-    /// The connection to the gateway in use; opens one, to the first gateway from the one
-    /// in use on that can be reached, if there is none. Each gateway gets [`SETUP_LIMIT`]
-    /// to answer, and the next one is in use before the attempt starts, so a call that
-    /// gives up on a gateway that hangs leaves the next call to try another.
+    /// The connection in use, if any.
+    fn current(&self) -> Option<raftor_transport::Client<Gateway>> {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The connection in use; opens one, to the first gateway from the next on that can
+    /// be reached, if there is none. Each gateway gets [`SETUP_LIMIT`] to answer, and the
+    /// one after it is next before the attempt starts, so a call that gives up on a
+    /// gateway that hangs leaves the next call to try another.
     async fn connection(&self) -> Result<raftor_transport::Client<Gateway>, CallError> {
-        let mut current = self.current.lock().await;
-        if let Some(connection) = &current.connection {
-            return Ok(connection.clone());
+        if let Some(connection) = self.current() {
+            return Ok(connection);
+        }
+
+        let mut next = self.next.lock().await;
+        if let Some(connection) = self.current() {
+            // Another call opened one while this one waited.
+            return Ok(connection);
         }
 
         for _ in 0..self.addresses.len() {
-            let index = current
-                .index
-                .checked_rem(self.addresses.len())
-                .unwrap_or_default();
-            current.index = index.wrapping_add(1);
+            let index = next.checked_rem(self.addresses.len()).unwrap_or_default();
+            *next = index.wrapping_add(1);
             let Some(address) = self.addresses.get(index) else {
                 continue;
             };
@@ -189,10 +196,11 @@ impl Reach {
             };
             match opened {
                 Ok(connection) => {
-                    *current = Current {
-                        index,
-                        connection: Some(connection.clone()),
-                    };
+                    *next = index;
+                    *self
+                        .connection
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(connection.clone());
                     return Ok(connection);
                 }
                 Err(error) => tracing::debug!(%address, %error, "gateway unreachable"),
@@ -212,20 +220,20 @@ impl Reach {
     }
 
     /// Forget `connection` if it is still the one in use, so the next call opens another.
-    async fn forget(&self, connection: &raftor_transport::Client<Gateway>) {
-        let mut current = self.current.lock().await;
-        if current
+    fn forget(&self, connection: &raftor_transport::Client<Gateway>) {
+        let mut held = self
             .connection
-            .as_ref()
-            .is_some_and(|held| held.same(connection))
-        {
-            current.connection = None;
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if held.as_ref().is_some_and(|held| held.same(connection)) {
+            *held = None;
         }
     }
 
     /// Send `call` to the gateway in use, and its reply back, within the call's timeout.
-    /// A connection that fails or does not answer in time is forgotten, so a gateway that
-    /// hangs after the hello does not keep the calls that follow.
+    /// A connection that fails, does not answer in time, or whose call is dropped before
+    /// its answer, is forgotten, so a gateway that hangs after the hello does not keep the
+    /// calls that follow.
     async fn deliver(&self, call: ClientCall) -> Result<Vec<u8>, CallError> {
         let timeout = call.timeout;
         let deadline = self.runtime.read().checked_add(timeout);
@@ -239,15 +247,37 @@ impl Reach {
             () = self.runtime.sleep(left()) => return Err(CallError::Timeout),
         };
 
+        let mut waiting = Unanswered {
+            reach: self,
+            connection: &connection,
+            answered: false,
+        };
         let reply = tokio::select! {
             reply = connection.exchange(call) => reply,
             () = self.runtime.sleep(left()) => Err(CallError::Timeout),
         };
-        if reply.is_err() {
-            self.forget(&connection).await;
-        }
+        waiting.answered = reply.is_ok();
 
         reply
+    }
+}
+
+/// A call sent on a connection and not answered yet. Dropped before its answer, by a
+/// failure, a timeout or a caller that gave up, it forgets the connection.
+struct Unanswered<'a> {
+    /// The client's gateways.
+    reach: &'a Reach,
+    /// The connection the call went out on.
+    connection: &'a raftor_transport::Client<Gateway>,
+    /// Whether the answer came.
+    answered: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.reach.forget(self.connection);
+        }
     }
 }
 

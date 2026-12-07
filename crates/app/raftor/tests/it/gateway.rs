@@ -229,7 +229,7 @@ async fn a_silent_connection_is_dropped() {
 
     let client = Client::builder(vec![address], ClientSecurity::Plain)
         .config(Config {
-            call_timeout: Duration::from_millis(200),
+            call_timeout: Duration::from_secs(1),
             ..Config::default()
         })
         .grain::<Account>()
@@ -237,6 +237,13 @@ async fn a_silent_connection_is_dropped() {
     let account: AccountRef = client.get(5);
     assert_eq!(account.balance().await, Err(CallError::Timeout));
     assert_eq!(account.balance().await, Err(CallError::Timeout));
+    // The accept loop may count the second connection a moment after the call gave up.
+    for _ in 0..50 {
+        if accepted.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(accepted.load(Ordering::Relaxed), 2);
 }
 
