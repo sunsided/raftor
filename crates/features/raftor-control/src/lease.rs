@@ -13,6 +13,7 @@ use openraft::LogIdOptionExt as _;
 use openraft::Raft;
 use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver as _;
+use openraft::metrics::SerdeInstant;
 use openraft::type_config::alias::AsyncRuntimeOf;
 use openraft::type_config::alias::InstantOf;
 use raftor_domain::BoxFuture;
@@ -25,6 +26,10 @@ use crate::ControlStateMachine;
 /// contact with the leader, or on the leader, the last acknowledgement by a quorum, whose
 /// commit index the node has applied (issue #158). A node that hears from the leader but
 /// does not apply the log loses it, as one cut off does.
+///
+/// A leader that is the only voter of every configuration of its membership counts as in
+/// contact at every check, so it holds the Lease while it applies the log. During a joint
+/// change that adds other voters it is not alone, and needs their acknowledgements.
 ///
 /// A node that has never heard from a leader does not hold it.
 pub struct RaftLease<C: ControlConfig> {
@@ -52,12 +57,23 @@ impl<C: ControlConfig> RaftLease<C> {
     /// index the node has applied; `None` without one.
     fn expiry(&self) -> Option<InstantOf<C>> {
         let metrics = self.raft.metrics().borrow_watched().clone();
-        let contact = if metrics.state == ServerState::Leader {
-            metrics.last_quorum_acked
+        let leader = metrics.state == ServerState::Leader;
+        let alone = leader
+            && metrics
+                .membership_config
+                .membership()
+                .voter_ids()
+                .all(|voter| voter == metrics.id);
+        // A leader that alone forms a quorum gets no acknowledgements, and needs none: no
+        // other node can be elected while it lives, as openraft's own lease rule has it.
+        let contact = if alone {
+            Some(InstantOf::<C>::now())
+        } else if leader {
+            metrics.last_quorum_acked.map(SerdeInstant::into_inner)
         } else {
-            metrics.last_leader_contact
+            metrics.last_leader_contact.map(SerdeInstant::into_inner)
         };
-        let contact = contact.map(|at| (metrics.cluster_committed.index(), at.into_inner()));
+        let contact = contact.map(|at| (metrics.cluster_committed.index(), at));
         let applied = metrics.last_applied.index();
         let mut contacts = self.contacts.lock().expect("no code panics holding it");
 

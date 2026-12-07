@@ -82,6 +82,11 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
     heartbeat interval past `L` after the commit it did not apply.
   - At most 1,024 contacts wait for their index to be applied. Past that the oldest is
     dropped, which only shortens the Lease.
+- 2026-12-07: A leader that is the only voter holds its Lease without acknowledgements.
+  It forms a quorum alone, so no other node can be elected while it runs, and openraft
+  never records a quorum acknowledgement for it. Before this, a single-node server lost
+  its Lease `L` after it was elected and fenced every grain. Its contacts still count only
+  once it has applied their commit index.
 - 2026-12-07: Grain code gets the Epoch as a fencing token (issue #161).
   `ExclusiveContext::fencing_token` returns a `FencingToken`, which is the Epoch the
   activation writes its state under. Grain code sends it with writes to systems outside

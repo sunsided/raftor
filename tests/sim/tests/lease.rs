@@ -20,6 +20,26 @@ fn holds(members: &Members, host: &str) -> bool {
     members.leases.get(host).copied().unwrap_or(false)
 }
 
+/// How many voters the leader's membership has; 0 without a leader.
+fn voters(members: &Members) -> usize {
+    members
+        .nodes
+        .values()
+        .find_map(|node| {
+            let metrics = node.raft().metrics().borrow_watched().clone();
+            (metrics.current_leader == Some(metrics.id)).then(|| {
+                let membership = metrics.membership_config.membership();
+                // A joint configuration lists the voters of both; wait until it settles.
+                if membership.get_joint_config().len() == 1 {
+                    membership.voter_ids().count()
+                } else {
+                    0
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
 /// The host that leads.
 fn leader(members: &Members) -> Option<String> {
     members.nodes.iter().find_map(|(host, node)| {
@@ -28,15 +48,19 @@ fn leader(members: &Members) -> Option<String> {
     })
 }
 
-/// Three hosts, formed until every one joined and holds its lease.
+/// Three hosts that maintain their voters, formed until every one joined, votes and holds
+/// its lease. With a single voter, a cut-off leader would keep its lease: it alone forms the
+/// quorum.
 fn formed(seed: u64) -> Formation {
-    let mut formation = Formation::new(seed);
+    let mut formation = Formation::maintained(seed);
     for host in HOSTS {
         formation.add(host, host == "node-1", static_discovery(&HOSTS));
     }
 
     let ready = formation.run_until(Duration::from_secs(60), |members| {
-        members.joined.len() == HOSTS.len() && HOSTS.iter().all(|host| holds(members, host))
+        members.joined.len() == HOSTS.len()
+            && voters(members) == HOSTS.len()
+            && HOSTS.iter().all(|host| holds(members, host))
     });
     assert!(
         ready,
@@ -151,5 +175,25 @@ fn a_node_that_stops_applying_loses_its_lease() {
         drop(stall);
         let back = formation.run_until(Duration::from_secs(10), |members| holds(members, victim));
         assert!(back, "seed {seed}: {victim} did not regain its lease");
+    }
+}
+
+/// A node that is the only voter keeps its lease: as the leader, it gets no quorum
+/// acknowledgements, and needs none.
+#[test]
+fn a_lone_node_keeps_its_lease() {
+    for seed in SEEDS {
+        let mut formation = Formation::new(seed);
+        formation.add("node-1", true, static_discovery(&["node-1"]));
+        let ready = formation.run_until(Duration::from_secs(60), |members| {
+            members.joined.len() == 1 && holds(members, "node-1")
+        });
+        assert!(
+            ready,
+            "seed {seed}: the node did not form a cluster with its lease"
+        );
+
+        let lost = formation.run_until(LEASE * 5, |members| !holds(members, "node-1"));
+        assert!(!lost, "seed {seed}: the lone node lost its lease");
     }
 }
