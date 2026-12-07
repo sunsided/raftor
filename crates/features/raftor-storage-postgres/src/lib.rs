@@ -24,14 +24,21 @@ use tokio_postgres::NoTls;
 /// Read a record.
 const READ: &str = "SELECT epoch, version, data FROM raftor_grains WHERE type_id = $1 AND key = $2";
 
-/// Create a record that does not exist yet.
-const CREATE: &str = "INSERT INTO raftor_grains (type_id, key, epoch, version, data) \
-                      VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING";
+/// Read a record's version only, to report a conflict.
+const READ_ETAG: &str = "SELECT epoch, version FROM raftor_grains WHERE type_id = $1 AND key = $2";
 
-/// Replace a record whose version is `($5, $6)` and whose epoch is not newer than `$3`.
+/// Create a record that does not exist yet; returns its version, or no row if it exists.
+const CREATE: &str = "INSERT INTO raftor_grains (type_id, key, epoch, version, data) \
+                      VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING \
+                      RETURNING epoch, version";
+
+/// Replace a record whose version is `($5, $6)`, if the writer's epoch `$3` is not older
+/// than the stored one: the Epoch fence, which refuses a stale owner that read the new
+/// owner's record. Returns the new version, or no row when refused.
 const UPDATE: &str = "UPDATE raftor_grains SET epoch = $3, version = version + 1, data = $4 \
                       WHERE type_id = $1 AND key = $2 AND epoch = $5 AND version = $6 \
-                      AND epoch <= $3";
+                      AND raftor_grains.epoch <= $3 \
+                      RETURNING epoch, version";
 
 /// Delete a record whose version is `($3, $4)`.
 const DELETE: &str =
@@ -74,7 +81,14 @@ impl PostgresStorage {
 
     /// The stored version of `id`, to report a conflict.
     async fn stored(&self, id: &GrainId) -> Result<Option<Etag>, StorageError> {
-        Ok(self.get(id).await?.map(|record| record.etag))
+        let (type_id, key) = row_key(id);
+        let row = self
+            .client
+            .query_opt(READ_ETAG, &[&type_id, &key])
+            .await
+            .map_err(unavailable)?;
+
+        row.as_ref().map(etag).transpose()
     }
 
     /// The record of `id`, if any.
@@ -89,14 +103,9 @@ impl PostgresStorage {
             return Ok(None);
         };
 
-        let etag = Etag {
-            epoch: Epoch(from_column(row.try_get(0).map_err(unavailable)?)?),
-            version: from_column(row.try_get(1).map_err(unavailable)?)?,
-        };
-
         Ok(Some(Stored {
             data: row.try_get(2).map_err(unavailable)?,
-            etag,
+            etag: etag(&row)?,
         }))
     }
 
@@ -110,10 +119,10 @@ impl PostgresStorage {
     ) -> Result<Etag, StorageError> {
         let (type_id, key) = row_key(id);
         let new_epoch = to_column(epoch.0)?;
-        let changed = match expected {
+        let written = match expected {
             None => self
                 .client
-                .execute(CREATE, &[&type_id, &key, &new_epoch, &data])
+                .query_opt(CREATE, &[&type_id, &key, &new_epoch, &data])
                 .await
                 .map_err(unavailable)?,
             Some(etag) => {
@@ -121,21 +130,18 @@ impl PostgresStorage {
                 let params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
                     [&type_id, &key, &new_epoch, &data, &old_epoch, &old_version];
                 self.client
-                    .execute(UPDATE, &params)
+                    .query_opt(UPDATE, &params)
                     .await
                     .map_err(unavailable)?
             }
         };
-        if changed == 0 {
-            return Err(StorageError::Conflict {
-                stored: self.stored(id).await?,
-            });
-        }
 
-        Ok(Etag {
-            epoch,
-            version: expected.map_or(1, |etag| etag.version.wrapping_add(1)),
-        })
+        match written {
+            Some(row) => etag(&row),
+            None => Err(StorageError::Conflict {
+                stored: self.stored(id).await?,
+            }),
+        }
     }
 
     /// Delete the record of `id` if its version is `expected`.
@@ -179,6 +185,14 @@ impl GrainStorage for PostgresStorage {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(self.remove(id, expected))
     }
+}
+
+/// The Etag in the first two columns of `row`: epoch, then version.
+fn etag(row: &tokio_postgres::Row) -> Result<Etag, StorageError> {
+    Ok(Etag {
+        epoch: Epoch(from_column(row.try_get(0).map_err(unavailable)?)?),
+        version: from_column(row.try_get(1).map_err(unavailable)?)?,
+    })
 }
 
 /// The primary key of `id`'s row: the type id and the key's canonical bytes.
@@ -242,7 +256,9 @@ mod tests {
         let connects = (0..4).map(|_| PostgresStorage::connect(&url, runtime));
         let mut stores = Vec::new();
         for storage in futures_util::future::join_all(connects).await {
-            stores.push(storage.expect("a concurrent connect failed"));
+            stores.push(
+                storage.unwrap_or_else(|error| panic!("a concurrent connect failed: {error}")),
+            );
         }
 
         assert_eq!(conformance::run(&stores[0]).await, Ok(()));

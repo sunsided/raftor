@@ -1,7 +1,10 @@
 //! The schema and its migrations.
 //!
 //! `raftor_schema` holds one row: the number of migrations applied. [`migrate`] applies the rest in
-//! one transaction under an advisory lock, so nodes that start together migrate once.
+//! one transaction under an advisory lock, then sets the count to this build's total. The
+//! lock is taken before the first read, so a node that waited for it reads the count the
+//! other committed: under `READ COMMITTED`, each statement sees what was committed before it
+//! began. Nodes that start together thus migrate once.
 
 use raftor_domain::storage::StorageError;
 use tokio_postgres::Client;
@@ -9,7 +12,7 @@ use tokio_postgres::Client;
 use crate::unavailable;
 
 /// The advisory lock key that serializes migrations: "RFTRSCHM" as a big-endian integer.
-const MIGRATION_LOCK: i64 = 0x5246_5452_5343_484d;
+const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"RFTRSCHM");
 
 /// Every migration, in order. A released migration never changes; a new one is appended.
 const MIGRATIONS: &[&str] = &["CREATE TABLE raftor_grains (
