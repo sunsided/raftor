@@ -198,3 +198,17 @@ reject mismatches.
     answer for any discovered IP, and could point the node at a cluster of its choosing.
     Only the cluster's CA issues such certificates, so this widens trust among its
     holders, not beyond the CA. The joined node's own entry is still its advertised name.
+- 2026-12-07: QUIC (issue #103, first part).
+  - With the `quic` feature, an address `quic:host:port` listens and dials over QUIC
+    (quinn). The prefix carries over to the advertised address and the membership entry.
+    The TLS name is the host after the prefix.
+  - QUIC runs TLS 1.3 itself. It uses the same certificate and CA as TCP, with the ALPN
+    protocol `raftor`. The peer's certificate feeds the same `PeerIdentity`, so the #97
+    check binds node ids to certificates over QUIC too.
+  - QUIC has no plaintext. A server whose listen address is QUIC refuses `mesh` and
+    `insecure_dev` at startup (`SecurityError::QuicNeedsTls`). It does not make up a key.
+  - For now, each connection carries one bidirectional stream, used as a TCP
+    connection's byte stream. The handshake and Raft run on it unchanged. Grain calls
+    still share that one stream, so QUIC does not yet avoid head-of-line blocking. A
+    stream per grain call comes next.
+  - A build without the feature refuses a `quic:` address with `Unsupported`.

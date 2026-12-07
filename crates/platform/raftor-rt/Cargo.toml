@@ -9,7 +9,12 @@ description = "Time, spawning and randomness behind one interface, for tokio and
 # Not released yet (ROADMAP); release automation comes with the first published API.
 publish = false
 
+[features]
+# QUIC through quinn (`raftor_rt::net::quinn`), for app crates (issue #103).
+quic = ["dep:quinn"]
+
 [dependencies]
+quinn = { workspace = true, optional = true }
 timebridge.workspace = true
 timebridge-clock.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }

@@ -30,7 +30,7 @@ raftor-rt.workspace = true
 raftor-telemetry.workspace = true
 raftor-transport.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 
 [features]
@@ -39,6 +39,8 @@ default = ["otlp"]
 otlp = ["raftor-telemetry/otlp"]
 # The Postgres Grain State provider (`PostgresStorage`).
 postgres = ["dep:raftor-storage-postgres"]
+# QUIC addresses, `quic:host:port` (issue #103, ADR 0009).
+quic = ["raftor-rt/quic"]
 
 [dev-dependencies]
 tempfile.workspace = true

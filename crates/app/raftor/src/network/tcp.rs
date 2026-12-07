@@ -18,6 +18,8 @@
 //! ```
 
 mod membership;
+#[cfg(feature = "quic")]
+mod quic;
 mod setup;
 pub mod socket;
 
@@ -201,13 +203,18 @@ impl TcpNetwork {
     async fn listen(&self, listener: Listener, only: Option<TrafficKind>) {
         // Dropping `open` with this future ends every connection task, which watch it.
         let (_open, closed) = watch::channel(());
+        if let Err(error) = listener.serve_with(&self.shared.security) {
+            tracing::error!(%error, "the listener cannot serve");
+            return;
+        }
+
         let mut pause = ACCEPT_PAUSE_MIN;
         loop {
             match listener.accept().await {
-                Ok(stream) => {
+                Ok(incoming) => {
                     pause = ACCEPT_PAUSE_MIN;
                     let shared = Arc::clone(&self.shared);
-                    let connection = shared.connection(stream, closed.clone(), only);
+                    let connection = shared.connection(incoming, closed.clone(), only);
                     self.shared.runtime.spawn(Box::pin(connection));
                 }
                 Err(error) => {

@@ -49,3 +49,7 @@ labelled by Grain Id.
   - The instruments bind to the global meter provider when the node is built, so
     telemetry is installed first. `init` exports every 60 s and when it is dropped.
   - Mailbox depth and Output Gate wait time are not recorded yet.
+- 2026-12-07: QUIC bypasses the runtime (issue #103). `raftor_rt::net` re-exports quinn
+  behind the `quic` feature, for app crates only, as it does for TCP and Unix sockets.
+  quinn opens its own UDP sockets and runs its own timers and tasks on tokio. So
+  simulations cannot drive a QUIC connection. QUIC is tested on real sockets only.

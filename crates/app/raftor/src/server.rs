@@ -155,8 +155,8 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// [`ServerError::Security`] when the security settings are refused, before anything
-    /// binds; [`ServerError::Io`] when the data directory, the port or the Raft log fail;
+    /// [`ServerError::Security`] when the security settings are refused, or a QUIC address
+    /// runs without TLS, before anything binds; [`ServerError::Io`] when the data directory, the port or the Raft log fail;
     /// [`ServerError::Raft`] when Raft does not start or the join fails;
     /// [`ServerError::SingleNodeStorage`] when `register` sets storage that keeps state on
     /// one node, such as [`FjallStorage`](crate::FjallStorage), and the configuration names
@@ -167,6 +167,12 @@ impl Server {
     ) -> Result<Self, ServerError> {
         let security = security::resolve(&config.security, config.cluster_size())
             .map_err(ServerError::Security)?;
+        let quic = std::iter::once(&config.listen)
+            .chain(&config.cluster_listen)
+            .any(|address| address.starts_with(security::QUIC));
+        if quic && security.quic().is_none() {
+            return Err(ServerError::Security(SecurityError::QuicNeedsTls));
+        }
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
         let listener = Listener::bind(&config.listen).await?;

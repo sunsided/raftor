@@ -1,18 +1,54 @@
-//! The sockets a [`TcpNetwork`](super::TcpNetwork) listens on and dials: TCP for a
-//! `host:port` address, a Unix domain socket for `unix:<path>` (issue #102, ADR 0009).
+//! The sockets a [`TcpNetwork`](super::TcpNetwork) listens on and dials, and how their
+//! connections are protected: TCP for a `host:port` address, a Unix domain socket for
+//! `unix:<path>` (issue #102), QUIC for `quic:host:port` (issue #103, ADR 0009).
 //!
 //! A Unix socket lets several nodes share one host without taking a port each. Unix
 //! sockets exist on Unix platforms only; elsewhere a `unix:` address fails with
-//! [`io::ErrorKind::Unsupported`].
+//! [`io::ErrorKind::Unsupported`], as a `quic:` address does without the `quic` feature.
+//! TCP and Unix socket connections get the node's [`Security`]; QUIC brings its own TLS.
 
 use std::io;
 
 use raftor_rt::net::TcpListener;
 use raftor_rt::net::TcpStream;
+use raftor_transport::security::PeerIdentity;
+use raftor_transport::security::QUIC;
+use raftor_transport::security::Security;
+use raftor_transport::security::SecurityError;
 use raftor_transport::security::Stream;
+use raftor_transport::security::host_of;
+use raftor_transport::security::socket_of;
 
 /// The prefix of a Unix socket address, before the socket's path.
 const UNIX: &str = "unix:";
+
+/// A connection accepted on a [`Listener`], not yet protected.
+pub(super) enum Incoming {
+    /// A TCP or Unix socket stream, for the node's [`Security`] to protect.
+    Stream(Box<dyn Stream>),
+    /// A QUIC connection attempt, before its TLS handshake.
+    #[cfg(feature = "quic")]
+    Quic(Box<raftor_rt::net::quinn::Incoming>),
+}
+
+impl Incoming {
+    /// Protect the connection, with `security` unless QUIC already does; the stream and
+    /// who the peer proved to be.
+    ///
+    /// # Errors
+    ///
+    /// What the TLS handshake fails with.
+    pub(super) async fn protect(
+        self,
+        security: &Security,
+    ) -> io::Result<(Box<dyn Stream>, PeerIdentity)> {
+        match self {
+            Self::Stream(stream) => security.accept(stream).await,
+            #[cfg(feature = "quic")]
+            Self::Quic(incoming) => super::quic::accept(*incoming).await,
+        }
+    }
+}
 
 /// Where a [`TcpNetwork`](super::TcpNetwork) accepts connections: a TCP port, or a Unix
 /// socket, whose file is removed when the listener is dropped.
@@ -22,10 +58,13 @@ pub enum Listener {
     /// A Unix domain socket.
     #[cfg(unix)]
     Unix(unix::Bound),
+    /// A QUIC endpoint on a UDP port.
+    #[cfg(feature = "quic")]
+    Quic(super::quic::Bound),
 }
 
 impl Listener {
-    /// Listen on `address`: `host:port`, or `unix:<path>`.
+    /// Listen on `address`: `host:port`, `unix:<path>`, or `quic:host:port`.
     ///
     /// A socket file left behind by a node that is gone is replaced. A socket that a live
     /// node listens on, or a path that is not a socket, is left alone.
@@ -33,9 +72,16 @@ impl Listener {
     /// # Errors
     ///
     /// [`io::ErrorKind::AddrInUse`] when another listener has the address;
-    /// [`io::ErrorKind::Unsupported`] for a `unix:` address off Unix; otherwise what
-    /// binding fails with.
+    /// [`io::ErrorKind::Unsupported`] for a `unix:` address off Unix, or a `quic:` address
+    /// without the `quic` feature; otherwise what binding fails with.
     pub async fn bind(address: &str) -> io::Result<Self> {
+        if let Some(socket) = address.strip_prefix(QUIC) {
+            #[cfg(feature = "quic")]
+            return Ok(Self::Quic(super::quic::Bound::bind(socket).await?));
+            #[cfg(not(feature = "quic"))]
+            return Err(quic_unsupported(socket));
+        }
+
         match address.strip_prefix(UNIX) {
             #[cfg(unix)]
             Some(path) => Ok(Self::Unix(unix::Bound::bind(path).await?)),
@@ -45,8 +91,8 @@ impl Listener {
         }
     }
 
-    /// The TCP port the listener took, as when it was bound to port 0; `None` for a Unix
-    /// socket.
+    /// The TCP or UDP port the listener took, as when it was bound to port 0; `None` for a
+    /// Unix socket.
     ///
     /// # Errors
     ///
@@ -56,6 +102,30 @@ impl Listener {
             Self::Tcp(listener) => Ok(Some(listener.local_addr()?.port())),
             #[cfg(unix)]
             Self::Unix(_) => Ok(None),
+            #[cfg(feature = "quic")]
+            Self::Quic(bound) => Ok(Some(bound.port()?)),
+        }
+    }
+
+    /// Prepare to accept connections protected by `security`, which a QUIC endpoint needs
+    /// for its own TLS.
+    ///
+    /// # Errors
+    ///
+    /// [`SecurityError::QuicNeedsTls`] for a QUIC endpoint without TLS.
+    #[cfg_attr(
+        not(feature = "quic"),
+        expect(
+            unused_variables,
+            clippy::unnecessary_wraps,
+            reason = "only a QUIC endpoint uses the security, and only it can fail"
+        )
+    )]
+    pub(super) fn serve_with(&self, security: &Security) -> Result<(), SecurityError> {
+        match self {
+            #[cfg(feature = "quic")]
+            Self::Quic(bound) => bound.serve_with(security),
+            _ => Ok(()),
         }
     }
 
@@ -64,15 +134,17 @@ impl Listener {
     /// # Errors
     ///
     /// What accepting fails with, such as running out of file descriptors.
-    pub(super) async fn accept(&self) -> io::Result<Box<dyn Stream>> {
+    pub(super) async fn accept(&self) -> io::Result<Incoming> {
         match self {
             Self::Tcp(listener) => {
                 let (stream, _) = listener.accept().await?;
                 stream.set_nodelay(true)?;
-                Ok(Box::new(stream))
+                Ok(Incoming::Stream(Box::new(stream)))
             }
             #[cfg(unix)]
-            Self::Unix(bound) => Ok(Box::new(bound.accept().await?)),
+            Self::Unix(bound) => Ok(Incoming::Stream(Box::new(bound.accept().await?))),
+            #[cfg(feature = "quic")]
+            Self::Quic(bound) => Ok(Incoming::Quic(Box::new(bound.incoming().await?))),
         }
     }
 }
@@ -83,13 +155,33 @@ impl From<TcpListener> for Listener {
     }
 }
 
-/// Connect to `address`: `host:port`, or `unix:<path>`.
+/// Connect to `address` and protect the connection for the host part of it as TLS name:
+/// with `security` for `host:port`, `name@host:port` and `unix:<path>`, with QUIC's own
+/// TLS for `quic:host:port`.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`] for a `unix:` address off Unix, or a `quic:` address
+/// without the `quic` feature; otherwise what connecting or TLS fail with.
+pub(super) async fn connect(address: &str, security: &Security) -> io::Result<Box<dyn Stream>> {
+    if let Some(socket) = address.strip_prefix(QUIC) {
+        #[cfg(feature = "quic")]
+        return super::quic::connect(socket, host_of(address), security).await;
+        #[cfg(not(feature = "quic"))]
+        return Err(quic_unsupported(socket));
+    }
+
+    let stream = open(socket_of(address)).await?;
+    security.connect(stream, host_of(address)).await
+}
+
+/// Open a stream to `address`: `host:port`, or `unix:<path>`.
 ///
 /// # Errors
 ///
 /// [`io::ErrorKind::Unsupported`] for a `unix:` address off Unix; otherwise what
 /// connecting fails with.
-pub(super) async fn connect(address: &str) -> io::Result<Box<dyn Stream>> {
+async fn open(address: &str) -> io::Result<Box<dyn Stream>> {
     match address.strip_prefix(UNIX) {
         #[cfg(unix)]
         Some(path) => Ok(Box::new(raftor_rt::net::UnixStream::connect(path).await?)),
@@ -101,6 +193,15 @@ pub(super) async fn connect(address: &str) -> io::Result<Box<dyn Stream>> {
             Ok(Box::new(stream))
         }
     }
+}
+
+/// The error for the QUIC address of `socket` in a build without the `quic` feature.
+#[cfg(not(feature = "quic"))]
+fn quic_unsupported(socket: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("QUIC address quic:{socket} needs the quic feature"),
+    )
 }
 
 /// The error for a Unix socket address on a platform without them.

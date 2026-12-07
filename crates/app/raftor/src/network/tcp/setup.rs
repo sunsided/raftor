@@ -16,14 +16,13 @@ use raftor_transport::Handler;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
-use raftor_transport::security::host_of;
-use raftor_transport::security::socket_of;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use super::ClusterTraffic;
 use super::Local;
 use super::Shared;
+use super::socket::Incoming;
 use crate::network::raft::ClusterPeer;
 use crate::network::receive;
 
@@ -58,8 +57,7 @@ impl Shared {
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
 
-        let stream = super::socket::connect(socket_of(address)).await?;
-        let mut stream = self.security.connect(stream, host_of(address)).await?;
+        let mut stream = super::socket::connect(address, &self.security).await?;
         let theirs = raftor_transport::initiate(&mut stream, &local.hello(kind))
             .await
             .map_err(io::Error::other)?;
@@ -88,12 +86,12 @@ impl Shared {
     /// the connection ends or `closed` says that the listener stopped.
     pub(super) async fn connection(
         self: Arc<Self>,
-        stream: Box<dyn Stream>,
+        incoming: Incoming,
         mut closed: watch::Receiver<()>,
         only: Option<TrafficKind>,
     ) {
         let served: BoxFuture<'_, io::Result<()>> =
-            match self.within_setup(self.accept(stream, only)).await {
+            match self.within_setup(self.accept(incoming, only)).await {
                 Ok(Accepted::Grain(stream, handler)) => {
                     Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
                 }
@@ -122,16 +120,12 @@ impl Shared {
     /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
     /// the peer asks for a kind this port does not serve, or for cluster traffic while the
     /// control plane is not served here.
-    async fn accept(
-        &self,
-        stream: Box<dyn Stream>,
-        only: Option<TrafficKind>,
-    ) -> io::Result<Accepted> {
+    async fn accept(&self, incoming: Incoming, only: Option<TrafficKind>) -> io::Result<Accepted> {
         let local = self
             .local
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
-        let (mut stream, identity) = self.security.accept(stream).await?;
+        let (mut stream, identity) = incoming.protect(&self.security).await?;
         // The answer names the kind the peer asked for; the grain kind here is a default.
         let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
             .await

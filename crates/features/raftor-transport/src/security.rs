@@ -101,6 +101,9 @@ pub enum SecurityError {
     },
     /// A file could not be read or parsed, or rustls refused its content.
     Tls(String),
+    /// A QUIC address under `mesh` or `insecure_dev`: QUIC has no plaintext, and Raftor
+    /// does not run it with keys it was not given (issue #103).
+    QuicNeedsTls,
 }
 
 impl fmt::Display for SecurityError {
@@ -121,6 +124,10 @@ impl fmt::Display for SecurityError {
                 "security mode insecure_dev runs a single node, this cluster has {nodes}"
             ),
             Self::Tls(reason) => write!(f, "TLS setup failed: {reason}"),
+            Self::QuicNeedsTls => f.write_str(
+                "QUIC addresses need security mode tls: QUIC always encrypts, with the \
+                 node's certificate",
+            ),
         }
     }
 }
@@ -158,6 +165,16 @@ pub enum Security {
 }
 
 impl Security {
+    /// The TLS configurations for QUIC, `(client, server)`, which offer the ALPN
+    /// protocol [`QUIC_ALPN`]; `None` without TLS.
+    #[must_use]
+    pub fn quic(&self) -> Option<(Arc<ClientConfig>, Arc<ServerConfig>)> {
+        match self {
+            Self::Tls(tls) => Some((Arc::clone(&tls.quic_client), Arc::clone(&tls.quic_server))),
+            Self::Plain => None,
+        }
+    }
+
     /// Protect an outgoing `stream` to the node named `server`, which its certificate must
     /// name.
     ///
@@ -238,6 +255,12 @@ impl PeerIdentity {
     }
 }
 
+/// The ALPN protocol of Raftor's QUIC connections.
+pub const QUIC_ALPN: &[u8] = b"raftor";
+
+/// The prefix of a QUIC address, `quic:host:port` (issue #103).
+pub const QUIC: &str = "quic:";
+
 /// The TLS name of a node at a Unix socket address (`unix:<path>`), whose path names no
 /// host (ADR 0009).
 pub const UNIX_SOCKET_HOST: &str = "localhost";
@@ -252,9 +275,11 @@ pub fn socket_of(address: &str) -> &str {
 
 /// The host part of `address`, `host:port` or `[v6]:port`; [`UNIX_SOCKET_HOST`] for a
 /// Unix socket address, `unix:<path>`; `name` for `name@host:port`, a peer reached at
-/// `host:port` whose certificate must name `name` (ADR 0009).
+/// `host:port` whose certificate must name `name` (ADR 0009). A [`QUIC`] address has the
+/// host of what follows the prefix.
 #[must_use]
 pub fn host_of(address: &str) -> &str {
+    let address = address.strip_prefix(QUIC).unwrap_or(address);
     if address.starts_with("unix:") {
         return UNIX_SOCKET_HOST;
     }
@@ -276,6 +301,10 @@ pub struct Tls {
     connector: TlsConnector,
     /// Protects incoming connections.
     acceptor: TlsAcceptor,
+    /// The client side of QUIC connections: as `connector`'s, with [`QUIC_ALPN`].
+    quic_client: Arc<ClientConfig>,
+    /// The server side of QUIC connections: as `acceptor`'s, with [`QUIC_ALPN`].
+    quic_server: Arc<ServerConfig>,
 }
 
 impl Tls {
@@ -307,9 +336,16 @@ impl Tls {
             .with_client_auth_cert(chain, key)
             .map_err(|error| SecurityError::Tls(error.to_string()))?;
 
+        let mut quic_client = client.clone();
+        quic_client.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+        let mut quic_server = server.clone();
+        quic_server.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+
         Ok(Self {
             connector: TlsConnector::from(Arc::new(client)),
             acceptor: TlsAcceptor::from(Arc::new(server)),
+            quic_client: Arc::new(quic_client),
+            quic_server: Arc::new(quic_server),
         })
     }
 }
