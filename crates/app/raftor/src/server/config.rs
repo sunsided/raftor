@@ -18,8 +18,15 @@ pub struct ServerConfig {
     /// Where the other nodes reach it (`host:port`). The host part is the name its TLS
     /// certificate must carry, and the address lands in the Raft membership.
     pub advertise: String,
-    /// Members to ask for the Cluster Id and to join through (`host:port`, by their
-    /// advertised address). May include this node's own address.
+    /// Where the node listens for cluster traffic, when apart from grain calls (ADR 0009);
+    /// `None` serves both on [`ServerConfig::listen`].
+    pub cluster_listen: Option<String>,
+    /// Where the other nodes reach its cluster port, when it has one; defaults to
+    /// `cluster_listen`. This address goes into the Raft membership, and the seeds name
+    /// it.
+    pub cluster_advertise: Option<String>,
+    /// Members to ask for the Cluster Id and to join through (`host:port`, by the address
+    /// in their membership entry). May include this node's own address.
     pub seeds: Vec<String>,
     /// The settings to found a cluster with, on the one bootstrap node; `None` elsewhere.
     pub bootstrap: Option<Settings>,
@@ -60,6 +67,8 @@ impl ServerConfig {
     /// | `RAFTOR_DATA_DIR` | [`ServerConfig::data_dir`] | required |
     /// | `RAFTOR_LISTEN` | [`ServerConfig::listen`] | required |
     /// | `RAFTOR_ADVERTISE` | [`ServerConfig::advertise`] | `RAFTOR_LISTEN` |
+    /// | `RAFTOR_CLUSTER_LISTEN` | [`ServerConfig::cluster_listen`] | one port |
+    /// | `RAFTOR_CLUSTER_ADVERTISE` | [`ServerConfig::cluster_advertise`] | `RAFTOR_CLUSTER_LISTEN` |
     /// | `RAFTOR_SEEDS` | [`ServerConfig::seeds`], comma-separated | none |
     /// | `RAFTOR_BOOTSTRAP_VOTERS` | found a cluster with this many voters | do not found |
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
@@ -67,8 +76,8 @@ impl ServerConfig {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Missing`] for a required variable, or for one TLS file without the
-    /// others; [`ConfigError::Invalid`] for a voter count or mode that does not parse.
+    /// [`ConfigError::Missing`] for a required variable, for one TLS file without the
+    /// others, or for a cluster address to advertise without a cluster port to listen on; [`ConfigError::Invalid`] for a voter count or mode that does not parse.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let listen = required("RAFTOR_LISTEN")?;
@@ -77,14 +86,49 @@ impl ServerConfig {
             seeds.map(str::to_owned).collect()
         });
 
+        let cluster_listen = var("RAFTOR_CLUSTER_LISTEN");
+        if cluster_listen.is_none() && var("RAFTOR_CLUSTER_ADVERTISE").is_some() {
+            // The membership would name a port that nothing serves.
+            return Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"));
+        }
+
         Ok(Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
+            cluster_advertise: var("RAFTOR_CLUSTER_ADVERTISE").or_else(|| cluster_listen.clone()),
+            cluster_listen,
             advertise: var("RAFTOR_ADVERTISE").unwrap_or_else(|| listen.clone()),
             listen,
             seeds,
             bootstrap: bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?,
             security: security_settings(&var)?,
         })
+    }
+
+    /// The address that goes into the Raft membership: the cluster port's, if apart, else
+    /// the one port's.
+    #[must_use]
+    pub fn membership_address(&self) -> &str {
+        self.cluster_advertise.as_deref().unwrap_or(&self.advertise)
+    }
+
+    /// This configuration with port 0 in an advertised address replaced by the port its
+    /// listener got: `grain` for [`ServerConfig::advertise`], `cluster` for
+    /// [`ServerConfig::cluster_advertise`]. Lets a node listen on any free port.
+    #[must_use]
+    pub(crate) fn with_bound_ports(&self, grain: u16, cluster: Option<u16>) -> Self {
+        let bind = |address: &str, port: Option<u16>| match (address.strip_suffix(":0"), port) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            _ => address.to_owned(),
+        };
+
+        Self {
+            advertise: bind(&self.advertise, Some(grain)),
+            cluster_advertise: self
+                .cluster_advertise
+                .as_deref()
+                .map(|address| bind(address, cluster)),
+            ..self.clone()
+        }
     }
 
     /// The configuration in the process environment; see [`ServerConfig::from_vars`].
@@ -104,7 +148,8 @@ impl ServerConfig {
         let founded = self
             .bootstrap
             .map_or(1, |settings| usize::from(settings.voters));
-        let others = self.seeds.iter().filter(|s| **s != self.advertise).count();
+        let own = self.membership_address();
+        let others = self.seeds.iter().filter(|s| *s != own).count();
 
         founded.max(if others > 0 { 2 } else { 1 })
     }
@@ -182,6 +227,50 @@ mod tests {
         assert_eq!(c.bootstrap, None);
         assert_eq!(c.security, security::Settings::default());
         assert_eq!(c.cluster_size(), 1);
+        assert_eq!(c.cluster_listen, None);
+        assert_eq!(c.membership_address(), "a:1");
+    }
+
+    /// Port 0 in an advertised address becomes the port the listener got.
+    #[test]
+    fn bound_ports_replace_port_zero() {
+        let vars = [
+            BASE[0],
+            ("RAFTOR_LISTEN", "0.0.0.0:0"),
+            ("RAFTOR_ADVERTISE", "h:0"),
+            ("RAFTOR_CLUSTER_LISTEN", "0.0.0.0:0"),
+            ("RAFTOR_CLUSTER_ADVERTISE", "h:0"),
+        ];
+        let c = config(&vars).unwrap().with_bound_ports(7, Some(8));
+        assert_eq!(
+            (c.advertise.as_str(), c.membership_address()),
+            ("h:7", "h:8")
+        );
+        assert_eq!(c.with_bound_ports(9, Some(9)).advertise, "h:7");
+    }
+
+    /// A cluster port of its own goes into the membership, advertised as listened by
+    /// default.
+    #[test]
+    fn a_cluster_port_of_its_own() {
+        let vars = [BASE[0], BASE[1], ("RAFTOR_CLUSTER_LISTEN", "a:2")];
+        let c = config(&vars).unwrap();
+        assert_eq!(c.cluster_advertise.as_deref(), Some("a:2"));
+        assert_eq!(c.membership_address(), "a:2");
+
+        let vars = [
+            vars[0],
+            vars[1],
+            vars[2],
+            ("RAFTOR_CLUSTER_ADVERTISE", "b:2"),
+        ];
+        assert_eq!(config(&vars).unwrap().membership_address(), "b:2");
+
+        let unserved = [BASE[0], BASE[1], ("RAFTOR_CLUSTER_ADVERTISE", "b:2")];
+        assert_eq!(
+            config(&unserved),
+            Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"))
+        );
     }
 
     #[test]

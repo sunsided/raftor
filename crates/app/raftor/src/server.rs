@@ -31,6 +31,7 @@ use openraft::async_runtime::WatchReceiver as _;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::control::Command;
+use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
 use raftor_membership::Startup;
@@ -39,6 +40,7 @@ use raftor_raft_store::FjallLogStore;
 use raftor_rt::RuntimeRef;
 use raftor_rt::TokioRuntime;
 use raftor_rt::net::TcpListener;
+use raftor_transport::TrafficKind;
 use raftor_transport::security;
 use raftor_transport::security::SecurityError;
 
@@ -63,6 +65,12 @@ const ELECTION_MIN_MS: u64 = 1_000;
 
 /// The longest election timeout, in milliseconds.
 const ELECTION_MAX_MS: u64 = 2_000;
+
+/// How often a joined node checks whether it applied the bootstrap yet.
+const APPLY_POLL: Duration = Duration::from_millis(10);
+
+/// How long a joined node may take to apply the bootstrap before [`Server::start`] fails.
+const APPLY_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
@@ -90,6 +98,8 @@ pub struct Server {
     node: Node,
     /// Runs its background tasks.
     runtime: RuntimeRef,
+    /// Its configuration, with the ports its listeners got.
+    config: ServerConfig,
 }
 
 /// Why a server did not start or stop cleanly.
@@ -139,6 +149,15 @@ impl Server {
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
         let listener = TcpListener::bind(&config.listen).await?;
+        let cluster_listener = match &config.cluster_listen {
+            Some(address) => Some(TcpListener::bind(address).await?),
+            None => None,
+        };
+        let cluster_port = match &cluster_listener {
+            Some(listener) => Some(listener.local_addr()?.port()),
+            None => None,
+        };
+        let config = &config.with_bound_ports(listener.local_addr()?.port(), cluster_port);
 
         let slot = Arc::new(OnceLock::new());
         let network = TcpNetwork::new(security, membership_addresses(Arc::clone(&slot)));
@@ -150,7 +169,7 @@ impl Server {
                 .cluster(id, control.clone(), &network);
         let node = register(builder).build();
         network.serve_control(Arc::clone(&control));
-        serve(&network, listener, &*runtime);
+        serve(&network, listener, cluster_listener, config, &*runtime);
 
         let server = Self {
             id,
@@ -158,12 +177,29 @@ impl Server {
             network,
             node,
             runtime,
+            config: config.clone(),
         };
         server.join(config).await?;
         server.run_background();
-        tracing::info!(node = id.0, address = %config.advertise, "the node joined");
+        tracing::info!(
+            node = id.0,
+            address = config.membership_address(),
+            "the node joined"
+        );
 
         Ok(server)
+    }
+
+    /// The address in this node's membership entry, where its cluster traffic goes.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        self.config.membership_address()
+    }
+
+    /// Where this node serves grain calls.
+    #[must_use]
+    pub fn grain_address(&self) -> &str {
+        &self.config.advertise
     }
 
     /// This node's id.
@@ -207,7 +243,7 @@ impl Server {
     async fn join(&self, config: &ServerConfig) -> Result<(), ServerError> {
         let startup = Startup {
             node: self.id,
-            addr: config.advertise.clone(),
+            addr: config.membership_address().to_owned(),
             bootstrap: config.bootstrap,
         };
         let discovery = StaticDiscovery::new(config.seeds.clone());
@@ -219,7 +255,24 @@ impl Server {
             &*self.runtime,
         )
         .await
-        .map_err(|error| ServerError::Raft(error.to_string()))
+        .map_err(|error| ServerError::Raft(error.to_string()))?;
+
+        // A join returns once the log reached this node. The node applies it later, a
+        // moment later in the usual case. Until then it states no Cluster Id, and its grain
+        // calls are refused.
+        let mut waited = Duration::ZERO;
+        while self.control.current().cluster_id().is_none() {
+            if waited >= APPLY_LIMIT {
+                return Err(ServerError::Raft(format!(
+                    "the node joined but did not apply the bootstrap within {APPLY_LIMIT:?}"
+                )));
+            }
+
+            self.runtime.sleep(APPLY_POLL).await;
+            waited = waited.saturating_add(APPLY_POLL);
+        }
+
+        Ok(())
     }
 
     /// Complete Handoffs and keep the voter count, while this node leads.
@@ -235,10 +288,32 @@ impl Server {
     }
 }
 
-/// Serve `listener` on `network`, on a task of `runtime`, for as long as the process runs.
-fn serve(network: &TcpNetwork, listener: TcpListener, runtime: &dyn raftor_rt::Runtime) {
-    let network = network.clone();
-    runtime.spawn(Box::pin(async move { network.serve(listener).await }));
+/// Serve `network` on tasks of `runtime`, for as long as the process runs: both kinds of
+/// traffic on `listener`, or grain calls there and cluster traffic on `cluster_listener`.
+fn serve(
+    network: &TcpNetwork,
+    listener: TcpListener,
+    cluster_listener: Option<TcpListener>,
+    config: &ServerConfig,
+    runtime: &dyn raftor_rt::Runtime,
+) {
+    let Some(cluster_listener) = cluster_listener else {
+        let network = network.clone();
+        runtime.spawn(Box::pin(async move { network.serve(listener).await }));
+        return;
+    };
+
+    network.advertise_grain(config.advertise.clone());
+    let grains = network.clone();
+    runtime.spawn(Box::pin(async move {
+        grains.serve_only(listener, TrafficKind::Grain).await;
+    }));
+    let cluster = network.clone();
+    runtime.spawn(Box::pin(async move {
+        cluster
+            .serve_only(cluster_listener, TrafficKind::Cluster)
+            .await;
+    }));
 }
 
 /// A Raft instance for node `id`, its log in the data directory, its RPCs over `network`.

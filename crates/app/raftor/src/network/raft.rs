@@ -86,6 +86,9 @@ pub(crate) enum RpcType {
     Join,
     /// Ask the node to drain another one, which is leaving (membership).
     Drain,
+    /// Ask the node where it serves grain calls, when not on the port asked (membership,
+    /// for split ports; members only).
+    GrainAddress,
 }
 
 impl RpcType {
@@ -98,6 +101,7 @@ impl RpcType {
             Self::ClusterId => 4,
             Self::Join => 5,
             Self::Drain => 6,
+            Self::GrainAddress => 7,
         }
     }
 
@@ -110,6 +114,7 @@ impl RpcType {
             4 => Some(Self::ClusterId),
             5 => Some(Self::Join),
             6 => Some(Self::Drain),
+            7 => Some(Self::GrainAddress),
             _ => None,
         }
     }
@@ -402,6 +407,7 @@ pub(crate) async fn serve_control<C, S>(
     mut stream: S,
     control: Arc<RaftControlNode<C>>,
     peer: ClusterPeer,
+    grain_address: Option<String>,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -429,6 +435,7 @@ where
             RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
                 answer_raft(control.raft(), kind, payload).await?
             }
+            RpcType::GrainAddress => postcard::to_allocvec(&grain_address).map_err(invalid_data)?,
         };
         write_frame(&mut stream, &reply).await?;
     }
@@ -497,7 +504,7 @@ where
                 .map_err(io::Error::other)?;
             postcard::to_allocvec(&response)
         }
-        RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
+        RpcType::ClusterId | RpcType::Join | RpcType::Drain | RpcType::GrainAddress => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no Raft RPC"),
@@ -534,7 +541,10 @@ async fn answer_membership(
             let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;
             postcard::to_allocvec(&control.drain(NodeId(node)).await?)
         }
-        RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
+        RpcType::AppendEntries
+        | RpcType::Vote
+        | RpcType::InstallSnapshot
+        | RpcType::GrainAddress => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no membership RPC"),

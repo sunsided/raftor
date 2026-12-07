@@ -8,7 +8,6 @@
 
 use std::io::BufRead as _;
 use std::io::BufReader;
-use std::net::TcpListener;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -19,6 +18,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use raftor::Uuid;
+use raftor::security::Security;
+
+use crate::raft_tcp::answers;
+use crate::raft_tcp::raw;
 use crate::tcp::NAME;
 use crate::tcp::Scratch;
 use crate::tcp::tls;
@@ -108,54 +112,71 @@ impl Drop for Process {
     }
 }
 
-/// A port free on the loopback interface, for a node to bind. Taken below Linux's
-/// ephemeral range (32768 and up), where the `:0` binds of other tests never land, so none
-/// can take it between this check and the node's bind.
-fn free_port() -> u16 {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let base = usize::try_from(std::process::id()).unwrap();
-    (0..1_000)
-        .map(|_| {
-            let n = NEXT.fetch_add(7_919, Ordering::Relaxed);
-            let offset = base.wrapping_mul(7_919).wrapping_add(n) % 12_000;
-            u16::try_from(offset.saturating_add(20_000)).unwrap()
-        })
-        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
-        .unwrap()
+/// What a node printed once it joined.
+struct Joined {
+    /// The address in its membership entry, for seeds and cluster traffic.
+    address: String,
+    /// Where it serves grain calls.
+    grain: String,
 }
 
-/// The variables of a node at `port` with the TLS files in `pem`, joining through `seed`.
-fn node(port: u16, pem: &Scratch, seed: &str) -> Vec<(&'static str, String)> {
+impl Joined {
+    /// The `joined <id> at <address> grain <grain>` line of `node`.
+    fn of(node: &Process) -> Self {
+        let line = node.expect("joined");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [_, _, _, address, _, grain] = words[..] else {
+            panic!("unexpected line {line:?}");
+        };
+
+        Self {
+            address: address.to_owned(),
+            grain: grain.to_owned(),
+        }
+    }
+}
+
+/// The variables of a node that listens on free ports, a cluster port of its own if
+/// `split`, with the TLS files in `pem`, joining through `seed`.
+fn node(split: bool, pem: &Scratch, seed: Option<&str>) -> Vec<(&'static str, String)> {
     let file = |name: &str| pem.0.join(name).display().to_string();
-    vec![
-        ("RAFTOR_LISTEN", format!("127.0.0.1:{port}")),
-        ("RAFTOR_ADVERTISE", format!("{NAME}:{port}")),
-        ("RAFTOR_SEEDS", seed.to_owned()),
+    let mut vars = vec![
+        ("RAFTOR_LISTEN", "127.0.0.1:0".to_owned()),
+        ("RAFTOR_ADVERTISE", format!("{NAME}:0")),
         ("RAFTOR_TLS_CA", file("ca.pem")),
         ("RAFTOR_TLS_CERT", file("node.pem")),
         ("RAFTOR_TLS_KEY", file("node.key")),
-    ]
+    ];
+    if let Some(seed) = seed {
+        vars.push(("RAFTOR_SEEDS", seed.to_owned()));
+    }
+
+    if split {
+        vars.push(("RAFTOR_CLUSTER_LISTEN", "127.0.0.1:0".to_owned()));
+        vars.push(("RAFTOR_CLUSTER_ADVERTISE", format!("{NAME}:0")));
+    }
+
+    vars
 }
 
 /// Three processes form a cluster over mutual TLS, a call crosses them, and a node that
-/// gets SIGTERM leaves and exits cleanly.
-#[test]
-fn accounts_run_on_three_processes() {
-    let (pem, _security) = tls();
-    let ports = [free_port(), free_port(), free_port()];
-    let seed = format!("{NAME}:{}", ports[0]);
+/// gets SIGTERM leaves and exits cleanly; with cluster traffic on ports of its own if
+/// `split`. Hands node 1's addresses to `check` while all three run.
+fn three_processes(split: bool, check: impl FnOnce(&Joined, &Security)) {
+    let (pem, security) = tls();
 
-    let mut founder = node(ports[0], &pem, &seed);
+    let mut founder = node(split, &pem, None);
     founder.push(("RAFTOR_BOOTSTRAP_VOTERS", "3".to_owned()));
     let first = Process::start(&founder);
-    first.expect("joined");
+    let joined = Joined::of(&first);
+    let seed = Some(joined.address.as_str());
 
-    let mut vars = node(ports[1], &pem, &seed);
+    let mut vars = node(split, &pem, seed);
     vars.push(("RAFTOR_DEPOSIT", "alice:3".to_owned()));
     let second = Process::start(&vars);
     assert_eq!(second.expect("deposit"), "deposit alice 3 -> Ok(3)");
 
-    let mut vars = node(ports[2], &pem, &seed);
+    let mut vars = node(split, &pem, seed);
     vars.push(("RAFTOR_DEPOSIT", "alice:5".to_owned()));
     let mut third = Process::start(&vars);
     assert_eq!(
@@ -163,6 +184,7 @@ fn accounts_run_on_three_processes() {
         "deposit alice 5 -> Ok(8)",
         "the deposits met in one activation, on node 1"
     );
+    check(&joined, &security);
 
     third.terminate();
     assert_eq!(third.expect("left"), "left true");
@@ -170,13 +192,49 @@ fn accounts_run_on_three_processes() {
     drop((first, second));
 }
 
+/// Three processes on one port each (E6 AC-1, E5 AC-8). The one port also answers
+/// cluster RPCs.
+#[test]
+fn accounts_run_on_three_processes() {
+    three_processes(false, |joined, security| {
+        assert_eq!(joined.address, joined.grain);
+        assert!(asks_cluster_id(&joined.address, security));
+    });
+}
+
+/// Whether the node at `address` answers a raw request for the Cluster Id.
+fn asks_cluster_id(address: &str, security: &Security) -> bool {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut stream = raw(address, security, 98, Uuid::nil()).await;
+        answers(&mut stream, 4, &()).await
+    })
+}
+
+/// Three processes with cluster traffic on ports of its own (E6 AC-8). Each port serves
+/// only its kind: the grain port does not answer a cluster RPC that the cluster port does.
+#[test]
+fn accounts_run_on_split_ports() {
+    three_processes(true, |joined, security| {
+        assert_ne!(joined.address, joined.grain);
+        let asks = |address: &str| asks_cluster_id(address, security);
+        assert!(
+            asks(&joined.address),
+            "the cluster port refused a cluster RPC"
+        );
+        assert!(
+            !asks(&joined.grain),
+            "the grain port answered a cluster RPC"
+        );
+    });
+}
+
 /// `insecure_dev` with a seed other than the node itself is a cluster of several nodes,
 /// and the node refuses to start (E6 AC-7).
 #[test]
 fn insecure_dev_refuses_a_cluster() {
-    let port = free_port();
     let vars = [
-        ("RAFTOR_LISTEN", format!("127.0.0.1:{port}")),
+        ("RAFTOR_LISTEN", "127.0.0.1:0".to_owned()),
         ("RAFTOR_SEEDS", "localhost:1".to_owned()),
         ("RAFTOR_SECURITY", "insecure_dev".to_owned()),
     ];

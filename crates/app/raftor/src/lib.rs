@@ -132,6 +132,7 @@ pub use crate::server::Server;
 pub use crate::server::ServerConfig;
 pub use crate::server::ServerError;
 pub use crate::server::membership_addresses;
+pub use raftor_transport::TrafficKind;
 pub use raftor_transport::security;
 
 mod network;
