@@ -148,7 +148,7 @@ impl<C: ReplicaConfig> RaftNetworkV2<C> for Connection<C> {
         &mut self,
         vote: VoteOf<C>,
         snapshot: SnapshotOf<C, Cursor<Vec<u8>>>,
-        _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<C>, StreamingError<C>> {
         let request = SnapshotRequest::<C> {
@@ -157,7 +157,13 @@ impl<C: ReplicaConfig> RaftNetworkV2<C> for Connection<C> {
             data: snapshot.snapshot.into_inner(),
         };
         let request = encode(&request).map_err(|e| Unreachable::new(&e))?;
-        match self.call(GroupRequest::Snapshot(request), &option).await? {
+        // openraft closes the replication stream, for example when this node stops
+        // leading: the transfer stops with it.
+        let reply = tokio::select! {
+            reply = self.call(GroupRequest::Snapshot(request), &option) => reply?,
+            closed = cancel => return Err(StreamingError::Closed(closed)),
+        };
+        match reply {
             GroupReply::Snapshot(reply) => Ok(decode(&reply).map_err(|e| Unreachable::new(&e))?),
             _ => Err(StreamingError::Unreachable(mismatch())),
         }

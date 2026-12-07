@@ -163,8 +163,11 @@ impl<C: ReplicaConfig> Groups<C> {
     /// Answer `request` from node `from` to group `group`.
     ///
     /// Only a replica of a replicated shard is answered, and only from another replica; a
-    /// group opens for nothing else. A campaign starts only for the node the control state
-    /// names as owner.
+    /// group opens for nothing else. A campaign starts only for the node this node's control
+    /// state names as owner. A replica whose view lags may still help an old owner whose
+    /// view lags too. Such an owner writes under its old Epoch, which every record a newer
+    /// owner wrote refuses ([`check_write`](raftor_domain::storage::check_write)), as with
+    /// every Storage Provider (ADR 0007).
     ///
     /// # Errors
     ///
