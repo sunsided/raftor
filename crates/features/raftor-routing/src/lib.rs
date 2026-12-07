@@ -24,8 +24,10 @@ use std::sync::Arc;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::InterfaceId;
+use raftor_domain::control::ControlState;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
+use raftor_domain::control::Shard;
 
 mod inbound;
 mod outbound;
@@ -45,10 +47,28 @@ pub struct Route {
     pub shard: u64,
     /// The shard's Epoch; the owner rejects requests that carry another one.
     pub epoch: Epoch,
+    /// The Epoch the shard was last assigned an owner under ([`ControlState::assigned`]),
+    /// from this node's own table. Splits keep it, so grants of placed grains hold under it.
+    pub assigned: Epoch,
     /// The table version the route was read from.
     pub table_version: u64,
     /// The node a Handoff is moving the shard to; while set, the owner refuses calls.
     pub moving_to: Option<NodeId>,
+}
+
+impl Route {
+    /// The route to `shard` in `state`.
+    #[must_use]
+    pub fn new(state: &ControlState, shard: &Shard) -> Self {
+        Self {
+            owner: shard.owner,
+            shard: shard.first,
+            epoch: shard.epoch,
+            assigned: state.assigned(shard),
+            table_version: state.last_applied(),
+            moving_to: shard.moving_to,
+        }
+    }
 }
 
 /// Resolves grains to routes from a node's view of the control plane.
@@ -80,15 +100,7 @@ impl Router {
     #[must_use]
     pub fn route(&self, id: &GrainId) -> Option<Route> {
         let state = self.view.current();
-        let shard = state.shard_of(id)?;
-
-        Some(Route {
-            owner: shard.owner,
-            shard: shard.first,
-            epoch: shard.epoch,
-            table_version: state.last_applied(),
-            moving_to: shard.moving_to,
-        })
+        Some(Route::new(&state, state.shard_of(id)?))
     }
 
     /// Whether `owner` accepts calls of `interface` at `version`, as far as the control

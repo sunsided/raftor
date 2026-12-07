@@ -49,7 +49,9 @@ pub enum Command {
         /// Its new owner; must be active.
         owner: NodeId,
     },
-    /// Split `shard` in half in place, both halves with a new epoch (ADR 0003).
+    /// Split `shard` in half in place, both halves with a new epoch (ADR 0003). The halves
+    /// keep the parent's assignment Epoch ([`ControlState::assigned`](crate::control::ControlState::assigned)),
+    /// so grants of placed grains survive the split.
     Split {
         /// The shard.
         shard: u64,
