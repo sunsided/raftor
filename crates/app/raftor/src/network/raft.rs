@@ -405,7 +405,8 @@ pub(crate) struct ClusterPeer {
 /// # Errors
 ///
 /// Fails when the stream breaks, a frame does not decode, Raft stops, a peer that is not
-/// admitted sends an RPC only members may send, or a peer asks to join for another node.
+/// admitted sends an RPC only members may send, or a `Join` or `Drain` does not speak for
+/// the peer itself (see `speaks_for_itself`).
 pub(crate) async fn serve_control<C, S>(
     mut stream: S,
     control: Arc<RaftControlNode<C>>,
@@ -454,7 +455,8 @@ where
 /// Cluster Id, so it stays out until it joins again. Its vote could otherwise carry a
 /// higher term and depose the leader.
 ///
-/// The peer must also be in this node's Raft membership, as voter or learner. There is
+/// The peer must also be in this node's Raft membership, as voter or learner, and its
+/// certificate must name the host of its membership entry (issue #97). There is
 /// one exception, for replication only (`AppendEntries`, `InstallSnapshot`). A node that
 /// is not in its own membership accepts replication from any peer that states an id. Such
 /// a node is fresh, or a new learner. A new learner can apply the bootstrap long before
@@ -470,15 +472,19 @@ fn admitted<C: ControlConfig>(
         return false;
     }
 
-    match entry_address(control, peer.node) {
-        Some(address) => proves(peer, &address),
-        None => kind.replicates() && entry_address(control, control.id()).is_none(),
+    let watch = control.raft().metrics();
+    let metrics = watch.borrow_watched();
+    let membership = metrics.membership_config.membership();
+    match membership.get_node(&peer.node.0) {
+        Some(entry) => proves(peer, &entry.addr),
+        None => kind.replicates() && membership.get_node(&control.id().0).is_none(),
     }
 }
 
 /// The address in the Raft membership entry of `node`, if it has one.
 fn entry_address<C: ControlConfig>(control: &RaftControlNode<C>, node: NodeId) -> Option<String> {
-    let metrics = control.raft().metrics().borrow_watched().clone();
+    let watch = control.raft().metrics();
+    let metrics = watch.borrow_watched();
     let membership = metrics.membership_config.membership();
     membership.get_node(&node.0).map(|entry| entry.addr.clone())
 }

@@ -199,7 +199,8 @@ async fn a_closed_connection_is_replaced() {
 
 /// A caller whose certificate the cluster's CA signed, but for another name, cannot claim
 /// a member's node id: the owner refuses its grain connection (issue #97). The same
-/// caller with the member's certificate gets through.
+/// caller with the member's certificate gets through. So does a caller whose id has no
+/// address yet, such as a node that joined a moment ago: it impersonates no known node.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_impostor_cannot_claim_a_members_id() {
     let (_files, security, impostor) = tls_with_impostor();
@@ -209,20 +210,28 @@ async fn an_impostor_cannot_claim_a_members_id() {
         .zip(&nodes)
         .map(|(id, r)| (NodeId(id), format!("{NAME}:{}", r.address.port())))
         .collect();
-    let claims_node_1 = |security: &Security| {
+    let claims = |id: u64, security: &Security| {
         let network = TcpNetwork::with_addresses(security.clone(), book.clone());
         let node = Node::builder()
-            .cluster(NodeId(1), Arc::clone(&view), &network)
+            .cluster(NodeId(id), Arc::clone(&view), &network)
             .grain::<Account>()
             .build();
         (node, network)
     };
 
-    let (fake, _network) = claims_node_1(&impostor);
+    let (fake, _network) = claims(1, &impostor);
     let account: AccountRef = fake.get(5);
     assert_eq!(account.deposit(3).await, Err(CallError::Unavailable));
 
-    let (real, _network) = claims_node_1(&security);
+    let (real, _network) = claims(1, &security);
     let account: AccountRef = real.get(5);
     assert_eq!(account.deposit(3).await, Ok(3));
+
+    let (unknown, _network) = claims(9, &impostor);
+    let account: AccountRef = unknown.get(5);
+    assert_eq!(
+        account.deposit(4).await,
+        Ok(7),
+        "a node without an address was refused"
+    );
 }
