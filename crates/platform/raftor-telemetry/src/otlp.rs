@@ -134,7 +134,8 @@ pub(crate) fn link(span: &tracing::Span, cause: W3cContext) {
     span.add_link(remote(cause));
 }
 
-/// The span context that `context` names, as received from elsewhere.
+/// The span context that `context` names. The context comes from another task or node,
+/// so the span context is remote.
 fn remote(context: W3cContext) -> SpanContext {
     SpanContext::new(
         TraceId::from_bytes(context.trace_id),
