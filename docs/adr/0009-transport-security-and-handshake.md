@@ -267,8 +267,9 @@ reject mismatches.
     at most 16 MiB, and 10 s for the TLS handshake and the hello.
   - A client keeps one connection to one gateway. It moves to the next only when it
     cannot open a connection: dial, TLS or hello, each attempt bounded by 10 s. A
-    gateway that hangs is passed over by the next call. A call that was written is
-    never sent again; if its connection fails, the call fails with `Unavailable`, so it runs at
+    gateway that hangs is passed over by the next call. A connection whose call got no
+    answer in time is dropped, and the next call opens a new one. A call that was
+    written is never sent again; if its connection fails, the call fails with `Unavailable`, so it runs at
     most once. Stopping a gateway closes its client connections. A one-way message
     fails at once on a client, since a gateway answers only calls, and a local grain
     type cannot be registered on a client.
