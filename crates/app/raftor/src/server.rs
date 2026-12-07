@@ -32,6 +32,7 @@ use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver as _;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
+use raftor_control::RaftLease;
 use raftor_domain::control::Command;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
@@ -74,6 +75,26 @@ const ELECTION_MIN_MS: u64 = 1_000;
 
 /// The longest election timeout, in milliseconds.
 const ELECTION_MAX_MS: u64 = 2_000;
+
+/// The node Lease period `L` (ADR 0004): a node that has not heard from the leader for this
+/// long, or a leader without a quorum's acknowledgement, stops serving. Above the longest
+/// election timeout, so a leader change does not expire leases, and with
+/// [`LEASE_DRIFT`] at most `raftor_membership::DEAD_AFTER`, so a node is declared dead,
+/// and its Shards reassigned, only once it has stopped serving.
+const LEASE: Duration = Duration::from_secs(3);
+
+/// The clock drift and process pause that [`LEASE`] leaves room for before the leader
+/// declares a silent node dead.
+const LEASE_DRIFT: Duration = Duration::from_secs(2);
+
+const _: () = assert!(
+    LEASE.as_millis() > Duration::from_millis(ELECTION_MAX_MS).as_millis(),
+    "a leader change must not expire leases"
+);
+const _: () = assert!(
+    LEASE.saturating_add(LEASE_DRIFT).as_millis() <= raftor_membership::DEAD_AFTER.as_millis(),
+    "a node must stop serving before it is declared dead"
+);
 
 /// How often a joined node checks whether it applied the bootstrap yet.
 const APPLY_POLL: Duration = Duration::from_millis(10);
@@ -191,10 +212,11 @@ impl Server {
         let network = TcpNetwork::new(security, membership_addresses(Arc::clone(&slot)));
         let control = Arc::new(open_raft(id, &network, config).await?);
         slot.get_or_init(|| Arc::clone(&control));
-        let builder =
-            Node::builder()
-                .runtime(Arc::clone(&runtime))
-                .cluster(id, control.clone(), &network);
+        let lease = RaftLease::new(control.raft().clone(), LEASE);
+        let builder = Node::builder()
+            .runtime(Arc::clone(&runtime))
+            .cluster(id, control.clone(), &network)
+            .lease(Arc::new(lease));
         let builder = register(builder);
         let cluster_size = config.cluster_size();
         if cluster_size > 1 && builder.single_node_only() {

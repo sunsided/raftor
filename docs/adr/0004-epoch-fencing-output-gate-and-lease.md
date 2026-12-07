@@ -65,3 +65,8 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   `raftor-membership` (5 s); crash reassignment (ROADMAP step 5) must not move a dead
   node's shards earlier than that. The simulation checks that a partitioned follower and
   a partitioned leader keep the lease for at least `L / 2` and lose it within `L` more.
+- 2026-12-07: `Server` installs the Lease (issue #135). Before this, only the simulation
+  built a `RaftLease`, and a server node kept serving while it was cut off. The period
+  `L` is 3 s, above the longest election timeout (2 s), with 2 s left for drift and
+  pauses before `DEAD_AFTER` (5 s). Compile-time assertions keep the constants in that
+  order.
