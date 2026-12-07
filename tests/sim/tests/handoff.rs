@@ -86,6 +86,8 @@ fn ask_owner(
         shard: shard.first,
         epoch: shard.epoch,
         table_version: leader.current().last_applied(),
+        from: shard.owner,
+        granted: false,
     };
     let owner = shard.owner;
 

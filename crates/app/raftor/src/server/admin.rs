@@ -10,7 +10,7 @@
 //! | `/api/shards` | the shard table: range, owner, Epoch, Handoff target |
 //! | `/api/handoffs` | the shards being handed off |
 //! | `/api/activations` | the activations of each grain type, on this node only |
-//! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables ([`sql`]) |
+//! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables (module `sql`) |
 //!
 //! Members, shards and Handoffs are this node's view of the control state, so every node
 //! answers the same once it has applied the same log. Node ids and shard hashes are JSON

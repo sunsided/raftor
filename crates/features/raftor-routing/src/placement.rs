@@ -1,0 +1,484 @@
+//! [`Placements`]: where grains of a non-owner [`Placement`] run (issue #127).
+//!
+//! The Shard Owner is the directory of its shard. A call to such a grain goes to the owner,
+//! which either runs it itself or answers with the node it placed the grain on
+//! ([`Response::Placed`]); the caller then sends the call there, granted. The node holding
+//! the grant runs the grain while the grant's shard keeps its Epoch, is not moving, and the
+//! node itself is active; the host's `retire_moved` retires it otherwise.
+//!
+//! The directory lives in memory only. Every change that can lose it gives the shard a new
+//! Epoch, which voids every grant made under the old one: a Handoff, a crash
+//! reassignment, and a restart of the owner, which commits [`Command::Renew`] before it
+//! places anything. A node that has not yet applied the new Epoch may still run the grain,
+//! so the owner places a grain only once [`Placements::wait`] has passed since it first saw
+//! the shard's Epoch, and moves a grain off a node that stopped being active only once the
+//! wait has passed since it first saw that. With the wait at least the lease plus its clock
+//! drift, a node that missed the change has fenced itself by then.
+//!
+//! Each wait starts when this node applied the change ([`Placements::observe`], on every
+//! table change), not at the next call.
+//!
+//! Grants and directory entries that a new Epoch voided are dropped at the next table
+//! change, and so are the sightings of shards this node no longer owns. shortcut: valid
+//! ones stay for as long as their Epoch, also after the activation
+//! deactivated, so both grow with the grains placed per shard Epoch. Removing them on
+//! deactivation needs the host to tell the owner (issue #141).
+//!
+//! [`Response::Placed`]: raftor_domain::remote::Response::Placed
+//! [`Command::Renew`]: raftor_domain::control::Command::Renew
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+
+use raftor_domain::Epoch;
+use raftor_domain::GrainId;
+use raftor_domain::GrainTypeId;
+use raftor_domain::control::ControlState;
+use raftor_domain::control::NodeId;
+use raftor_domain::control::Status;
+use raftor_domain::remote::Placement;
+use raftor_rt::Instant;
+use raftor_rt::RuntimeRef;
+
+use crate::Route;
+
+/// The placement of each grain type, and what this node knows of placed grains.
+#[derive(Default)]
+pub struct Placements {
+    /// The placement of each registered grain type; a type not listed is
+    /// [`Placement::Owner`].
+    types: HashMap<GrainTypeId, Placement>,
+    /// How long the owner waits after an Epoch change, or after a host stopped being
+    /// active, before it places a grain anew.
+    wait: Duration,
+    /// The incarnation this node drew at its start; while the control state lists another
+    /// one for it, its shards still carry the Epochs of its earlier run, and it places
+    /// nothing. `None` for a node whose earlier runs placed nothing it could have lost.
+    incarnation: Option<u64>,
+    /// Time, for decisions made without a call; `None` where every type runs on its
+    /// owner.
+    clock: Option<RuntimeRef>,
+    /// Grants and the directory.
+    book: Mutex<Book>,
+}
+
+/// What a node knows of placed grains.
+#[derive(Debug, Default)]
+struct Book {
+    /// The grains this node runs, each with the route it was placed under.
+    grants: HashMap<GrainId, Route>,
+    /// Where each grain of the shards this node owns runs, with the Epoch it was placed
+    /// under; an entry of another Epoch is void.
+    directory: HashMap<GrainId, (NodeId, Epoch)>,
+    /// For each shard, by first hash, the Epoch this node last saw and when it first did.
+    seen: HashMap<u64, (Epoch, Instant)>,
+    /// When this node first saw each host of a directory entry not active.
+    gone: HashMap<NodeId, Instant>,
+}
+
+/// What the Shard Owner does with a call to a grain it places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Run it here: this node holds the grant now.
+    Here,
+    /// Send the caller to that node.
+    There(NodeId),
+    /// Decide again after that long.
+    Wait(Duration),
+    /// Decide again once this node applied a newer table: it has not renewed its shards
+    /// since it started.
+    Renewing,
+}
+
+impl Placements {
+    /// Grains of `types` placed by their placement; the owner waits `wait` after an Epoch
+    /// change before it places one, as `clock` tells. A node that restarts with the
+    /// directory lost passes the `incarnation` it commits at start ([`Command::Renew`]).
+    ///
+    /// [`Command::Renew`]: raftor_domain::control::Command::Renew
+    #[must_use]
+    pub fn new(
+        types: HashMap<GrainTypeId, Placement>,
+        wait: Duration,
+        incarnation: Option<u64>,
+        clock: RuntimeRef,
+    ) -> Self {
+        Self {
+            types,
+            wait,
+            incarnation,
+            clock: Some(clock),
+            book: Mutex::default(),
+        }
+    }
+
+    /// Whether node `local`, owning `grain`'s shard under `route` in `state`, places the
+    /// grain on itself now, for a run without a call ([`Remote::claim`]).
+    ///
+    /// [`Remote::claim`]: raftor_domain::remote::Remote::claim
+    pub(crate) fn claim(&self, grain: &GrainId, route: Route, state: &ControlState) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+
+        let now = clock.read();
+        self.decide(grain, route, route.owner, state, now) == Decision::Here
+    }
+
+    /// How long the owner waits after an Epoch change before it places a grain.
+    pub(crate) fn wait(&self) -> Duration {
+        self.wait
+    }
+
+    /// The placement of `grain`'s type.
+    pub(crate) fn of(&self, grain: &GrainId) -> Placement {
+        self.types.get(&grain.type_id).copied().unwrap_or_default()
+    }
+
+    /// The Epoch of the grant node `local` holds for `grain`, if it is still valid on
+    /// `state` under `route`: same shard, same Epoch, not moving, and `local` active or
+    /// the owner. A leaving owner keeps running its grains until their shard's Handoff
+    /// begins, as it does for grains of [`Placement::Owner`].
+    pub(crate) fn granted(
+        &self,
+        grain: &GrainId,
+        route: &Route,
+        state: &ControlState,
+        local: NodeId,
+    ) -> Option<Epoch> {
+        let grant = *self.lock().grants.get(grain)?;
+        let valid = grant.shard == route.shard
+            && grant.epoch == route.epoch
+            && route.moving_to.is_none()
+            && (route.owner == local || state.status(local) == Some(Status::Active));
+
+        valid.then_some(grant.epoch)
+    }
+
+    /// Record that this node runs `grain`, placed under `route`.
+    pub(crate) fn grant(&self, grain: &GrainId, route: Route) {
+        self.lock().grants.insert(grain.clone(), route);
+    }
+
+    /// Where node `local`, owning `grain`'s shard under `route` in `state`, runs a call to
+    /// it from node `from` at `now`.
+    pub(crate) fn decide(
+        &self,
+        grain: &GrainId,
+        route: Route,
+        from: NodeId,
+        state: &ControlState,
+        now: Instant,
+    ) -> Decision {
+        let local = route.owner;
+        if self
+            .incarnation
+            .is_some_and(|incarnation| state.incarnation(local) != Some(incarnation))
+        {
+            return Decision::Renewing;
+        }
+
+        let mut book = self.lock();
+        let placed = book
+            .directory
+            .get(grain)
+            .filter(|(_, epoch)| *epoch == route.epoch)
+            .map(|(node, _)| *node);
+        if let Some(node) = placed {
+            if node == local {
+                book.grants.insert(grain.clone(), route);
+                return Decision::Here;
+            }
+
+            if state.status(node) == Some(Status::Active) {
+                book.gone.remove(&node);
+                return Decision::There(node);
+            }
+
+            let left = self.left(*book.gone.entry(node).or_insert(now), now);
+            if !left.is_zero() {
+                return Decision::Wait(left);
+            }
+        }
+
+        let seen = book.seen.entry(route.shard).or_insert((route.epoch, now));
+        if seen.0 != route.epoch {
+            *seen = (route.epoch, now);
+        }
+        let left = self.left(seen.1, now);
+        if !left.is_zero() {
+            return Decision::Wait(left);
+        }
+
+        let node = self.target(grain, from, local, state);
+        book.directory.insert(grain.clone(), (node, route.epoch));
+        book.gone.remove(&node);
+        if node != local {
+            return Decision::There(node);
+        }
+
+        book.grants.insert(grain.clone(), route);
+        Decision::Here
+    }
+
+    /// The node to place `grain` on, for a call from `from` to owner `local`: the caller
+    /// for [`Placement::PreferLocal`] if it is active and at least as new as the owner,
+    /// else the owner.
+    fn target(&self, grain: &GrainId, from: NodeId, local: NodeId, state: &ControlState) -> NodeId {
+        let near = self.of(grain) == Placement::PreferLocal
+            && state.status(from) == Some(Status::Active)
+            && state.at_least_as_new(from, local);
+
+        if near { from } else { local }
+    }
+
+    /// Note what changed in `state`, seen by node `local` now: the shards it owns whose
+    /// Epoch changed, and the hosts of its directory that stopped or started being
+    /// active. Call it on every table change, so that each wait starts when the change
+    /// was applied, not at the next call; [`Placements::decide`] notes what it finds
+    /// unnoted as a fallback.
+    pub(crate) fn observe(&self, state: &ControlState, local: NodeId) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        if self
+            .types
+            .values()
+            .all(|placement| *placement == Placement::Owner)
+        {
+            return;
+        }
+
+        self.note(state, local, clock.read());
+    }
+
+    /// [`Placements::observe`] at `now`; also drops the grants and directory entries that a
+    /// new Epoch voided.
+    fn note(&self, state: &ControlState, local: NodeId, now: Instant) {
+        let mut book = self.lock();
+        let current = |grain: &GrainId, epoch: Epoch| {
+            state
+                .shard_of(grain)
+                .is_some_and(|shard| shard.epoch == epoch)
+        };
+        book.grants
+            .retain(|grain, route| current(grain, route.epoch));
+        book.directory
+            .retain(|grain, (_, epoch)| current(grain, *epoch));
+
+        for shard in state.shards().filter(|shard| shard.owner == local) {
+            let seen = book.seen.entry(shard.first).or_insert((shard.epoch, now));
+            if seen.0 != shard.epoch {
+                *seen = (shard.epoch, now);
+            }
+        }
+
+        book.seen.retain(|first, _| {
+            state
+                .shard(*first)
+                .is_some_and(|shard| shard.owner == local)
+        });
+        // A host active again starts a fresh wait when it next goes.
+        book.gone
+            .retain(|node, _| state.status(*node) != Some(Status::Active));
+        let hosts: Vec<NodeId> = book.directory.values().map(|(node, _)| *node).collect();
+        for host in hosts {
+            if state.status(host) != Some(Status::Active) {
+                book.gone.entry(host).or_insert(now);
+            }
+        }
+    }
+
+    /// What is left at `now` of the wait that started at `since`.
+    fn left(&self, since: Instant, now: Instant) -> Duration {
+        self.wait
+            .saturating_sub(now.saturating_duration_since(since))
+    }
+
+    /// The book. A panic while it was held leaves it whole, so a poisoned lock is used as
+    /// is.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The owner's decisions: when it waits, and where it places.
+
+    use raftor_domain::GrainKey;
+    use raftor_domain::Uuid;
+    use raftor_domain::control::Command;
+    use raftor_domain::control::Settings;
+    use raftor_rt::MonotonicClock as _;
+    use raftor_rt::TokioRuntime;
+
+    use super::*;
+
+    /// The wait after an Epoch change in these tests.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A cluster of nodes 1 to 3, node 1 owning every shard, after `more` commands.
+    fn cluster(more: &[Command]) -> ControlState {
+        let mut state = ControlState::default();
+        let bootstrap = Command::Bootstrap {
+            cluster_id: Uuid::from_u128(1),
+            node: NodeId(1),
+            settings: Settings { voters: 1 },
+        };
+        let joins = [2, 3].map(|node| Command::Join { node: NodeId(node) });
+        let commands = [bootstrap]
+            .into_iter()
+            .chain(joins)
+            .chain(more.iter().copied());
+        for (index, command) in (1..).zip(commands) {
+            state.apply(index, command).unwrap();
+        }
+
+        state
+    }
+
+    /// The grain of the tests, of type 9.
+    fn grain() -> GrainId {
+        GrainId::new(GrainTypeId(9), GrainKey::from_u64(1))
+    }
+
+    /// The route to [`grain`] in `state`.
+    fn route(state: &ControlState) -> Route {
+        let shard = state.shard_of(&grain()).unwrap();
+        Route {
+            owner: shard.owner,
+            shard: shard.first,
+            epoch: shard.epoch,
+            table_version: state.last_applied(),
+            moving_to: shard.moving_to,
+        }
+    }
+
+    /// Placements of type 9 as `placement`, waiting [`WAIT`], for a node that drew
+    /// `incarnation` if any.
+    fn placements(placement: Placement, incarnation: Option<u64>) -> Placements {
+        Placements::new(
+            HashMap::from([(GrainTypeId(9), placement)]),
+            WAIT,
+            incarnation,
+            std::sync::Arc::new(TokioRuntime::new()),
+        )
+    }
+
+    /// The owner places nothing until the wait since it first saw the shard's Epoch has
+    /// passed, and waits anew when the Epoch changes.
+    #[test]
+    fn waits_after_an_epoch_change() {
+        let placements = placements(Placement::PreferLocal, None);
+        let state = cluster(&[]);
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let decide = |state: &ControlState, now| {
+            placements.decide(&grain(), route(state), NodeId(2), state, now)
+        };
+
+        assert_eq!(decide(&state, start), Decision::Wait(WAIT));
+        assert_eq!(
+            decide(&state, at(4)),
+            Decision::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(decide(&state, at(5)), Decision::There(NodeId(2)));
+
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 1,
+        }]);
+        assert_eq!(
+            decide(&renewed, at(6)),
+            Decision::Wait(WAIT),
+            "the entry is void"
+        );
+        assert_eq!(decide(&renewed, at(11)), Decision::There(NodeId(2)));
+    }
+
+    /// A table change noted on arrival starts the wait then, not at the next call.
+    #[test]
+    fn the_wait_starts_when_the_change_is_noted() {
+        let placements = placements(Placement::PreferLocal, None);
+        let start = TokioRuntime::new().read();
+        let state = cluster(&[]);
+        placements.note(&state, NodeId(1), start);
+
+        let later = start.checked_add(WAIT).unwrap();
+        let decided = placements.decide(&grain(), route(&state), NodeId(2), &state, later);
+        assert_eq!(decided, Decision::There(NodeId(2)));
+    }
+
+    /// A grain on a host that stopped being active moves only once the wait since that was
+    /// first seen has passed.
+    #[test]
+    fn waits_before_moving_off_a_host_gone() {
+        let placements = placements(Placement::PreferLocal, None);
+        let start = TokioRuntime::new().read();
+        let at = |secs| start.checked_add(Duration::from_secs(secs)).unwrap();
+        let state = cluster(&[]);
+        let decide = |state: &ControlState, from, now| {
+            placements.decide(&grain(), route(state), NodeId(from), state, now)
+        };
+        assert_eq!(decide(&state, 2, at(0)), Decision::Wait(WAIT));
+        assert_eq!(decide(&state, 2, at(5)), Decision::There(NodeId(2)));
+
+        let gone = cluster(&[Command::Drain { node: NodeId(2) }]);
+        assert_eq!(decide(&gone, 3, at(10)), Decision::Wait(WAIT));
+        assert_eq!(decide(&gone, 3, at(15)), Decision::There(NodeId(3)));
+        assert_eq!(
+            decide(&gone, 2, at(16)),
+            Decision::There(NodeId(3)),
+            "it stays"
+        );
+    }
+
+    /// The caller gets the grain only if the type prefers it and the caller is active;
+    /// otherwise the owner keeps it.
+    #[test]
+    fn places_near_the_caller_only_when_it_may() {
+        let start = TokioRuntime::new().read();
+        let later = start.checked_add(WAIT).unwrap();
+        let leaving = cluster(&[Command::Drain { node: NodeId(2) }]);
+        let state = cluster(&[]);
+        let cases = [
+            (Placement::PreferLocal, &state, Decision::There(NodeId(2))),
+            (Placement::Owner, &state, Decision::Here),
+            (Placement::PreferLocal, &leaving, Decision::Here),
+        ];
+
+        for (placement, state, expected) in cases {
+            let placements = placements(placement, None);
+            let route = route(state);
+            assert_eq!(
+                placements.decide(&grain(), route, NodeId(2), state, start),
+                Decision::Wait(WAIT)
+            );
+            let decided = placements.decide(&grain(), route, NodeId(2), state, later);
+            assert_eq!(decided, expected, "{placement:?}");
+        }
+    }
+
+    /// A restarted owner places nothing until the control state lists its incarnation.
+    #[test]
+    fn a_restarted_owner_waits_for_its_renewal() {
+        let placements = placements(Placement::PreferLocal, Some(7));
+        let now = TokioRuntime::new().read();
+        let earlier = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 6,
+        }]);
+        let decided = placements.decide(&grain(), route(&earlier), NodeId(2), &earlier, now);
+        assert_eq!(decided, Decision::Renewing);
+
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 7,
+        }]);
+        let decided = placements.decide(&grain(), route(&renewed), NodeId(2), &renewed, now);
+        assert_eq!(decided, Decision::Wait(WAIT));
+    }
+}

@@ -157,4 +157,17 @@ impl PeerClient for TcpNetwork {
                 .await
         })
     }
+
+    fn renew<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        incarnation: u64,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        Box::pin(async move {
+            self.shared
+                .membership(None, peer, RpcType::Renew, &(node.0, incarnation))
+                .await
+        })
+    }
 }

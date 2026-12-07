@@ -41,6 +41,8 @@ mod control {
         Begin(usize, usize),
         /// Complete a shard's Handoff.
         Complete(usize),
+        /// Renew a member's shards.
+        Renew(usize),
     }
 
     /// Any [`Op`], splits weighted up so that tables get deep.
@@ -54,6 +56,7 @@ mod control {
             4 => pick().prop_map(Op::Split),
             2 => (pick(), pick()).prop_map(|(s, n)| Op::Begin(s, n)),
             2 => pick().prop_map(Op::Complete),
+            1 => pick().prop_map(Op::Renew),
         ]
     }
 
@@ -103,6 +106,10 @@ mod control {
             },
             Op::Complete(s) => Command::CompleteHandoff {
                 shard: shard(state, s),
+            },
+            Op::Renew(n) => Command::Renew {
+                node: member(state, n),
+                incarnation: 1,
             },
         }
     }
@@ -404,5 +411,69 @@ mod control {
             None,
             "Assign ends the Handoff"
         );
+    }
+
+    /// `Renew` gives the node's shards, and only those, a new Epoch, and records its
+    /// incarnation; a non-member cannot renew.
+    #[test]
+    fn renew_moves_only_the_nodes_epochs() {
+        let mut state = bootstrapped();
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+        let assign = Command::Assign {
+            shard: 0,
+            owner: NodeId(2),
+        };
+        state.apply(3, assign).unwrap();
+        let last = state.shards().last().unwrap().first;
+        assert_eq!(state.incarnation(FOUNDER), None);
+
+        let renew = Command::Renew {
+            node: FOUNDER,
+            incarnation: 9,
+        };
+        state.apply(4, renew).unwrap();
+        assert_eq!(epoch_at(&state, last), Epoch(4));
+        assert_eq!(
+            epoch_at(&state, 0),
+            Epoch(3),
+            "node 2's shard keeps its Epoch"
+        );
+        assert_eq!(state.incarnation(FOUNDER), Some(9));
+
+        let stranger = Command::Renew {
+            node: NodeId(8),
+            incarnation: 1,
+        };
+        assert_eq!(
+            state.apply(5, stranger),
+            Err(Rejection::UnknownNode(NodeId(8)))
+        );
+
+        let begin = Command::BeginHandoff {
+            shard: last,
+            to: NodeId(2),
+        };
+        state.apply(6, begin).unwrap();
+        state
+            .apply(
+                7,
+                Command::Renew {
+                    node: FOUNDER,
+                    incarnation: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            epoch_at(&state, last),
+            Epoch(4),
+            "a moving shard keeps its Epoch"
+        );
+
+        state.apply(8, Command::Dead { node: NodeId(2) }).unwrap();
+        let dead = Command::Renew {
+            node: NodeId(2),
+            incarnation: 1,
+        };
+        assert_eq!(state.apply(9, dead), Err(Rejection::DeadNode(NodeId(2))));
     }
 }

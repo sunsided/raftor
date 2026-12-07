@@ -153,9 +153,12 @@ pub struct ControlState {
     /// gaps or overlaps.
     shards: BTreeMap<u64, Shard>,
     /// The interface versions each member stated it accepts ([`Command::Serve`]); a member
-    /// that stated none is not listed. Last, so that a snapshot without it decodes with an
-    /// empty map appended.
+    /// that stated none is not listed. Last but one, so that a snapshot without it and
+    /// [`ControlState::incarnations`] decodes with two empty maps appended.
     serves: BTreeMap<NodeId, BTreeMap<InterfaceId, Versions>>,
+    /// The incarnation each member last renewed its shards under ([`Command::Renew`]).
+    /// Last, so that a snapshot without it decodes with an empty map appended.
+    incarnations: BTreeMap<NodeId, u64>,
 }
 
 impl ControlState {
@@ -203,6 +206,7 @@ impl ControlState {
                 interface,
                 versions,
             } => self.serve(node, interface, versions),
+            Command::Renew { node, incarnation } => self.renew(epoch, node, incarnation),
         }
     }
 
@@ -276,6 +280,14 @@ impl ControlState {
         }
 
         per_shard
+    }
+
+    /// The incarnation `node` last renewed its shards under ([`Command::Renew`]); `None`
+    /// before its first renewal. A restarted node places no grain until this is the one it
+    /// drew at its start, since only then are the activations its earlier run placed retired.
+    #[must_use]
+    pub fn incarnation(&self, node: NodeId) -> Option<u64> {
+        self.incarnations.get(&node).copied()
     }
 
     /// The versions of `interface` that `node` accepts; `None` when it stated none, as a
@@ -358,6 +370,22 @@ impl ControlState {
 
         self.members.remove(&node);
         self.serves.remove(&node);
+        self.incarnations.remove(&node);
+
+        Ok(())
+    }
+
+    /// Give every shard `node` owns and is not handing off `epoch`, and record
+    /// `incarnation` for it; a dead node cannot renew.
+    fn renew(&mut self, epoch: Epoch, node: NodeId, incarnation: u64) -> Result<(), Rejection> {
+        self.require_alive(node)?;
+        // A moving shard is skipped: no grant holds while it moves, and its Handoff ends
+        // with a new Epoch either way.
+        let owned = |shard: &&mut Shard| shard.owner == node && shard.moving_to.is_none();
+        for shard in self.shards.values_mut().filter(owned) {
+            shard.epoch = epoch;
+        }
+        self.incarnations.insert(node, incarnation);
 
         Ok(())
     }

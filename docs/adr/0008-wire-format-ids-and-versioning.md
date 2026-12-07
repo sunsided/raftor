@@ -132,3 +132,13 @@ application error from an infrastructure error.
   - The rollout of this change itself needs one last full restart. Older builds cannot
     decode `Command::Serve` in the log and would stop applying it. Snapshots move to
     format 2, and format 1 still loads.
+- 2026-12-07: Placement (issue #127) changes three formats, so its rollout needs a full
+  restart too:
+  - Call frames move to format 3. A call carries the sending node's id and a `granted`
+    flag, and a new answer kind, `Placed`, names the node that runs the grain. A node on
+    format 2 refuses the frames of format 3.
+  - `Command::Renew` is appended to the log's command enum. An older build cannot decode
+    it.
+  - Snapshots move to format 3, which adds the incarnations of members. Formats 2 and 1
+    still load.
+  - The membership RPC 10 asks the leader to commit a `Renew`.

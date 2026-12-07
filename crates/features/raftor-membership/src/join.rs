@@ -89,6 +89,25 @@ pub trait PeerClient: Send + Sync {
             io::ErrorKind::Unsupported,
         ))))
     }
+
+    /// Ask the node at `peer` to commit that `node` restarted as `incarnation`
+    /// ([`announce`](crate::announce())). Unsupported unless implemented.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached or fails to commit; by default with
+    /// [`io::ErrorKind::Unsupported`].
+    fn renew<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        incarnation: u64,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        let _ = (peer, node, incarnation);
+        Box::pin(std::future::ready(Err(io::Error::from(
+            io::ErrorKind::Unsupported,
+        ))))
+    }
 }
 
 /// Who this node is and whether it may found a cluster.

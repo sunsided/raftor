@@ -82,6 +82,21 @@ pub enum Command {
         /// The versions it accepts.
         versions: Versions,
     },
+    /// Give every shard `node` owns a new Epoch, as the node does at every start (issue
+    /// #127): activations another node runs for it under the old Epoch then retire, since
+    /// the restarted node lost its record of them. A shard it is handing off is skipped: no
+    /// grant holds for a shard while it moves, and its Handoff ends with a new Epoch, so it
+    /// needs no renewal. A dead node cannot renew. Appended last: an older build cannot
+    /// decode it (ADR 0008).
+    Renew {
+        /// The restarted node.
+        node: NodeId,
+        /// A number the node drew at this start, so that it tells its own renewal from one
+        /// of an earlier start ([`ControlState::incarnation`]).
+        ///
+        /// [`ControlState::incarnation`]: crate::control::ControlState::incarnation
+        incarnation: u64,
+    },
 }
 
 impl fmt::Display for Command {
@@ -113,6 +128,7 @@ impl fmt::Display for Command {
                 "node {} serves interface {} at versions {}..={}",
                 node.0, interface.0, versions.min, versions.max
             ),
+            Self::Renew { node, .. } => write!(f, "renew the shards of node {}", node.0),
         }
     }
 }

@@ -46,12 +46,21 @@ fn request() -> impl Strategy<Value = Request> {
             },
         );
 
-    (call, any::<u64>(), any::<u64>(), any::<u64>()).prop_map(
-        |(call, shard, epoch, table_version)| Request {
+    let route = (
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        any::<bool>(),
+    );
+    (call, route).prop_map(
+        |(call, (shard, epoch, table_version, from, granted))| Request {
             call,
             shard,
             epoch: Epoch(epoch),
             table_version,
+            from: NodeId(from),
+            granted,
         },
     )
 }
@@ -73,6 +82,7 @@ fn response() -> impl Strategy<Value = Response> {
         prop::collection::vec(any::<u8>(), 0..256).prop_map(Response::Reply),
         any::<u64>().prop_map(|table_version| Response::Stale { table_version }),
         any::<u64>().prop_map(|to| Response::Moving { to: NodeId(to) }),
+        any::<u64>().prop_map(|node| Response::Placed { node: NodeId(node) }),
     ]
 }
 
@@ -128,6 +138,8 @@ fn an_impossible_chain_count_is_refused() {
         shard: 0,
         epoch: Epoch(0),
         table_version: 0,
+        from: NodeId(2),
+        granted: false,
     };
     let mut bytes = Message::Call {
         id: 0,
@@ -166,6 +178,8 @@ fn a_chain_count_at_the_bound() {
         shard: 0,
         epoch: Epoch(0),
         table_version: 0,
+        from: NodeId(2),
+        granted: false,
     };
     let bytes = Message::Call {
         id: 0,

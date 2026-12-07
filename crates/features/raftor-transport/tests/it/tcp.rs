@@ -43,6 +43,8 @@ fn request(n: u8) -> Request {
         shard: 0,
         epoch: Epoch(1),
         table_version: 1,
+        from: raftor_domain::control::NodeId(2),
+        granted: false,
     }
 }
 

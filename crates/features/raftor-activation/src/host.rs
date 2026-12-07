@@ -423,6 +423,17 @@ impl Host {
                 .is_some_and(|remote| remote.is_remote(grain))
     }
 
+    /// Whether this node may run `grain` without a call that names it, as for a due
+    /// reminder: it is of a type registered here and the [`Remote`], if any, claims it
+    /// ([`Remote::claim`]).
+    pub(crate) fn claims(&self, grain: &GrainId) -> bool {
+        self.by_grain_type.contains_key(&grain.type_id)
+            && self
+                .remote
+                .as_ref()
+                .is_none_or(|remote| remote.claim(grain))
+    }
+
     /// The host's settings.
     pub(crate) fn config(&self) -> Config {
         self.config

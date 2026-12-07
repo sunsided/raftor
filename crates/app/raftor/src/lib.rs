@@ -86,8 +86,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::time::Duration;
 
 pub use raftor_activation::Config;
 pub use raftor_activation::ExclusiveContext;
@@ -114,6 +116,7 @@ pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::reminder;
 pub use raftor_domain::reminder::ReminderStorage;
+pub use raftor_domain::remote::Placement;
 pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
@@ -130,11 +133,13 @@ use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
 use raftor_routing::Inbound;
 use raftor_routing::Outbound;
+use raftor_routing::Placements;
 use raftor_routing::Router;
 
 pub use crate::network::AddressBook;
 pub use crate::network::Dial;
 pub use crate::network::Listener;
+use crate::network::Loopback;
 pub use crate::network::MemoryNetwork;
 pub use crate::network::Network;
 pub use crate::network::RaftConnection;
@@ -222,6 +227,13 @@ pub struct NodeBuilder {
     cluster: Option<Cluster>,
     /// The node's Lease; `None` serves always.
     lease: Option<Arc<dyn Lease>>,
+    /// The placement of each registered grain type (issue #127).
+    placements: HashMap<GrainTypeId, Placement>,
+    /// How long a Shard Owner waits after an Epoch change before it places a grain; see
+    /// [`Placements`].
+    placement_wait: Duration,
+    /// The incarnation this node commits at start; see [`Placements::new`].
+    incarnation: Option<u64>,
 }
 
 /// A node's place in a cluster.
@@ -321,18 +333,33 @@ impl NodeBuilder {
     #[must_use]
     pub fn grain<G: Grain>(mut self) -> Self {
         self.grains.push(Box::new(HostBuilder::grain::<G>));
+        self.placements.insert(G::TYPE_ID, G::PLACEMENT);
         self
     }
 
-    /// Build the node. Must run inside a tokio runtime with the time driver enabled.
+    /// Place grains of [`Placement::PreferLocal`] types only once `wait` has passed since a
+    /// shard's Epoch changed, and only once the control state lists `incarnation` for this
+    /// node (issue #127); see [`Placements`]. [`Server`] sets both: `wait` to its Lease
+    /// plus drift, and commits [`Command::Renew`] with a fresh `incarnation` at every
+    /// start. A node built otherwise that holds a Lease and can restart under the same id
+    /// must do the same; without this call it waits for nothing.
     ///
-    /// # Panics
-    ///
-    /// Panics if two registered grain types share a type id or an interface id, or if the
-    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
-    /// view already names more than one member (ADR 0007).
+    /// [`Command::Renew`]: raftor_domain::control::Command::Renew
     #[must_use]
-    pub fn build(self) -> Node {
+    pub fn placement(mut self, wait: Duration, incarnation: u64) -> Self {
+        self.placement_wait = wait;
+        self.incarnation = Some(incarnation);
+        self
+    }
+
+    /// Panic on settings that do not fit together; see [`NodeBuilder::build`].
+    fn check(&self) {
+        assert!(
+            self.placement_wait < self.config.call_timeout,
+            "the placement wait {:?} is not below the call timeout {:?}",
+            self.placement_wait,
+            self.config.call_timeout
+        );
         if let Some(cluster) = &self.cluster {
             let members = cluster.view.current().members().count();
             assert!(
@@ -341,6 +368,20 @@ impl NodeBuilder {
                  (ADR 0007)"
             );
         }
+    }
+
+    /// Build the node. Must run inside a tokio runtime with the time driver enabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two registered grain types share a type id or an interface id, or if the
+    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
+    /// view already names more than one member (ADR 0007), or if the placement wait
+    /// ([`NodeBuilder::placement`]) is not below the call timeout, so that a call to a grain
+    /// being placed would time out before it is placed.
+    #[must_use]
+    pub fn build(self) -> Node {
+        self.check();
 
         let runtime = self
             .runtime
@@ -362,9 +403,16 @@ impl NodeBuilder {
         }
         let mut inbound = None;
         if let Some(cluster) = &self.cluster {
-            let router = Router::new(Arc::clone(&cluster.view));
-            let transport = cluster.network.transport();
-            inbound = Some(Inbound::new(router.clone(), cluster.id, runtime.clone()));
+            let placements = Placements::new(
+                self.placements,
+                self.placement_wait,
+                self.incarnation,
+                runtime.clone(),
+            );
+            let router = Router::placing(Arc::clone(&cluster.view), placements);
+            let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
+            let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());
+            inbound = Some((receiver, Arc::clone(&transport), router.clone()));
             builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
         }
 
@@ -373,11 +421,17 @@ impl NodeBuilder {
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
-        if let (Some(cluster), Some(inbound)) = (&self.cluster, inbound) {
+        if let (Some(cluster), Some((inbound, loopback, router))) = (&self.cluster, inbound) {
+            loopback.attach(&host, inbound.clone());
             cluster
                 .network
                 .attach(cluster.id, &host, inbound, Arc::clone(&cluster.view));
-            let follow = follow_routes(Arc::downgrade(&host), Arc::clone(&cluster.view));
+            let follow = follow_routes(
+                Arc::downgrade(&host),
+                Arc::clone(&cluster.view),
+                router,
+                cluster.id,
+            );
             runtime.spawn(Box::pin(follow));
         }
 
@@ -385,13 +439,21 @@ impl NodeBuilder {
     }
 }
 
-/// Retire the activations of grains `host` no longer serves whenever the routes in `view`
-/// change, such as when a Handoff of their shard begins, for as long as the host exists.
-async fn follow_routes(host: Weak<Host>, view: Arc<dyn ControlView>) {
+/// Whenever the routes in `view` change, note the change for placement as node `local`
+/// ([`Router::observe`]) and retire the activations of grains `host` no longer serves, such
+/// as when a Handoff of their shard begins, for as long as the host exists.
+async fn follow_routes(
+    host: Weak<Host>,
+    view: Arc<dyn ControlView>,
+    router: Router,
+    local: NodeId,
+) {
+    router.observe(local);
     let mut seen = view.current().last_applied();
     loop {
         seen = view.applied_past(seen).await.last_applied();
         let Some(host) = host.upgrade() else { return };
+        router.observe(local);
         host.retire_moved();
     }
 }
@@ -416,4 +478,5 @@ pub mod __private {
     pub use raftor_domain::InterfaceId;
     pub use raftor_domain::MethodId;
     pub use raftor_domain::TurnKind;
+    pub use raftor_domain::remote::Placement;
 }

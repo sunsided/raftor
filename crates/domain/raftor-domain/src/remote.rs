@@ -47,6 +47,23 @@ pub struct RemoteCall {
     pub timeout: Option<Duration>,
 }
 
+/// Where the Shard Owner activates a grain of a type (issue #127).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// On the Shard Owner itself, which needs no directory.
+    #[default]
+    Owner,
+    /// On the node of the call that activates it, if that node is active and runs a build
+    /// at least as new as the owner's; otherwise on the owner. The owner keeps a directory
+    /// of where each such grain runs, so that it stays a single activation.
+    ///
+    /// A node started by `raftor::Server` waits out the lease after an Epoch change and
+    /// renews its shards at start. A node built directly with `NodeBuilder` does neither
+    /// unless `NodeBuilder::placement` says so, which is safe only where nodes cannot
+    /// restart or lose their lease.
+    PreferLocal,
+}
+
 /// A call and the route its sender used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -58,6 +75,11 @@ pub struct Request {
     pub epoch: Epoch,
     /// The version of the sender's table.
     pub table_version: u64,
+    /// The node that sent it, where a grain placed near its caller goes (issue #127).
+    pub from: NodeId,
+    /// Whether the Shard Owner placed the grain on the receiver, which then runs it though
+    /// it does not own the shard ([`Response::Placed`]).
+    pub granted: bool,
 }
 
 /// What a node answers to a [`Request`].
@@ -77,6 +99,12 @@ pub enum Response {
         /// The node receiving the shard.
         to: NodeId,
     },
+    /// The node owns the shard and placed the grain on `node` (issue #127); the sender
+    /// sends the call there, granted, under the same route.
+    Placed {
+        /// The node that runs the grain.
+        node: NodeId,
+    },
 }
 
 /// Where calls to grains owned by other nodes go.
@@ -88,6 +116,13 @@ pub trait Remote: Send + Sync {
     /// under, also while a Handoff drains the shard; `None` when another node owns it or
     /// no node does yet.
     fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
+
+    /// Whether this node may run `grain` without a call that names it, as for a reminder
+    /// that is due: it serves the grain, or owns its shard and, for a grain of a non-owner
+    /// [`Placement`], has placed it on itself now. By default, whether it is not remote.
+    fn claim(&self, grain: &GrainId) -> bool {
+        !self.is_remote(grain)
+    }
 
     /// Deliver `call` to the grain's owner and return the encoded reply.
     ///

@@ -133,6 +133,8 @@ pub struct Server {
     config: ServerConfig,
     /// Where its admin endpoint listens, if it has one.
     admin: Option<std::net::SocketAddr>,
+    /// The number it drew at this start, which it renews its shards under (issue #127).
+    incarnation: u64,
 }
 
 /// Why a server did not start or stop cleanly.
@@ -193,15 +195,7 @@ impl Server {
         let security = resolve_security(config)?;
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
-        let listener = Listener::bind(&config.listen).await?;
-        let cluster_listener = match &config.cluster_listen {
-            Some(address) => Some(Listener::bind(address).await?),
-            None => None,
-        };
-        let cluster_port = match &cluster_listener {
-            Some(listener) => listener.port()?,
-            None => None,
-        };
+        let (listener, cluster_listener, cluster_port) = bind_listeners(config).await?;
         let admin = admin::bind(config.admin_listen.as_deref()).await?;
         let config = &config.with_bound_ports(listener.port()?, cluster_port);
 
@@ -210,10 +204,12 @@ impl Server {
         let control = Arc::new(open_raft(id, &network, config).await?);
         slot.get_or_init(|| Arc::clone(&control));
         let lease = RaftLease::new(control.raft().clone(), LEASE);
+        let incarnation = runtime.random_u64();
         let builder = Node::builder()
             .runtime(Arc::clone(&runtime))
             .cluster(id, control.clone(), &network)
-            .lease(Arc::new(lease));
+            .lease(Arc::new(lease))
+            .placement(LEASE.saturating_add(LEASE_DRIFT), incarnation);
         let builder = register(builder);
         let cluster_size = config.cluster_size();
         if cluster_size > 1 && builder.single_node_only() {
@@ -240,6 +236,7 @@ impl Server {
             runtime,
             config: config.clone(),
             admin: admin_address,
+            incarnation,
         };
         server.join(config).await?;
         server.run_background();
@@ -352,8 +349,10 @@ impl Server {
     fn run_background(&self) {
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
         let (id, serves, network) = (self.id, self.node.interfaces(), self.network.clone());
+        let incarnation = self.incarnation;
         self.runtime.spawn(Box::pin(async move {
-            raftor_membership::announce(id, &serves, &network, &*control, &*runtime).await;
+            raftor_membership::announce(id, incarnation, &serves, &network, &*control, &*runtime)
+                .await;
         }));
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
         let network = self.network.clone();
@@ -369,6 +368,28 @@ impl Server {
             raftor_membership::maintain(&*control, &*runtime).await;
         }));
     }
+}
+
+/// Bind the call listener and, if `config` names one, the cluster listener, with the
+/// cluster listener's port.
+///
+/// # Errors
+///
+/// When a listener does not bind or has no port.
+async fn bind_listeners(
+    config: &ServerConfig,
+) -> io::Result<(Listener, Option<Listener>, Option<u16>)> {
+    let listener = Listener::bind(&config.listen).await?;
+    let cluster_listener = match &config.cluster_listen {
+        Some(address) => Some(Listener::bind(address).await?),
+        None => None,
+    };
+    let cluster_port = match &cluster_listener {
+        Some(listener) => listener.port()?,
+        None => None,
+    };
+
+    Ok((listener, cluster_listener, cluster_port))
 }
 
 /// Serve `network` on tasks of `runtime`, for as long as the process runs: both kinds of

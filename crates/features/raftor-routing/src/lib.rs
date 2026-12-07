@@ -12,6 +12,9 @@
 //! An owner handing the shard off answers that it is moving; the sender then waits for its
 //! next table and retries, within the call's deadline.
 //!
+//! A grain of a type placed elsewhere than on its owner ([`Placements`], issue #127) runs on
+//! the node the owner names; the owner keeps that directory.
+//!
 //! [`ControlState::last_applied`]: raftor_domain::control::ControlState::last_applied
 
 #![forbid(unsafe_code)]
@@ -26,10 +29,12 @@ use raftor_domain::control::NodeId;
 
 mod inbound;
 mod outbound;
+mod placement;
 
 pub use crate::inbound::Inbound;
 pub use crate::inbound::ONE_WAY_WAIT;
 pub use crate::outbound::Outbound;
+pub use crate::placement::Placements;
 
 /// Where a call to a grain goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,13 +56,24 @@ pub struct Route {
 pub struct Router {
     /// The committed control state.
     view: Arc<dyn ControlView>,
+    /// Where grains of non-owner placements run, shared by every clone.
+    placements: Arc<Placements>,
 }
 
 impl Router {
-    /// A router over `view`.
+    /// A router over `view`, for grains that all run on their owner.
     #[must_use]
     pub fn new(view: Arc<dyn ControlView>) -> Self {
-        Self { view }
+        Self::placing(view, Placements::default())
+    }
+
+    /// A router over `view`, for grains placed by `placements`.
+    #[must_use]
+    pub fn placing(view: Arc<dyn ControlView>, placements: Placements) -> Self {
+        Self {
+            view,
+            placements: Arc::new(placements),
+        }
     }
 
     /// The route to `id`; `None` before the cluster is bootstrapped.
@@ -83,6 +99,19 @@ impl Router {
             .current()
             .versions(owner, interface)
             .is_none_or(|versions| versions.accepts(version))
+    }
+
+    /// The Epoch of the grant node `local` holds for `grain`, if still valid ([`Placements`]).
+    pub(crate) fn granted(&self, grain: &GrainId, local: NodeId) -> Option<Epoch> {
+        let route = self.route(grain)?;
+        self.placements
+            .granted(grain, &route, &self.view.current(), local)
+    }
+
+    /// Note what changed in the current table for placement, as node `local`
+    /// ([`Placements`]). Call it on every table change.
+    pub fn observe(&self, local: NodeId) {
+        self.placements.observe(&self.view.current(), local);
     }
 
     /// The version of this node's table: the log index of the last command applied.

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::Weak;
 
@@ -81,6 +82,58 @@ impl Transport for MemoryNetwork {
     ) -> BoxFuture<'static, Result<Response, CallError>> {
         let entry = self.lock().get(&to).cloned();
         let Some((host, inbound)) = entry.and_then(|e| Some((e.host.upgrade()?, e.inbound))) else {
+            return Box::pin(std::future::ready(Err(CallError::Unavailable)));
+        };
+
+        Box::pin(async move { Ok(receive(&host, &inbound, request).await) })
+    }
+}
+
+/// A [`Transport`] that hands requests to this node itself to its own host, without the
+/// network: an owner placing a grain on itself, or a caller sent back to itself (issue
+/// #127). Requests to other nodes go over the network.
+pub(crate) struct Loopback {
+    /// This node.
+    local: NodeId,
+    /// The network, for every other node.
+    network: Arc<dyn Transport>,
+    /// This node's host and its check, set once the host is built.
+    here: OnceLock<(Weak<Host>, Inbound)>,
+}
+
+impl Loopback {
+    /// Requests from node `local`, to others over `network`.
+    pub(crate) fn new(local: NodeId, network: Arc<dyn Transport>) -> Self {
+        Self {
+            local,
+            network,
+            here: OnceLock::new(),
+        }
+    }
+
+    /// Run requests to this node on `host`, admitted by `inbound`.
+    pub(crate) fn attach(&self, host: &Arc<Host>, inbound: Inbound) {
+        self.here.get_or_init(|| (Arc::downgrade(host), inbound));
+    }
+}
+
+impl Transport for Loopback {
+    /// [`CallError::Unavailable`] for this node before [`Loopback::attach`] or after its
+    /// host is gone.
+    fn send(
+        &self,
+        to: NodeId,
+        request: Request,
+    ) -> BoxFuture<'static, Result<Response, CallError>> {
+        if to != self.local {
+            return self.network.send(to, request);
+        }
+
+        let here = self
+            .here
+            .get()
+            .and_then(|(host, inbound)| Some((host.upgrade()?, inbound.clone())));
+        let Some((host, inbound)) = here else {
             return Box::pin(std::future::ready(Err(CallError::Unavailable)));
         };
 
