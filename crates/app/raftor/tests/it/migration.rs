@@ -1,15 +1,22 @@
 //! Migration (issue #128): the Shard Owner moves a placed grain's single activation to
 //! another node, with the in-memory context its hooks hand over, while calls keep coming.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use raftor::CallError;
 use raftor::ExclusiveContext;
+use raftor::MemoryNetwork;
+use raftor::MemoryStorage;
 use raftor::Node;
 use raftor::NodeId;
+use raftor_domain::control::Command;
 
 use crate::placement::activations;
+use crate::placement::commit;
+use crate::placement::start;
 use crate::placement::trio;
+use crate::placement::trio_on;
 
 /// A prefer-local grain that counts its calls in memory and carries the count when it
 /// moves, so a count that keeps rising shows that each call ran once, on one activation.
@@ -93,12 +100,14 @@ async fn a_grain_moves_with_its_context() {
     }
 }
 
-/// Callers on every node keep calling while the grain moves around: every call runs, each
-/// exactly once, on a single activation.
+/// Callers on every node keep calling while the grain moves around, and while a slow turn
+/// holds up its first release: every call runs, each exactly once, on a single activation.
 #[tokio::test(start_paused = true)]
 async fn calls_during_moves_run_once() {
     let (_routes, nodes) = trio();
     assert_eq!(hit(&nodes[1]).await, 1);
+    let roamer: RoamerRef = nodes[1].get(1);
+    let stall = tokio::spawn(async move { roamer.stall(50).await });
 
     let callers: Vec<_> = (0..3)
         .flat_map(|caller| {
@@ -117,7 +126,7 @@ async fn calls_during_moves_run_once() {
         assert_eq!(migrate(&nodes[0], to).await, Ok(true), "to node {to}");
     }
 
-    let mut counts = Vec::new();
+    let mut counts = vec![stall.await.expect("the stall ran").expect("the call runs")];
     for caller in callers {
         counts.push(
             caller
@@ -127,8 +136,48 @@ async fn calls_during_moves_run_once() {
         );
     }
     counts.sort_unstable();
-    assert_eq!(counts, (2..=61).collect::<Vec<u64>>());
-    assert_eq!(hit(&nodes[2]).await, 62);
+    assert_eq!(counts, (2..=62).collect::<Vec<u64>>());
+    assert_eq!(hit(&nodes[2]).await, 63);
+}
+
+/// The owner moves only a grain its directory places under the shard's current Epoch: not
+/// one never called, not one whose Epoch changed since, and nothing while it has not
+/// renewed after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_move_needs_a_current_placement() {
+    let (network, storage) = (MemoryNetwork::new(), Arc::new(MemoryStorage::new()));
+    let (routes, mut nodes) = trio_on(&network, &storage);
+    assert_eq!(migrate(&nodes[0], 3).await, Ok(false), "never placed");
+
+    assert_eq!(hit(&nodes[1]).await, 1);
+    let renew = Command::Renew {
+        node: NodeId(1),
+        incarnation: 1,
+    };
+    commit(&routes, renew).await;
+    assert_eq!(migrate(&nodes[0], 3).await, Ok(false), "a new Epoch");
+
+    assert_eq!(hit(&nodes[1]).await, 1);
+    nodes[0] = start(&routes, &network, &storage, 1, 9);
+    assert_eq!(migrate(&nodes[2], 3).await, Ok(false), "a restarted owner");
+    assert_eq!(activations(&nodes), [0, 1, 0]);
+}
+
+/// A move whose request is dropped while the source drains keeps the grain on the source,
+/// and its activation, with the calls it served, stays.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_move_keeps_the_grain() {
+    let (_routes, nodes) = trio();
+    assert_eq!(hit(&nodes[1]).await, 1);
+    let roamer: RoamerRef = nodes[1].get(1);
+    let stall = tokio::spawn(async move { roamer.stall(5_000).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), migrate(&nodes[0], 3)).await;
+    assert!(cancelled.is_err(), "the move still waited for the release");
+    assert_eq!(hit(&nodes[2]).await, 3, "the activation stayed");
+    assert_eq!(stall.await.expect("the stall ran"), Ok(2));
+    assert_eq!(activations(&nodes), [0, 1, 0]);
 }
 
 /// When the node running the grain does not release it in time, the owner keeps it there:
@@ -159,4 +208,43 @@ async fn an_immovable_grain_stays() {
     assert_eq!(nodes[0].migrate(id, NodeId(3)).await, Ok(false));
     assert_eq!(anchor.ping().await, Ok(true));
     assert_eq!(activations(&nodes), [0, 1, 0]);
+}
+
+/// A host whose only grain type is [`Roamer`], the busy activation of grain 1 on it, and a
+/// release of it placed under generation 5, under way.
+async fn releasing() -> (
+    Arc<raftor::Host>,
+    raftor::GrainId,
+    raftor::BoxFuture<'static, Vec<u8>>,
+) {
+    let runtime = Arc::new(raftor::SimRuntime::new(1));
+    let host = raftor_activation::HostBuilder::new(runtime, Arc::new(MemoryStorage::new()))
+        .grain::<Roamer>()
+        .build();
+    let roamer: RoamerRef = host.get(1);
+    tokio::spawn(roamer.stall(100));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let id = roamer.id().clone();
+    let released = host.release(&id, 5);
+    (host, id, released)
+}
+
+/// A call of the released placement, admitted before the release, does not call it off;
+/// one of a newer placement does, and the activation stays.
+#[tokio::test(start_paused = true)]
+async fn only_a_newer_placement_calls_off_a_release() {
+    let (host, id, released) = releasing().await;
+    host.keep(&id, 5);
+    assert_eq!(
+        released.await,
+        1_u64.to_be_bytes(),
+        "released after the queue"
+    );
+    assert_eq!(host.activation_count(), 0);
+
+    let (host, id, released) = releasing().await;
+    host.keep(&id, 6);
+    assert_eq!(released.await, Vec::<u8>::new(), "called off");
+    assert_eq!(host.activation_count(), 1);
 }

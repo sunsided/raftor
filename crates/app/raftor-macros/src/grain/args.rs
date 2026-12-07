@@ -79,7 +79,7 @@ impl Args {
 
         let version = version.unwrap_or(1);
         let min_version = min_version.unwrap_or(version);
-        refuse_conflicts(version, min_version, local, prefer_local)?;
+        refuse_conflicts(version, min_version, local, prefer_local, immovable)?;
 
         Ok(Self {
             type_id,
@@ -100,13 +100,14 @@ impl Args {
     }
 }
 
-/// Refuse arguments that contradict each other: `min_version` above `version`, or a
-/// `local` grain that is `prefer_local`.
+/// Refuse arguments that contradict each other: `min_version` above `version`, a `local`
+/// grain that is `prefer_local`, or an `immovable` one that is not.
 fn refuse_conflicts(
     version: u16,
     min_version: u16,
     local: bool,
     prefer_local: bool,
+    immovable: bool,
 ) -> syn::Result<()> {
     if min_version > version {
         return Err(syn::Error::new(
@@ -120,6 +121,13 @@ fn refuse_conflicts(
             Span::call_site(),
             "a `local` grain cannot be `prefer_local`: placing it elsewhere needs its calls \
              encoded",
+        ));
+    }
+
+    if immovable && !prefer_local {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "only a `prefer_local` grain moves, so only it can be `immovable`",
         ));
     }
 

@@ -154,28 +154,35 @@ impl Inbound {
         accepted.then_some(()).ok_or_else(|| self.stale())
     }
 
-    /// Whether this node may give up `request`'s grain for a migration: the route matches.
-    /// From then on it refuses calls placed under the request's generation or an older one
-    /// ([`Op::Release`]); the caller stops the activation.
+    /// Whether this node may give up `request`'s grain for a migration: the route matches,
+    /// and it holds no grant newer than the request's generation. From then on it refuses
+    /// calls placed under that generation or an older one ([`Op::Release`]); the caller
+    /// stops the activation.
     ///
     /// # Errors
     ///
-    /// The answer to send instead, as for [`Inbound::admit`].
+    /// The answer to send instead: as for [`Inbound::admit`], or a [`REFUSED`] reply when
+    /// the release is older than the grant.
     pub fn release(&self, request: &Request) -> BoxFuture<'static, Result<(), Response>> {
         let (this, request) = (self.clone(), request.clone());
 
         Box::pin(async move {
             let route = this.route_of(&request).await?;
-            this.router
-                .placements
-                .release(&request.call.grain, route, request.generation);
-            Ok(())
+            let released =
+                this.router
+                    .placements
+                    .release(&request.call.grain, route, request.generation);
+
+            released
+                .then_some(())
+                .ok_or_else(|| Response::Reply(vec![REFUSED]))
         })
     }
 
-    /// Run `request`'s grain here, moved from another node ([`Op::Adopt`]): if this node
-    /// takes the grant, `keep` stores the migration context first, so that no call
-    /// activates the grain without it.
+    /// Run `request`'s grain here, moved from another node ([`Op::Adopt`]). `keep(true)`
+    /// stores the migration context before this node takes the grant, so that no call
+    /// activates the grain without it; `keep(false)` drops it again when the grant is
+    /// refused.
     ///
     /// # Errors
     ///
@@ -183,7 +190,7 @@ impl Inbound {
     pub fn adopt(
         &self,
         request: &Request,
-        keep: impl FnOnce() + Send + 'static,
+        keep: impl Fn(bool) + Send + 'static,
     ) -> BoxFuture<'static, Result<(), Response>> {
         let (this, request) = (self.clone(), request.clone());
 
@@ -193,8 +200,13 @@ impl Inbound {
                 return Err(this.stale());
             }
 
-            keep();
-            this.take_grant(&request.call.grain, route, &request)
+            keep(true);
+            let taken = this.take_grant(&request.call.grain, route, &request);
+            if taken.is_err() {
+                keep(false);
+            }
+
+            taken
         })
     }
 
@@ -228,31 +240,29 @@ impl Inbound {
         let fits = placements.of(grain) != Placement::Owner
             && state.status(to) == Some(Status::Active)
             && state.at_least_as_new(to, self.local);
-        if !fits || !placements.begin_move(grain) {
+        let Some(moving) = fits.then(|| placements.begin_move(grain, route)).flatten() else {
             return REFUSED;
-        }
-
-        let placed = placements.placed(grain, route);
-        let generation = placements.next_generation();
-        let (node, answer) = match placed {
-            Some((source, placed_as)) if source != to => {
-                let released = self.ask(source, request, route, Op::Release, placed_as, Vec::new());
-                match released.await {
-                    Some(context) => {
-                        let adopted = self.ask(to, request, route, Op::Adopt, generation, context);
-                        if adopted.await.is_none() {
-                            tracing::warn!(grain = %grain, ?to, "migration context not delivered");
-                        }
-                        (to, MIGRATED)
-                    }
-                    None => (source, REFUSED),
-                }
-            }
-            _ => (to, MIGRATED),
         };
 
-        placements.finish_move(grain, route, node, generation);
-        answer
+        let (source, placed_as) = moving.source();
+        if source == to {
+            return MIGRATED;
+        }
+
+        let released = self.ask(source, request, route, Op::Release, placed_as, Vec::new());
+        let Some(context) = released.await else {
+            // Dropping the move keeps the grain on its source.
+            return REFUSED;
+        };
+
+        let generation = placements.next_generation();
+        let adopted = self.ask(to, request, route, Op::Adopt, generation, context);
+        if adopted.await.is_none() {
+            tracing::warn!(grain = %grain, ?to, "migration context not delivered");
+        }
+        moving.finish(to, generation);
+
+        MIGRATED
     }
 
     /// Send `op` for `request`'s grain under `route` and `generation` to node `to`, with

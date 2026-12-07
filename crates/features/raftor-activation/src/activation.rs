@@ -420,7 +420,9 @@ async fn load<G: Grain>(
         state,
     };
     if let Some(context) = arena.take_context(id) {
-        body.grain.rehydrate(&context);
+        let grain = &mut body.grain;
+        std::panic::catch_unwind(AssertUnwindSafe(|| grain.rehydrate(&context)))
+            .map_err(|_| "rehydrate hook panicked".to_owned())?;
     }
 
     let Body { grain, state } = &mut body;

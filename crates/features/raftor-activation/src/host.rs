@@ -112,8 +112,8 @@ trait ErasedArena: Send + Sync {
     /// Stop `id` for a migration and take its context; see [`Arena::release`].
     fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>>;
 
-    /// Keep the migration `context` of `id`; see [`Arena::adopt`].
-    fn adopt(&self, id: &GrainId, context: Vec<u8>);
+    /// Keep the migration `context` of `id`, or drop it for `None`; see [`Arena::adopt`].
+    fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>);
 
     /// Call off a release of `id`; see [`Arena::keep`].
     fn keep(&self, id: &GrainId, generation: u64);
@@ -178,7 +178,7 @@ impl<G: Grain> ErasedArena for Arena<G> {
         Arena::release(self, id, generation)
     }
 
-    fn adopt(&self, id: &GrainId, context: Vec<u8>) {
+    fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>) {
         Arena::adopt(self, id, context);
     }
 
@@ -480,8 +480,9 @@ impl Host {
     }
 
     /// Keep the migration `context` of `grain`, which moved here, for its next activation
-    /// (issue #128); ignored for a type not registered here.
-    pub fn adopt(&self, grain: &GrainId, context: Vec<u8>) {
+    /// (issue #128), or drop the one kept for `None`; ignored for a type not registered
+    /// here.
+    pub fn adopt(&self, grain: &GrainId, context: Option<Vec<u8>>) {
         if let Some(arena) = self.by_grain_type.get(&grain.type_id) {
             arena.adopt(grain, context);
         }

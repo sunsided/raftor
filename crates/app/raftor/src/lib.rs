@@ -46,7 +46,7 @@
 //! # `#[grain]`
 //!
 //! `#[raftor::grain(type_id = n, interface = n, version = n, min_version = n, state = Type,
-//! parallel, unconfirmed, local)]` goes on the grain type's inherent `impl` block. Only
+//! parallel, unconfirmed, local, prefer_local, immovable)]` goes on the grain type's inherent `impl` block. Only
 //! `type_id` is required; `interface` defaults to `type_id`, `version` to 1, `min_version`
 //! to `version` and `state` to `()`. The type accepts calls of versions
 //! `min_version..=version`, so a new build that keeps an old version's methods serves its
@@ -74,12 +74,23 @@
 //!   counts the ticks that an outage skipped.
 //! - `#[activate] fn name(&mut self, ctx) -> Result<(), String>` runs once the state is
 //!   loaded; an error or panic fails the activation.
+//! - `#[dehydrate] fn name(&mut self) -> Vec<u8>` runs when the activation moves to another
+//!   node ([`Node::migrate`]), after its queued turns; the bytes, its migration context,
+//!   carry in-memory data that is not in the state. A panic loses the context.
+//! - `#[rehydrate] fn name(&mut self, context: &[u8])` takes that context on the node the
+//!   grain moved to, before `#[activate]`; a panic fails the activation. Neither hook may
+//!   be `async`.
 //! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
 //!   activation's task.
 //! - `unconfirmed` turns the output gate off: replies and one-way messages leave before the
 //!   turn's commit, so a caller may see an effect that a failed commit then undoes.
 //! - `local` keeps every call on its node: arguments and results need not be codec values,
 //!   and a call from another node fails with [`CallError::Unavailable`].
+//! - `prefer_local` activates the grain on the node of the call that activates it, as its
+//!   Shard Owner places it ([`Placement::PreferLocal`]); the owner can move it later
+//!   ([`Node::migrate`]). Not with `local`.
+//! - `immovable` keeps a `prefer_local` grain where it was placed: the owner refuses to
+//!   migrate it.
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.

@@ -110,7 +110,7 @@ pub(crate) fn trio_on(
 
 /// Node `node_id` on `network` and `storage`, routing by `shared`, started as
 /// `incarnation`.
-fn start(
+pub(crate) fn start(
     shared: &Arc<View>,
     network: &MemoryNetwork,
     storage: &Arc<MemoryStorage>,
@@ -131,7 +131,7 @@ fn start(
 }
 
 /// Commit `command` into `routes` as the next log entry, and let the nodes react.
-async fn commit(routes: &View, command: Command) {
+pub(crate) async fn commit(routes: &View, command: Command) {
     let mut next = (*routes.current()).clone();
     let index = next.last_applied().saturating_add(1);
     next.apply(index, command).expect("the command applies");

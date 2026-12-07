@@ -95,6 +95,50 @@ struct Book {
     gone: HashMap<NodeId, Instant>,
 }
 
+/// A move of a grain's activation under way ([`Placements::begin_move`]). Dropped without
+/// [`Move::finish`], as when the request that asked for it is cancelled, it keeps the grain
+/// on its source under a new generation, which the source accepts even if it released the
+/// grain meanwhile.
+pub(crate) struct Move<'a> {
+    /// The owner's placements.
+    placements: &'a Placements,
+    /// The grain that moves.
+    grain: GrainId,
+    /// The route the owner moves it under.
+    route: Route,
+    /// The node that runs it.
+    source: NodeId,
+    /// The generation it runs there under.
+    generation: u64,
+    /// Whether the move ended.
+    done: bool,
+}
+
+impl Move<'_> {
+    /// The node the grain runs on, and the generation it runs there under.
+    pub(crate) fn source(&self) -> (NodeId, u64) {
+        (self.source, self.generation)
+    }
+
+    /// End the move: the grain runs on `node` under `generation`, and the calls that waited
+    /// go there.
+    pub(crate) fn finish(mut self, node: NodeId, generation: u64) {
+        self.placements
+            .finish_move(&self.grain, self.route, node, generation);
+        self.done = true;
+    }
+}
+
+impl Drop for Move<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let generation = self.placements.next_generation();
+            self.placements
+                .finish_move(&self.grain, self.route, self.source, generation);
+        }
+    }
+}
+
 /// What the Shard Owner does with a call to a grain it places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -230,7 +274,9 @@ impl Placements {
 
     /// Give up the grant of `grain` placed under `route` and `generation`, for a migration:
     /// from now on a granted request of that generation or an older one is refused.
-    pub(crate) fn release(&self, grain: &GrainId, route: Route, generation: u64) {
+    /// Returns `false` when this node holds a newer grant, which a late release must not
+    /// stop.
+    pub(crate) fn release(&self, grain: &GrainId, route: Route, generation: u64) -> bool {
         let mut book = self.lock();
         let floor = book.floors.entry(grain.clone()).or_insert((route.epoch, 0));
         if floor.0 != route.epoch {
@@ -238,25 +284,33 @@ impl Placements {
         }
         floor.1 = floor.1.max(generation);
         let held = book.grants.get(grain).map(|(_, held)| *held);
-        if held.is_some_and(|held| held <= generation) {
-            book.grants.remove(grain);
+        if held.is_some_and(|held| held > generation) {
+            return false;
         }
+
+        book.grants.remove(grain);
+        true
     }
 
-    /// Start moving the activation of `grain` (issue #128): calls to it wait until
-    /// [`Placements::finish_move`]. Returns `false` when a move of it is under way already.
-    pub(crate) fn begin_move(&self, grain: &GrainId) -> bool {
-        self.lock().moving.insert(grain.clone())
-    }
-
-    /// Where the owner's directory places `grain` under `route`, and under which
-    /// generation; `None` when it runs nowhere yet.
-    pub(crate) fn placed(&self, grain: &GrainId, route: Route) -> Option<(NodeId, u64)> {
-        self.lock()
+    /// Start moving the activation of `grain`, whose shard this node owns under `route`
+    /// (issue #128): calls to it wait until the move ends ([`Move`]). `None` when a move of
+    /// it is under way already, or the directory places it nowhere under `route`'s Epoch:
+    /// its next call places it, after the wait and the renewal that guard a placement.
+    pub(crate) fn begin_move(&self, grain: &GrainId, route: Route) -> Option<Move<'_>> {
+        let mut book = self.lock();
+        let (source, generation) = book
             .directory
             .get(grain)
             .filter(|(_, epoch, _)| *epoch == route.epoch)
-            .map(|(node, _, generation)| (*node, *generation))
+            .map(|(node, _, generation)| (*node, *generation))?;
+        book.moving.insert(grain.clone()).then(|| Move {
+            placements: self,
+            grain: grain.clone(),
+            route,
+            source,
+            generation,
+            done: false,
+        })
     }
 
     /// A generation newer than every placement so far, for a move to announce before it
@@ -267,7 +321,7 @@ impl Placements {
 
     /// End the move of `grain`: it runs on `node` under `route` and `generation`, and the
     /// calls that waited go there.
-    pub(crate) fn finish_move(&self, grain: &GrainId, route: Route, node: NodeId, generation: u64) {
+    fn finish_move(&self, grain: &GrainId, route: Route, node: NodeId, generation: u64) {
         let mut book = self.lock();
         book.directory
             .insert(grain.clone(), (node, route.epoch, generation));
@@ -413,6 +467,11 @@ impl Placements {
         // A host active again starts a fresh wait when it next goes.
         book.gone
             .retain(|node, _| state.status(*node) != Some(Status::Active));
+        book.moving.retain(|grain| {
+            state
+                .shard_of(grain)
+                .is_some_and(|shard| shard.owner == local)
+        });
         let hosts: Vec<NodeId> = book.directory.values().map(|(node, ..)| *node).collect();
         for host in hosts {
             if state.status(host) != Some(Status::Active) {
@@ -627,7 +686,7 @@ mod tests {
         };
         assert!(accept(&state, 3));
 
-        placements.release(&grain(), route(&state), 3);
+        assert!(placements.release(&grain(), route(&state), 3));
         assert_eq!(
             placements.granted(&grain(), &route(&state), &state, NodeId(2)),
             None
@@ -635,6 +694,15 @@ mod tests {
         assert!(!accept(&state, 2), "an older placement");
         assert!(!accept(&state, 3), "the released placement");
         assert!(accept(&state, 4), "a newer placement");
+        assert!(
+            !placements.release(&grain(), route(&state), 3),
+            "a late release of the older placement"
+        );
+        assert!(
+            placements
+                .granted(&grain(), &route(&state), &state, NodeId(2))
+                .is_some()
+        );
 
         let renewed = cluster(&[Command::Renew {
             node: NodeId(1),
@@ -681,17 +749,26 @@ mod tests {
         let decide = || placements.decide(&grain(), route(&state), NodeId(2), &state, later);
         assert_eq!(decide(), Decision::There(NodeId(2), 1));
 
-        assert!(placements.begin_move(&grain()));
-        assert_eq!(
-            placements.placed(&grain(), route(&state)),
-            Some((NodeId(2), 1))
+        let moving = placements
+            .begin_move(&grain(), route(&state))
+            .expect("placed, no move under way");
+        assert_eq!(moving.source(), (NodeId(2), 1));
+        assert!(
+            placements.begin_move(&grain(), route(&state)).is_none(),
+            "a second move"
         );
-        assert!(!placements.begin_move(&grain()), "a second move");
         assert_eq!(decide(), Decision::Wait(MOVE_POLL));
         assert!(!placements.claim(&grain(), route(&state), &state));
 
         let generation = placements.next_generation();
-        placements.finish_move(&grain(), route(&state), NodeId(3), generation);
+        moving.finish(NodeId(3), generation);
         assert_eq!(decide(), Decision::There(NodeId(3), generation));
+
+        drop(placements.begin_move(&grain(), route(&state)));
+        assert_eq!(
+            decide(),
+            Decision::There(NodeId(3), generation.saturating_add(1)),
+            "a move dropped keeps the grain where it was, under a new generation"
+        );
     }
 }

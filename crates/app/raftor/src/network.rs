@@ -172,7 +172,7 @@ pub(crate) async fn receive(host: &Arc<Host>, inbound: &Inbound, request: Reques
         },
         Op::Adopt => {
             let (keeper, context) = (Arc::clone(host), request.call.args.clone());
-            let keep = move || keeper.adopt(&grain, context);
+            let keep = move |keep: bool| keeper.adopt(&grain, keep.then(|| context.clone()));
             inbound
                 .adopt(&request, keep)
                 .await

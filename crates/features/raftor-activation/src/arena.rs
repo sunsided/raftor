@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
@@ -468,6 +469,7 @@ impl<G: Grain> Arena<G> {
     pub(crate) fn fence(&self) -> usize {
         let mut inner = lock(&self.inner);
         inner.fenced = true;
+        inner.contexts.clear();
         for entry in inner.entries.values_mut() {
             for envelope in entry.queue.drain(..) {
                 if let Envelope::Call { request, .. } = envelope {
@@ -487,6 +489,7 @@ impl<G: Grain> Arena<G> {
     /// drains them. Returns how many were deactivated at once.
     pub(crate) fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
         let mut inner = lock(&self.inner);
+        inner.contexts.retain(|id, _| !moved(id));
         let before = inner.entries.len();
         inner
             .entries
@@ -506,16 +509,21 @@ impl<G: Grain> Arena<G> {
     /// Empty when the activation went another way, such as a fence.
     pub(crate) fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>> {
         let mut inner = lock(&self.inner);
-        let kept = inner.contexts.remove(id);
-        let Some(entry) = inner.entries.get_mut(id) else {
-            return Box::pin(std::future::ready(kept.unwrap_or_default()));
-        };
-
-        if entry.is_quiet() {
+        let quiet = inner.entries.get(id).is_none_or(Entry::is_quiet);
+        if quiet {
             let body = inner.entries.remove(id).and_then(|entry| entry.body);
-            return Box::pin(std::future::ready(dehydrate(body)));
+            let kept = inner.contexts.remove(id);
+            drop(inner);
+            let context = if body.is_some() {
+                dehydrate(body)
+            } else {
+                kept.unwrap_or_default()
+            };
+            return Box::pin(std::future::ready(context));
         }
 
+        // The activation, loaded or about to be, takes any context it moved here with.
+        let entry = inner.entries.get_mut(id).expect("not quiet, so it exists");
         let (waiter, context) = oneshot::channel();
         entry.retiring = true;
         entry.released = Some((waiter, generation));
@@ -542,9 +550,16 @@ impl<G: Grain> Arena<G> {
         }
     }
 
-    /// Keep the migration `context` of `id`, which moved here, for its next activation.
-    pub(crate) fn adopt(&self, id: &GrainId, context: Vec<u8>) {
-        lock(&self.inner).contexts.insert(id.clone(), context);
+    /// Keep the migration `context` of `id`, which moved here, for its next activation, or
+    /// drop the one kept for `None`. A context stays until the grain activates here, moves
+    /// on, or its shard leaves this node, so there are at most as many as grains that moved
+    /// here and have not run yet.
+    pub(crate) fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>) {
+        let mut inner = lock(&self.inner);
+        match context {
+            Some(context) => inner.contexts.insert(id.clone(), context),
+            None => inner.contexts.remove(id),
+        };
     }
 
     /// The migration context kept for `id`, taken.
@@ -615,6 +630,7 @@ impl<G: Grain> Arena<G> {
         let Some(head) = entry.queue.front() else {
             if fenced || entry.retiring {
                 let gone = inner.entries.remove(id);
+                drop(inner);
                 if let Some((waiter, _)) = gone.and_then(|entry| entry.released) {
                     // The owner may have stopped waiting; then nobody needs the context.
                     waiter.send(dehydrate(body.take())).ok();
@@ -728,8 +744,18 @@ fn admit_shared<G: Grain>(entry: &mut Entry<G>, now: Instant) -> Vec<Envelope<G>
 }
 
 /// The migration context of the grain in `body`, if the body is loaded and no shared turn
-/// holds it; empty otherwise.
+/// holds it; empty otherwise, and when the hook panics. Call it without the arena's lock:
+/// it runs the grain's code.
 fn dehydrate<G: Grain>(body: Option<Arc<Body<G>>>) -> Vec<u8> {
-    body.and_then(|body| Arc::try_unwrap(body).ok())
-        .map_or_else(Vec::new, |mut body| body.grain.dehydrate())
+    let Some(mut body) = body.and_then(|body| Arc::try_unwrap(body).ok()) else {
+        return Vec::new();
+    };
+
+    std::panic::catch_unwind(AssertUnwindSafe(|| body.grain.dehydrate())).unwrap_or_else(|_| {
+        tracing::warn!(
+            grain_type = G::TYPE_ID.0,
+            "dehydrate hook panicked, context lost"
+        );
+        Vec::new()
+    })
 }
