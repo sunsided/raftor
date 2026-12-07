@@ -65,5 +65,9 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 name = "calls"
 harness = false
 
+[[bench]]
+name = "cluster"
+harness = false
+
 [lints]
 workspace = true
