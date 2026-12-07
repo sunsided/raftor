@@ -106,7 +106,10 @@ refuses to start a cluster of more than one node when a grain type uses it.
   stored reminder has a newer one; `register_reminder` and `unregister_reminder` pass the
   activation's Epoch and answer such a refusal with `CallError::Unavailable`. A deposed
   owner's turn therefore cannot remove or restart a reminder the new owner registered.
-  `remove` keeps no tombstone, so a deposed owner can still register a name the new
-  owner has not registered, or has removed; the reminder then fires on the new owner.
+  The fence only compares with the stored Epoch: a reminder last written before the
+  Handoff still carries the old Epoch, so the deposed owner can still remove or restart
+  it until the new owner writes it again. Firing does not rewrite the Epoch. `remove`
+  keeps no tombstone, so a deposed owner can also register a name the new owner has not
+  registered, or has removed; the reminder then fires on the new owner.
   Reminders stored by fjall before this read as Epoch 0. Reminder writes are still not
   staged behind the output gate.
