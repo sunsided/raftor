@@ -30,19 +30,20 @@ Each workload ran on four runtimes:
 - `per_core_spread`: the same workers, with every task going to the next one in turn.
 
 Measured on 2026-12-07 with criterion on an Intel i7-13700H (20 threads), in a release
-build. Each figure is the median time per iteration.
+build. Each figure is the median time per iteration. Every runtime runs the workload as a
+task on its own workers; the benchmark thread only waits for it.
 
 | workload  | tokio   | one_thread | per_core | per_core_spread |
 |-----------|---------|------------|----------|-----------------|
-| ping_pong | 770 µs  | 521 µs     | 415 µs   | 12.1 ms         |
-| fan_out   | 610 µs  | 258 µs     | 339 µs   | 1.04 ms         |
-| hot_spot  | 2.24 ms | 1.00 ms    | 0.999 ms | 2.41 ms         |
-| pairs     | 1.28 ms | 1.50 ms    | 1.50 ms  | 2.61 ms         |
+| ping_pong | 682 µs  | 452 µs     | 420 µs   | 11.5 ms         |
+| fan_out   | 569 µs  | 286 µs     | 261 µs   | 1.02 ms         |
+| hot_spot  | 2.15 ms | 1.01 ms    | 0.960 ms | 2.79 ms         |
+| pairs     | 1.31 ms | 1.62 ms    | 1.48 ms  | 2.51 ms         |
 
 - `per_core` matches `one_thread`. Spawning keeps every task of a workload on the worker
   that runs it, so the workload runs on one thread. On the three latency-bound workloads,
-  both beat `tokio` by 1.5 to 2.4×: they wake no other thread.
-- On `pairs`, `tokio` is about 15 % faster than both: it spreads the pairs over its
+  both beat `tokio` by 1.5 to 2.2×: they wake no other thread.
+- On `pairs`, `tokio` is 12 to 19 % faster than both: it spreads the pairs over its
   workers.
 - `per_core_spread` is the slowest everywhere. A call hops between current-thread
   runtimes, and each hop wakes a parked thread.
@@ -55,5 +56,6 @@ build. Each figure is the median time per iteration.
   layer: shards mapped to cores, and a mailbox per core. It is not a change of the
   `Runtime`. Revisit it when the activation layer is organized per core, measuring with
   this benchmark.
-- A node that runs mostly latency-bound, single-caller work can be built with tokio's
-  current-thread scheduler today, without code changes.
+- A node built with `Node::builder()` inside a current-thread tokio runtime runs on it, as
+  `one_thread` in the benchmark does. An embedder whose node runs mostly latency-bound,
+  single-caller work can choose that today; `raftor-server` keeps the multi-threaded one.

@@ -13,6 +13,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -54,10 +55,8 @@ const FAN: u64 = 64;
 /// Concurrent callers of the hot grain per iteration, spread over the nodes.
 const HOT_CALLERS: u64 = 300;
 
-/// The key of the grain that every hot-spot caller calls.
-const HOT: u64 = 3;
-
-/// The first key of the grains a fan-out calls.
+/// The first key of the grains a fan-out calls; where they run follows from their shards,
+/// about a third on each node.
 const FAN_FIRST: u64 = 1_000;
 
 /// Independent ping-pong pairs that run at once in the parallel workload.
@@ -66,9 +65,57 @@ const PAIRS: u64 = 12;
 /// Round trips each pair makes per parallel iteration.
 const PAIR_ROUNDS: u64 = 25;
 
-/// The key of the first grain of the first pair; pair `i` is `PAIR_FIRST + 2i` calling
-/// `PAIR_FIRST + 2i + 1`, on the next node.
-const PAIR_FIRST: u64 = 2_000;
+/// The grains the workloads call, chosen from [`layout`] for the node each must run on.
+static KEYS: LazyLock<Keys> = LazyLock::new(|| Keys::choose(&layout()));
+
+/// The keys of the grains whose node matters to a workload.
+struct Keys {
+    /// The grain on node 1 that pings and fans out.
+    first: u64,
+    /// The grain on node 2 that `first` pings.
+    second: u64,
+    /// The grain on node 3 that every hot-spot caller calls.
+    hot: u64,
+    /// [`PAIRS`] pairs: a grain on node `i % 3 + 1` and one on the next node, which it
+    /// pings.
+    pairs: Vec<(u64, u64)>,
+}
+
+impl Keys {
+    /// Keys below [`FAN_FIRST`], each the lowest not yet taken whose shard is on the node
+    /// it must run on.
+    fn choose(state: &ControlState) -> Self {
+        let mut next = 1;
+        let mut on = |node: u64| {
+            let key = (next..FAN_FIRST)
+                .find(|key| node_of(state, *key) == NodeId(node))
+                .expect("every node owns a shard below FAN_FIRST");
+            next = key.wrapping_add(1);
+            key
+        };
+        let (first, second, hot) = (on(1), on(2), on(3));
+        let pairs = (0..PAIRS)
+            .map(|pair| {
+                let node = pair.checked_rem(3).unwrap_or_default();
+                let next = node.wrapping_add(1).checked_rem(3).unwrap_or_default();
+                (on(node.wrapping_add(1)), on(next.wrapping_add(1)))
+            })
+            .collect();
+
+        Self {
+            first,
+            second,
+            hot,
+            pairs,
+        }
+    }
+}
+
+/// The node that runs the grain with key `key`.
+fn node_of(state: &ControlState, key: u64) -> NodeId {
+    let grain = GrainId::new(Hop::TYPE_ID, GrainKey::from_u64(key));
+    state.shard_of(&grain).expect("bootstrapped").owner
+}
 
 /// A grain that counts calls, and calls other grains of its type.
 #[derive(Default)]
@@ -128,8 +175,7 @@ impl ControlView for Fixed {
     }
 }
 
-/// A three-node cluster: grain 1 on node 1, grain 2 on node 2, the hot grain on node 3, and
-/// the fan-out's grains spread over all three.
+/// A three-node cluster whose shards are spread over the nodes in turn.
 fn layout() -> ControlState {
     let mut state = ControlState::default();
     let bootstrap = Command::Bootstrap {
@@ -142,27 +188,12 @@ fn layout() -> ControlState {
         state.apply(index, command).expect("the cluster forms");
     }
 
-    let fanned = (FAN_FIRST..FAN_FIRST.wrapping_add(FAN)).zip([1, 2, 3].into_iter().cycle());
-    let paired = (0..PAIRS).flat_map(|pair| {
-        let first = PAIR_FIRST.wrapping_add(pair.wrapping_mul(2));
-        let node = pair.checked_rem(3).unwrap_or_default();
-        [
-            (first, node.wrapping_add(1)),
-            (
-                first.wrapping_add(1),
-                node.wrapping_add(1)
-                    .checked_rem(3)
-                    .unwrap_or_default()
-                    .wrapping_add(1),
-            ),
-        ]
-    });
-    // Placed last, so that no other grain's assignment moves them.
-    let fixed = [(1, 1), (2, 2), (HOT, 3)];
-    let owners = fanned.chain(paired).chain(fixed);
-    for (index, (key, owner)) in (4..).zip(owners) {
-        let grain = GrainId::new(Hop::TYPE_ID, GrainKey::from_u64(key));
-        let shard = state.shard_of(&grain).expect("bootstrapped").first;
+    // Whole shards are placed, one node after another, so a grain runs where its shard is
+    // and no grain's placement moves another.
+    let shards: Vec<u64> = state.shards().map(|shard| shard.first).collect();
+    let owners = shards.into_iter().zip([1, 2, 3].into_iter().cycle());
+    let moves = owners.filter(|(_, owner)| *owner != 1);
+    for (index, (shard, owner)) in (4..).zip(moves) {
         let assign = Command::Assign {
             shard,
             owner: NodeId(owner),
@@ -170,12 +201,6 @@ fn layout() -> ControlState {
         state
             .apply(index, assign)
             .expect("a member takes the shard");
-    }
-
-    for (key, owner) in fixed {
-        let grain = GrainId::new(Hop::TYPE_ID, GrainKey::from_u64(key));
-        let shard = state.shard_of(&grain).expect("bootstrapped");
-        assert_eq!(shard.owner, NodeId(owner), "grain {key} is on node {owner}");
     }
 
     state
@@ -219,7 +244,9 @@ impl Driver for Tokio {
 
     fn time(&self, work: BoxFuture<'static, ()>) -> Duration {
         let started = Instant::now();
-        self.0.block_on(work);
+        // Spawned, so that the workload runs on the scheduler's workers, as on PerCore.
+        let task = self.0.spawn(work);
+        self.0.block_on(task).expect("the workload does not panic");
         started.elapsed()
     }
 
@@ -390,10 +417,10 @@ fn workloads(c: &mut Criterion, name: &str, driver: &dyn Driver) {
 
 /// Activate every grain the workloads call.
 async fn warm_up(nodes: &[Node]) {
-    let first: HopRef = entry(nodes).get(1);
+    let first: HopRef = entry(nodes).get(KEYS.first);
     first.fan(FAN_FIRST, FAN).await.expect("the fan-out runs");
-    first.relay(2, 1).await.expect("the relay runs");
-    let hot: HopRef = entry(nodes).get(HOT);
+    first.relay(KEYS.second, 1).await.expect("the relay runs");
+    let hot: HopRef = entry(nodes).get(KEYS.hot);
     hot.ping().await.expect("the ping runs");
     pairs(Arc::new(nodes.to_vec()), 1).await;
 }
@@ -403,17 +430,20 @@ fn entry(nodes: &[Node]) -> &Node {
     nodes.first().expect("a cluster has nodes")
 }
 
-/// `iters` times, grain 1 on node 1 calls grain 2 on node 2 [`ROUNDS`] times in a row.
+/// `iters` times, a grain on node 1 calls one on node 2 [`ROUNDS`] times in a row.
 async fn ping_pong(nodes: Arc<Vec<Node>>, iters: u64) {
-    let first: HopRef = entry(&nodes).get(1);
+    let first: HopRef = entry(&nodes).get(KEYS.first);
     for _ in 0..iters {
-        first.relay(2, ROUNDS).await.expect("the relay runs");
+        first
+            .relay(KEYS.second, ROUNDS)
+            .await
+            .expect("the relay runs");
     }
 }
 
-/// `iters` times, grain 1 calls [`FAN`] grains on all nodes at once.
+/// `iters` times, a grain on node 1 calls [`FAN`] grains on all nodes at once.
 async fn fan_out(nodes: Arc<Vec<Node>>, iters: u64) {
-    let first: HopRef = entry(&nodes).get(1);
+    let first: HopRef = entry(&nodes).get(KEYS.first);
     for _ in 0..iters {
         first.fan(FAN_FIRST, FAN).await.expect("the fan-out runs");
     }
@@ -427,7 +457,7 @@ async fn hot_spot(nodes: Arc<Vec<Node>>, iters: u64) {
             .iter()
             .cycle()
             .take(count)
-            .map(|node| node.get(HOT))
+            .map(|node| node.get(KEYS.hot))
             .collect();
         let calls: Vec<_> = callers.iter().map(HopRef::ping).collect();
         for call in calls {
@@ -439,11 +469,10 @@ async fn hot_spot(nodes: Arc<Vec<Node>>, iters: u64) {
 /// `iters` times, [`PAIRS`] pairs of grains each make [`PAIR_ROUNDS`] round trips, all
 /// pairs at once: the workload that needs more than one core.
 async fn pairs(nodes: Arc<Vec<Node>>, iters: u64) {
-    let firsts: Vec<(HopRef, u64)> = (0..PAIRS)
-        .map(|pair| {
-            let first = PAIR_FIRST.wrapping_add(pair.wrapping_mul(2));
-            (entry(&nodes).get(first), first.wrapping_add(1))
-        })
+    let firsts: Vec<(HopRef, u64)> = KEYS
+        .pairs
+        .iter()
+        .map(|&(first, second)| (entry(&nodes).get(first), second))
         .collect();
     for _ in 0..iters {
         let relays: Vec<_> = firsts
