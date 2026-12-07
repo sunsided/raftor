@@ -36,6 +36,7 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
+use raftor_domain::multiaddr;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
@@ -219,6 +220,7 @@ impl Server {
         tracing::info!(
             node = id.0,
             address = config.membership_address(),
+            multiaddr = multiaddr::node(config.membership_address()).unwrap_or_default(),
             "the node joined"
         );
 

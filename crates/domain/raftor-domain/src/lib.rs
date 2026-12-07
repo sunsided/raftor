@@ -4,6 +4,7 @@
 //! - [`error`]: [`CallError`], what every grain call can fail with.
 //! - [`turn`]: turn kinds, admission with writer preference, and the deadlock rule.
 //! - [`storage`]: the [`GrainStorage`] contract with epoch-fenced conditional writes.
+//! - [`multiaddr`]: text forms of nodes, shards and grains as multiaddrs.
 //! - [`quarantine`]: when a grain that keeps failing to activate is refused.
 //!
 //! Feature crates collaborate only through the traits defined here.
@@ -14,6 +15,7 @@ pub mod control;
 pub mod error;
 pub mod id;
 pub mod lease;
+pub mod multiaddr;
 pub mod quarantine;
 pub mod reminder;
 pub mod remote;

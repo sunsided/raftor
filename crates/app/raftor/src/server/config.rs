@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use raftor_domain::control::Settings;
+use raftor_domain::multiaddr;
 use raftor_transport::security;
 use raftor_transport::security::Mode;
 use raftor_transport::security::TlsFiles;
@@ -82,21 +83,28 @@ impl ServerConfig {
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
     /// | `RAFTOR_TLS_CA`, `RAFTOR_TLS_CERT`, `RAFTOR_TLS_KEY` | PEM files for `tls` | none |
     ///
+    /// Every node address may also be a multiaddr, such as `/dns/node-1/tcp/9000`
+    /// ([`raftor_domain::multiaddr`]).
+    ///
     /// # Errors
     ///
     /// [`ConfigError::Missing`] for a required variable, one TLS file without the others,
     /// or a cluster address to advertise without a cluster port to listen on.
-    /// [`ConfigError::Invalid`] for a voter count or mode that does not parse, a DNS
+    /// [`ConfigError::Invalid`] for a multiaddr that names no node, a voter count or mode that does not parse, a DNS
     /// discovery name without a port, or DNS discovery beside static seeds.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
-        let listen = required("RAFTOR_LISTEN")?;
-        let seeds = var("RAFTOR_SEEDS").map_or_else(Vec::new, |seeds| {
-            let seeds = seeds.split(',').map(str::trim).filter(|s| !s.is_empty());
-            seeds.map(str::to_owned).collect()
-        });
+        let address = |name: &'static str| var(name).map(|a| node_address(name, &a)).transpose();
+        let listen = address("RAFTOR_LISTEN")?.ok_or(ConfigError::Missing("RAFTOR_LISTEN"))?;
+        let seeds = var("RAFTOR_SEEDS").map_or_else(
+            || Ok(Vec::new()),
+            |seeds| {
+                let seeds = seeds.split(',').map(str::trim).filter(|s| !s.is_empty());
+                seeds.map(|s| node_address("RAFTOR_SEEDS", s)).collect()
+            },
+        )?;
 
-        let cluster_listen = var("RAFTOR_CLUSTER_LISTEN");
+        let cluster_listen = address("RAFTOR_CLUSTER_LISTEN")?;
         if cluster_listen.is_none() && var("RAFTOR_CLUSTER_ADVERTISE").is_some() {
             // The membership would name a port that nothing serves.
             return Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"));
@@ -112,9 +120,10 @@ impl ServerConfig {
 
         Ok(Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
-            cluster_advertise: var("RAFTOR_CLUSTER_ADVERTISE").or_else(|| cluster_listen.clone()),
+            cluster_advertise: address("RAFTOR_CLUSTER_ADVERTISE")?
+                .or_else(|| cluster_listen.clone()),
             cluster_listen,
-            advertise: var("RAFTOR_ADVERTISE").unwrap_or_else(|| listen.clone()),
+            advertise: address("RAFTOR_ADVERTISE")?.unwrap_or_else(|| listen.clone()),
             listen,
             seeds,
             discovery_dns,
@@ -175,6 +184,19 @@ impl ServerConfig {
 
         founded.max(if discovers { 2 } else { 1 })
     }
+}
+
+/// The node address in `value`, the variable `name`: as given, or the one that `value`
+/// names when it is a multiaddr, which starts with `/`.
+fn node_address(name: &'static str, value: &str) -> Result<String, ConfigError> {
+    if !value.starts_with('/') {
+        return Ok(value.to_owned());
+    }
+
+    multiaddr::parse_node(value).map_err(|error| ConfigError::Invalid {
+        name,
+        reason: error.to_string(),
+    })
 }
 
 /// The name and port in `discovery`, `name:port`, if set.
@@ -290,6 +312,20 @@ mod tests {
             ("h:7", "h:8")
         );
         assert_eq!(c.with_bound_ports(Some(9), Some(9)).advertise, "h:7");
+
+        let multiaddrs = [
+            BASE[0],
+            ("RAFTOR_LISTEN", "/ip4/0.0.0.0/tcp/0"),
+            ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/tcp/0"),
+            ("RAFTOR_CLUSTER_ADVERTISE", "/dns/h/tcp/0"),
+        ];
+        let c = config(&multiaddrs)
+            .unwrap()
+            .with_bound_ports(Some(7), Some(8));
+        assert_eq!(
+            (c.advertise.as_str(), c.membership_address()),
+            ("0.0.0.0:7", "h:8")
+        );
     }
 
     /// A cluster port of its own goes into the membership, advertised as listened by
@@ -369,5 +405,30 @@ mod tests {
         assert!(matches!(config(&voters), Err(ConfigError::Invalid { .. })));
         let mode = [BASE[0], BASE[1], ("RAFTOR_SECURITY", "none")];
         assert!(matches!(config(&mode), Err(ConfigError::Invalid { .. })));
+        let seed = [BASE[0], BASE[1], ("RAFTOR_SEEDS", "/dns/a")];
+        assert!(matches!(
+            config(&seed),
+            Err(ConfigError::Invalid {
+                name: "RAFTOR_SEEDS",
+                ..
+            })
+        ));
+    }
+
+    /// Node addresses may be multiaddrs, and read as the plain addresses they name.
+    #[test]
+    fn multiaddrs_name_node_addresses() {
+        let vars = [
+            BASE[0],
+            ("RAFTOR_LISTEN", "/ip4/0.0.0.0/tcp/9000"),
+            ("RAFTOR_ADVERTISE", "/dns/node-1/tcp/9000"),
+            ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/udp/9001/quic-v1"),
+            ("RAFTOR_SEEDS", "/dns/node-2/tcp/9001, b:2"),
+        ];
+        let config = config(&vars).unwrap();
+        assert_eq!(config.listen, "0.0.0.0:9000");
+        assert_eq!(config.advertise, "node-1:9000");
+        assert_eq!(config.cluster_listen.as_deref(), Some("quic:0.0.0.0:9001"));
+        assert_eq!(config.seeds, ["node-2:9001", "b:2"]);
     }
 }
