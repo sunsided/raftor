@@ -228,6 +228,50 @@ async fn a_closed_connection_is_replaced() {
     }
 }
 
+/// After a connect to a node fails, calls to it fail at once for a short back-off instead
+/// of each connecting anew, and connect again once it is over (issue #124). On a paused
+/// clock, which the transport's runtime reads, so wall time cannot end the back-off early.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_node_fails_calls_fast() {
+    let (_files, security) = tls();
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let book = {
+        let dials = Arc::clone(&dials);
+        Arc::new(move |_| {
+            dials.fetch_add(1, Ordering::SeqCst);
+            Some(format!("{NAME}:{}", closed.port()))
+        })
+    };
+    let network = TcpNetwork::new(security, book);
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let node = Node::builder()
+        .cluster(NodeId(1), view, &network)
+        .grain::<Account>()
+        .build();
+    let account: AccountRef = node.get(5);
+
+    assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+    assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        1,
+        "the second call did not connect"
+    );
+
+    tokio::time::advance(std::time::Duration::from_millis(150)).await;
+    assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        2,
+        "a connect after the back-off"
+    );
+}
+
 /// A caller whose certificate the cluster's CA signed, but for another name, cannot claim
 /// a member's node id: the owner refuses its grain connection (issue #97). The same
 /// caller with the member's certificate gets through. So does a caller whose id has no

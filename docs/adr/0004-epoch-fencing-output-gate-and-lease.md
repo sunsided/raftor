@@ -128,3 +128,11 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   the owner, and a restarted owner renews its shards under a new Epoch. A node started
   without an incarnation does not renew, so there a restarted owner can reuse a
   generation, as it can reuse a placement (ADR 0003).
+- 2026-12-08: Failure detection stays with the Lease (issue #124). A detector such as SWIM
+  could not speed up failover: a node declared dead before its Lease plus the drift bound
+  ran out may still serve, and reassigning its shards then breaks single activation. What
+  a caller can do safely is fail fast. After a connect to a node fails, the TCP transport
+  answers calls to it with `CallError::Unavailable` at once for a back-off of 100 ms,
+  doubling with each further failure up to 1 s, instead of letting each queued call wait
+  out a setup timeout of its own. It is a local hint only: it decides no ownership, and
+  the next connect after the back-off finds a restarted node.
