@@ -41,6 +41,17 @@ impl Near {
     }
 }
 
+/// A grain placed on the node with the fewest grains of its owner's directory.
+#[derive(Default)]
+pub struct Spread;
+
+#[raftor::grain(type_id = 94, least_loaded)]
+impl Spread {
+    /// Answer, so that the grain activates.
+    #[method(id = 1)]
+    fn touch(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {}
+}
+
 /// The persisted state of a [`Beacon`].
 #[derive(Default, raftor::Message)]
 pub struct BeaconState {
@@ -125,6 +136,7 @@ pub(crate) fn start(
         .cluster(NodeId(node_id), routes, network)
         .placement(WAIT, incarnation)
         .grain::<Near>()
+        .grain::<Spread>()
         .grain::<Beacon>()
         .grain::<Roamer>()
         .grain::<Anchor>()
@@ -163,6 +175,18 @@ async fn a_prefer_local_grain_runs_where_first_called() {
     assert_eq!(hit(&nodes[0]).await, 3);
     assert_eq!(hit(&nodes[1]).await, 4);
     assert_eq!(activations(&nodes), [0, 1, 0]);
+}
+
+/// Least-loaded grains spread evenly over the nodes, whichever node calls them.
+#[tokio::test(start_paused = true)]
+async fn least_loaded_grains_spread_over_the_nodes() {
+    let (_routes, nodes) = trio();
+
+    for key in 1..=6 {
+        let spread: SpreadRef = nodes[2].get(key);
+        spread.touch().await.expect("the call runs");
+    }
+    assert_eq!(activations(&nodes), [2, 2, 2]);
 }
 
 /// The owner's own first call places the grain on the owner, and others then reach it there.

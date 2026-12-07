@@ -398,7 +398,7 @@ impl Placements {
             return Decision::Wait(left);
         }
 
-        let node = self.target(grain, from, local, state);
+        let node = self.target(grain, from, local, state, &book);
         let generation = Self::generation(&mut book);
         book.directory
             .insert(grain.clone(), (node, route.epoch, generation));
@@ -411,15 +411,26 @@ impl Placements {
         Decision::Here
     }
 
-    /// The node to place `grain` on, for a call from `from` to owner `local`: the caller
-    /// for [`Placement::PreferLocal`] if it is active and at least as new as the owner,
-    /// else the owner.
-    fn target(&self, grain: &GrainId, from: NodeId, local: NodeId, state: &ControlState) -> NodeId {
-        let near = self.of(grain) == Placement::PreferLocal
-            && state.status(from) == Some(Status::Active)
-            && state.at_least_as_new(from, local);
+    /// The node to place `grain` on, for a call from `from` to owner `local`, which has
+    /// placed `book`'s grains: the caller for [`Placement::PreferLocal`] if it may host,
+    /// the host with the fewest grains for [`Placement::LeastLoaded`], else the owner.
+    fn target(
+        &self,
+        grain: &GrainId,
+        from: NodeId,
+        local: NodeId,
+        state: &ControlState,
+        book: &Book,
+    ) -> NodeId {
+        let may_host = |node: NodeId| {
+            state.status(node) == Some(Status::Active) && state.at_least_as_new(node, local)
+        };
 
-        if near { from } else { local }
+        match self.of(grain) {
+            Placement::PreferLocal if may_host(from) => from,
+            Placement::LeastLoaded => least_loaded(local, state, book, may_host),
+            _ => local,
+        }
     }
 
     /// Note what changed in `state`, seen by node `local` now: the shards it owns whose
@@ -498,6 +509,34 @@ impl Placements {
     fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The node among `local` and the members of `state` that `may_host` that `book`'s
+/// directory lists the fewest grains on; `local` wins a tie, then the lowest id.
+fn least_loaded(
+    local: NodeId,
+    state: &ControlState,
+    book: &Book,
+    may_host: impl Fn(NodeId) -> bool,
+) -> NodeId {
+    let mut counts: HashMap<NodeId, usize> = HashMap::new();
+    for (node, ..) in book.directory.values() {
+        let count = counts.entry(*node).or_default();
+        *count = count.saturating_add(1);
+    }
+    let count = |node: NodeId| counts.get(&node).copied().unwrap_or(0);
+
+    state
+        .members()
+        .map(|(node, _)| node)
+        .filter(|&node| node != local && may_host(node))
+        .fold(local, |best, node| {
+            if count(node) < count(best) {
+                node
+            } else {
+                best
+            }
+        })
 }
 
 #[cfg(test)]
@@ -660,6 +699,41 @@ mod tests {
             let decided = placements.decide(&grain(), route, NodeId(2), state, later);
             assert_eq!(decided, expected, "{placement:?}");
         }
+    }
+
+    /// Grains of a [`Placement::LeastLoaded`] type go to the host the owner placed the
+    /// fewest on, the owner first on a tie, then the lowest id; a node that is not active
+    /// gets none.
+    #[test]
+    fn least_loaded_spreads_over_the_active_hosts() {
+        let start = TokioRuntime::new().read();
+        let later = start.checked_add(WAIT).unwrap();
+        let place = |state: &ControlState| {
+            let placements = placements(Placement::LeastLoaded, None);
+            placements.note(state, NodeId(1), start);
+            (1..=6)
+                .map(|key| {
+                    let grain = GrainId::new(GrainTypeId(9), GrainKey::from_u64(key));
+                    let shard = state.shard_of(&grain).unwrap();
+                    let route = Route {
+                        owner: shard.owner,
+                        shard: shard.first,
+                        epoch: shard.epoch,
+                        table_version: state.last_applied(),
+                        moving_to: shard.moving_to,
+                    };
+                    match placements.decide(&grain, route, NodeId(3), state, later) {
+                        Decision::Here => 1,
+                        Decision::There(node, _) => node.0,
+                        other => panic!("{other:?}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(place(&cluster(&[])), [1, 2, 3, 1, 2, 3]);
+        let drained = cluster(&[Command::Drain { node: NodeId(2) }]);
+        assert_eq!(place(&drained), [1, 3, 1, 3, 1, 3]);
     }
 
     /// A restarted owner places nothing until the control state lists its incarnation.

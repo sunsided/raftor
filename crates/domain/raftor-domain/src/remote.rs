@@ -62,6 +62,12 @@ pub enum Placement {
     /// unless `NodeBuilder::placement` says so, which is safe only where nodes cannot
     /// restart or lose their lease.
     PreferLocal,
+    /// On the node that the owner's directory lists the fewest grains on, among the active
+    /// nodes that run a build at least as new as the owner's; the owner wins a tie, then
+    /// the lowest node id. Each owner counts only the grains it placed, so the spread is
+    /// even per owner, not across the cluster. Otherwise as [`Placement::PreferLocal`]:
+    /// the owner keeps a directory, and the same waits apply (issue #141).
+    LeastLoaded,
 }
 
 /// A call and the route its sender used.

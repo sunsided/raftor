@@ -89,8 +89,11 @@
 //! - `prefer_local` activates the grain on the node of the call that activates it, as its
 //!   Shard Owner places it ([`Placement::PreferLocal`]); the owner can move it later
 //!   ([`Node::migrate`]). Not with `local`.
-//! - `immovable` keeps a `prefer_local` grain where it was placed: the owner refuses to
-//!   migrate it.
+//! - `least_loaded` activates the grain on the active node that its Shard Owner placed the
+//!   fewest grains on ([`Placement::LeastLoaded`]); otherwise as `prefer_local`, and not
+//!   with it.
+//! - `immovable` keeps a `prefer_local` or `least_loaded` grain where it was placed: the
+//!   owner refuses to migrate it.
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.

@@ -108,3 +108,9 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   - **Lost calls.** A call admitted on the source just before the release, that reaches
     the arena after the activation went, fails with `Unavailable` instead of following
     the grain. A call refused twice as stale fails the same way.
+- 2026-12-07: Least-loaded placement (issue #141). A grain type may be `least_loaded`: its
+  owner places it on the active node, at least as new as the owner, that its directory
+  lists the fewest grains on; the owner wins a tie, then the lowest node id. Each owner
+  counts only its own directory, so the spread is even per owner, not across the cluster,
+  and a deactivated grain counts until its entry is pruned. Everything else is as for
+  `prefer_local`: the directory, the waits, the grants and migration.
