@@ -24,6 +24,8 @@ mod raft_tcp;
 mod registration;
 mod reminders;
 #[cfg(test)]
+mod replicated;
+#[cfg(test)]
 mod storage;
 mod support;
 #[cfg(test)]

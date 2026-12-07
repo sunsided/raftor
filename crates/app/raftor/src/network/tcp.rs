@@ -20,6 +20,7 @@
 mod membership;
 #[cfg(feature = "quic")]
 mod quic;
+mod replica;
 mod setup;
 pub mod socket;
 
@@ -61,6 +62,7 @@ use tracing::Instrument as _;
 pub use self::socket::Listener;
 use crate::network::raft::ClusterPeer;
 use crate::network::raft::Dial;
+use crate::network::raft::ReplicaService;
 use crate::network::raft::serve_control;
 
 /// The first pause after a failed accept.
@@ -111,6 +113,8 @@ struct Shared {
     cluster_traffic: OnceLock<ClusterTraffic>,
     /// Where this node serves grain calls, once it serves them on a port of their own.
     grain_address: OnceLock<String>,
+    /// Answers replica groups' requests, once the node runs its groups.
+    replicas: OnceLock<ReplicaService>,
     /// Runs the tasks of connections.
     runtime: Arc<TokioRuntime>,
 }
@@ -158,6 +162,7 @@ impl TcpNetwork {
             local: OnceLock::new(),
             cluster_traffic: OnceLock::new(),
             grain_address: OnceLock::new(),
+            replicas: OnceLock::new(),
             runtime: Arc::new(TokioRuntime::new()),
         };
 
@@ -239,12 +244,16 @@ impl TcpNetwork {
             let host = shared
                 .as_ref()
                 .and_then(|shared| Some(shared.local.get()?.host.clone()));
+            let replicas = shared
+                .as_ref()
+                .and_then(|shared| shared.replicas.get().cloned());
             Box::pin(serve_control(
                 stream,
                 Arc::clone(&control),
                 peer,
                 grain_address,
                 host,
+                replicas,
             ))
         });
         if self.shared.cluster_traffic.set(traffic).is_err() {

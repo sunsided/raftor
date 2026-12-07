@@ -23,6 +23,7 @@
 mod admin;
 mod config;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ use openraft::async_runtime::WatchReceiver as _;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_control::RaftLease;
+use raftor_domain::GrainId;
+use raftor_domain::control::Admission;
 use raftor_domain::control::Command;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
@@ -44,6 +47,7 @@ use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
 use raftor_membership::StaticDiscovery;
 use raftor_raft_store::FjallLogStore;
+use raftor_replica::Groups;
 use raftor_rt::RuntimeRef;
 use raftor_rt::TokioRuntime;
 use raftor_transport::TrafficKind;
@@ -114,6 +118,18 @@ openraft::declare_raft_types!(
         Node = BasicNode,
 );
 
+openraft::declare_raft_types!(
+    /// A replica group's Raft types in a server: record writes on tokio, nodes by address
+    /// (issue #130).
+    pub ReplicaTypes:
+        D = raftor_replica::Op,
+        R = raftor_replica::Outcome,
+        Node = BasicNode,
+);
+
+/// This node's replica groups.
+type ReplicaGroups = Groups<ReplicaTypes>;
+
 /// This server's control node.
 type Control = RaftControlNode<TypeConfig>;
 
@@ -138,6 +154,8 @@ pub struct Server {
     gateway: Option<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)>,
     /// The number it drew at this start, which it renews its shards under (issue #127).
     incarnation: u64,
+    /// Its replica groups, when a grain type keeps its records in them.
+    groups: Option<Arc<ReplicaGroups>>,
 }
 
 /// Why a server did not start or stop cleanly.
@@ -177,6 +195,57 @@ impl From<io::Error> for ServerError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+/// `builder` with this node's replica groups, and the groups, when a grain type keeps its
+/// records in them; `builder` alone otherwise.
+///
+/// # Errors
+///
+/// Fails when the groups' database does not open.
+fn with_groups(
+    builder: NodeBuilder,
+    id: NodeId,
+    config: &ServerConfig,
+    control: &Arc<Control>,
+    network: &TcpNetwork,
+) -> io::Result<(NodeBuilder, Option<Arc<ReplicaGroups>>)> {
+    if !builder.replicates() {
+        return Ok((builder, None));
+    }
+
+    let groups = open_groups(id, config, control, network)?;
+    Ok((builder.replica_groups(groups.clone()), Some(groups)))
+}
+
+/// Open this node's replica groups in their own database under the data directory, and
+/// answer the other replicas' requests with them.
+///
+/// # Errors
+///
+/// Fails when the database does not open.
+fn open_groups(
+    id: NodeId,
+    config: &ServerConfig,
+    control: &Arc<Control>,
+    network: &TcpNetwork,
+) -> io::Result<Arc<ReplicaGroups>> {
+    let db = fjall::Database::builder(config.data_dir.join("replicas"))
+        .open()
+        .map_err(io::Error::other)?;
+    let view: Arc<dyn ControlView> = control.clone();
+    let groups = Arc::new(Groups::new(id.0, db, view, network.replica_transport())?);
+    // Weak: the network holds the service, and the groups hold the network's transport.
+    let weak = Arc::downgrade(&groups);
+    network.serve_replicas(Arc::new(move |from, group, request| {
+        let groups = weak.upgrade();
+        Box::pin(async move {
+            let groups = groups.ok_or_else(|| io::Error::other("the replica groups stopped"))?;
+            groups.handle(from, group, request).await
+        })
+    }));
+
+    Ok(groups)
 }
 
 impl Server {
@@ -225,15 +294,12 @@ impl Server {
             return Err(ServerError::SingleNodeStorage { cluster_size });
         }
 
+        let (builder, groups) = with_groups(builder, id, config, &control, &network)?;
+
         let node = builder.build();
         network.serve_control(Arc::clone(&control));
         serve(&network, listener, cluster_listener, config, &*runtime);
-        let admin_address = admin.map(|(admin, address)| {
-            let view: Arc<dyn ControlView> = control.clone();
-            let serve = admin::serve(admin, view, node.downgrade(), Arc::clone(&runtime));
-            runtime.spawn(Box::pin(serve));
-            address
-        });
+        let admin_address = admin.map(|admin| serve_admin(admin, &control, &node, &runtime));
 
         let gateway_address = serve_gateway(&node, gateway, gateway_security, &*runtime)?;
         let server = Self {
@@ -246,6 +312,7 @@ impl Server {
             admin: admin_address,
             gateway: gateway_address,
             incarnation,
+            groups,
         };
         server.join(config).await?;
         server.run_background();
@@ -296,6 +363,37 @@ impl Server {
         &self.node
     }
 
+    /// Keep the records of the shard that holds `grain` in a Raft group on `replicas`
+    /// (issue #130, ADR 0015), for the grain types registered with
+    /// [`NodeBuilder::replicate`]. The set is odd, holds the shard's owner and names active
+    /// members only; from then on the shard moves only among them. Only the control plane's
+    /// leader commits it.
+    ///
+    /// Call it only once every node runs a build that knows the command (ADR 0008).
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Raft`] when this node does not lead, naming the leader if it knows
+    /// one, when the cluster is not bootstrapped, or when the control plane refuses the
+    /// set; [`ServerError::Io`] when Raft fails.
+    pub async fn replicate(
+        &self,
+        grain: &GrainId,
+        replicas: BTreeSet<NodeId>,
+    ) -> Result<(), ServerError> {
+        let state = self.control.current();
+        let shard = state
+            .shard_of(grain)
+            .ok_or_else(|| ServerError::Raft("the cluster is not bootstrapped".to_string()))?
+            .first;
+        match self.control.replicate(shard, replicas).await? {
+            Admission::Admitted => Ok(()),
+            Admission::NotLeader { leader } => Err(ServerError::Raft(format!(
+                "only the leader replicates a shard; the leader is at {leader:?}"
+            ))),
+        }
+    }
+
     /// Leave the cluster: hand off this node's Shards while it still serves, then stop
     /// Raft and the gateway. Whether the Shards left before the time limit.
     ///
@@ -312,6 +410,9 @@ impl Server {
             LEAVE_LIMIT,
         )
         .await?;
+        if let Some(groups) = &self.groups {
+            groups.shutdown().await;
+        }
         self.control
             .raft()
             .shutdown()
@@ -434,6 +535,21 @@ fn serve(
             .serve_only(cluster_listener, TrafficKind::Cluster)
             .await;
     }));
+}
+
+/// Serve the admin endpoint on `admin`, over `control`'s view and `node`'s activations;
+/// where it listens.
+fn serve_admin(
+    (admin, address): (raftor_rt::net::TcpListener, std::net::SocketAddr),
+    control: &Arc<Control>,
+    node: &Node,
+    runtime: &RuntimeRef,
+) -> std::net::SocketAddr {
+    let view: Arc<dyn ControlView> = control.clone();
+    let serve = admin::serve(admin, view, node.downgrade(), Arc::clone(runtime));
+    runtime.spawn(Box::pin(serve));
+
+    address
 }
 
 /// Serve `node`'s gateway on `listener`, protected by `security`, on a task of `runtime`;

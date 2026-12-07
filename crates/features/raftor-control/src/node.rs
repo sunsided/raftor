@@ -97,6 +97,30 @@ impl<C: ControlConfig> RaftControlNode<C> {
         Ok(())
     }
 
+    /// Commit that the records of shard `shard` live in a Raft group on `replicas`
+    /// ([`Command::Replicate`], issue #130). Only the leader commits; others answer
+    /// [`Admission::NotLeader`]. Replicating a shard again on the same set succeeds.
+    ///
+    /// Propose it only once every node runs a build that decodes the command (ADR 0008).
+    ///
+    /// # Errors
+    ///
+    /// Fails when Raft fails or rejects the command: the set is even, misses the owner or
+    /// names a node that is not active, the shard moves, or it has another set already.
+    pub async fn replicate(&self, shard: u64, replicas: BTreeSet<NodeId>) -> io::Result<Admission> {
+        if self.current().replicas(shard) == Some(&replicas) {
+            return Ok(Admission::Admitted);
+        }
+
+        match self
+            .propose(Command::Replicate { shard, replicas }, None)
+            .await?
+        {
+            Ok(()) => Ok(Admission::Admitted),
+            Err(not_leader) => Ok(not_leader),
+        }
+    }
+
     /// Commit `command`; `repeat` is the rejection a repeat of an already committed command
     /// gets, if any, which counts as success. `Err(NotLeader)` when this node does not lead.
     async fn propose(

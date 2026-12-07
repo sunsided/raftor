@@ -151,3 +151,6 @@ application error from an infrastructure error.
   log's command enum, so an older build cannot decode it. Nobody proposes it before every
   node runs a build that can. Control snapshots move to format 4, which adds the replica
   sets. Formats 3, 2 and 1 still load. Grain call frames are unchanged.
+- 2026-12-07: Replica groups (issue #130) add the cluster RPC 11, which carries a group's
+  Raft and helper requests. An older build closes the connection on it. Groups run only
+  once `Command::Replicate` is committed, which needs every node on a new build anyway.

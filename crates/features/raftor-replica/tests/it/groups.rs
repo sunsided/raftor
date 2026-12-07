@@ -5,12 +5,19 @@ use std::future::Future;
 use std::io;
 use std::time::Duration;
 
+use raftor_domain::BoxFuture;
 use raftor_domain::Epoch;
+use raftor_domain::GrainId;
+use raftor_domain::GrainKey;
+use raftor_domain::GrainTypeId;
 use raftor_domain::storage::Etag;
-use raftor_domain::storage::GrainStorage as _;
+use raftor_domain::storage::GrainStorage;
 use raftor_domain::storage::StorageError;
+use raftor_domain::storage::Stored;
 use raftor_replica::GroupReply;
 use raftor_replica::GroupRequest;
+use raftor_replica::Tiered;
+use std::sync::Arc;
 
 use crate::cluster::Cluster;
 use crate::cluster::grain;
@@ -187,4 +194,64 @@ async fn an_owner_without_a_quorum_gives_up_within_its_limit() {
         matches!(write, Err(StorageError::Unavailable(_))),
         "{write:?}"
     );
+}
+
+#[tokio::test]
+async fn a_replicated_type_never_falls_back_to_the_other_tier() {
+    let cluster = Cluster::new(3);
+    let other = Arc::new(Elsewhere::default());
+    let replicated = std::iter::once(grain().type_id).collect();
+    let tiered = Tiered::new(replicated, cluster.node(2), other.clone());
+
+    // Node 2 is a replica, but not the owner: the groups refuse, and nothing lands elsewhere.
+    let write = soon(tiered.write(&grain(), b"a".to_vec(), None, Epoch(1))).await;
+    assert!(
+        matches!(write, Err(StorageError::Unavailable(_))),
+        "{write:?}"
+    );
+    assert!(other.written().is_empty(), "{:?}", other.written());
+
+    // Another type goes to the other tier.
+    let plain = GrainId::new(GrainTypeId(9), GrainKey::from_u64(1));
+    tiered
+        .write(&plain, b"b".to_vec(), None, Epoch(1))
+        .await
+        .expect("the other tier writes");
+    assert_eq!(other.written(), vec![plain]);
+}
+
+/// A provider that keeps only which grains it wrote.
+#[derive(Default)]
+struct Elsewhere(std::sync::Mutex<Vec<GrainId>>);
+
+impl Elsewhere {
+    /// The grains written so far, in order.
+    fn written(&self) -> Vec<GrainId> {
+        self.0.lock().expect("the lock").clone()
+    }
+}
+
+impl GrainStorage for Elsewhere {
+    fn read<'a>(&'a self, _id: &'a GrainId) -> BoxFuture<'a, Result<Option<Stored>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        id: &'a GrainId,
+        _data: Vec<u8>,
+        _expected: Option<Etag>,
+        epoch: Epoch,
+    ) -> BoxFuture<'a, Result<Etag, StorageError>> {
+        self.0.lock().expect("the lock").push(id.clone());
+        Box::pin(async move { Ok(Etag { epoch, version: 1 }) })
+    }
+
+    fn clear<'a>(
+        &'a self,
+        _id: &'a GrainId,
+        _expected: Etag,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

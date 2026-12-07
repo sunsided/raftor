@@ -23,6 +23,8 @@ raftor-handoff.workspace = true
 raftor-membership.workspace = true
 raftor-macros.workspace = true
 raftor-raft-store.workspace = true
+raftor-replica.workspace = true
+fjall.workspace = true
 raftor-routing.workspace = true
 raftor-storage.workspace = true
 raftor-storage-postgres = { workspace = true, optional = true }

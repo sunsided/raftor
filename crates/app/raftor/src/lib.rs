@@ -301,6 +301,10 @@ pub struct NodeBuilder {
     placement_wait: Duration,
     /// The incarnation this node commits at start; see [`Placements::new`].
     incarnation: Option<u64>,
+    /// The grain types whose records live in replica groups (issue #130, ADR 0015).
+    replicated: std::collections::BTreeSet<GrainTypeId>,
+    /// The replica groups that keep them; [`Server`] sets them.
+    groups: Option<Arc<dyn GrainStorage>>,
 }
 
 /// A node's place in a cluster.
@@ -404,6 +408,30 @@ impl NodeBuilder {
         self
     }
 
+    /// Keep the records of grain type `G`, registered with [`grain`](Self::grain), in the
+    /// replica groups of its shards (issue #130, ADR 0015) instead of the storage set. A
+    /// shard without a replica set does not serve them: its calls fail as unavailable until
+    /// `Command::Replicate` gives it one.
+    #[must_use]
+    pub fn replicate<G: Grain>(mut self) -> Self {
+        self.replicated.insert(G::TYPE_ID);
+        self
+    }
+
+    /// Whether a grain type keeps its records in replica groups.
+    #[must_use]
+    pub fn replicates(&self) -> bool {
+        !self.replicated.is_empty()
+    }
+
+    /// Keep the records of the replicated grain types in `groups`; [`Server`] passes its
+    /// node's replica groups.
+    #[must_use]
+    pub fn replica_groups(mut self, groups: Arc<dyn GrainStorage>) -> Self {
+        self.groups = Some(groups);
+        self
+    }
+
     /// Place grains of [`Placement::PreferLocal`] types only once `wait` has passed since a
     /// shard's Epoch changed, and only once the control state lists `incarnation` for this
     /// node (issue #127); see [`Placements`]. [`Server`] sets both: `wait` to its Lease
@@ -427,6 +455,10 @@ impl NodeBuilder {
             self.placement_wait,
             self.config.call_timeout
         );
+        assert!(
+            self.replicated.is_empty() || self.groups.is_some(),
+            "grain types keep their records in replica groups, but the node has none"
+        );
         if let Some(cluster) = &self.cluster {
             let members = cluster.view.current().members().count();
             assert!(
@@ -445,7 +477,8 @@ impl NodeBuilder {
     /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
     /// view already names more than one member (ADR 0007), or if the placement wait
     /// ([`NodeBuilder::placement`]) is not below the call timeout, so that a call to a grain
-    /// being placed would time out before it is placed.
+    /// being placed would time out before it is placed, or if a grain type is replicated
+    /// ([`NodeBuilder::replicate`]) and no replica groups are set.
     #[must_use]
     pub fn build(self) -> Node {
         self.check();
@@ -460,6 +493,14 @@ impl NodeBuilder {
             let reminders = self.reminders.unwrap_or_else(|| memory.clone());
             let storage: Arc<dyn GrainStorage> = memory;
             (storage, Some(reminders))
+        };
+        let storage: Arc<dyn GrainStorage> = match self.groups {
+            Some(groups) => Arc::new(raftor_replica::Tiered::new(
+                self.replicated,
+                groups,
+                storage,
+            )),
+            None => storage,
         };
         let mut builder = HostBuilder::new(runtime.clone(), storage).config(self.config);
         if let Some(reminders) = reminders {
