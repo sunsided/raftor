@@ -46,7 +46,8 @@ impl Client {
     /// Start configuring a client of the gateways at `gateways` (`host:port`,
     /// `name@host:port` for a gateway whose certificate names `name`, or either as a
     /// multiaddr such as `/dns/gw/tcp/9200/tls/sni/gw`), protected by `security`. A
-    /// multiaddr that names no TCP address counts as an unreachable gateway.
+    /// gateway serves TCP only: a QUIC, Unix or malformed multiaddr counts as an
+    /// unreachable gateway, and is logged as such.
     #[must_use]
     pub fn builder(gateways: Vec<String>, security: ClientSecurity) -> ClientBuilder {
         ClientBuilder {
@@ -217,6 +218,13 @@ impl Reach {
         let address = if address.starts_with('/') {
             parsed = raftor_domain::multiaddr::parse_node(address)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            if parsed.starts_with("quic:") || parsed.starts_with("unix:") {
+                // A gateway serves TCP only.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{address} names no TCP gateway"),
+                ));
+            }
             parsed.as_str()
         } else {
             address
