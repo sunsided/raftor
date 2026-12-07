@@ -313,20 +313,25 @@ async fn three_nodes_run_over_unix_sockets() {
     );
 }
 
-/// A node joins through DNS discovery that resolves the cluster's name to an IP: it dials
-/// the IP, checks the peer's certificate against the name (issue #104, ADR 0009), and its
-/// membership entry keeps its own name, not an IP.
+/// Nodes find each other through DNS discovery that resolves the cluster's name to an
+/// IP, as a headless service does (issue #104, ADR 0009). The founder finds only itself,
+/// which reports no cluster yet, and founds one. The next node dials the IP, checks the
+/// peer's certificate against the name, and joins; its membership entry keeps its own
+/// name, not an IP.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_joins_through_named_dns_discovery() {
+async fn nodes_find_each_other_through_named_dns_discovery() {
     let (_files, security) = tls();
     let first = start(1, &security).await;
-    join(&first, &first.address).await;
     let second = start(2, &security).await;
-
     let port = first.address.rsplit_once(':').unwrap().1.parse().unwrap();
     let resolver: Resolver =
         Arc::new(|_name| Box::pin(async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) }));
     let discovery = DnsDiscovery::with_resolver(NAME, port, resolver).named();
+
+    let founding = tokio::time::timeout(Duration::from_secs(30), join_with(&first, &discovery));
+    founding
+        .await
+        .expect("the founder found only itself and founded");
     let joining = tokio::time::timeout(Duration::from_secs(30), join_with(&second, &discovery));
     joining.await.expect("the node joined through the IP");
 
