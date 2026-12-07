@@ -79,9 +79,7 @@ pub(crate) fn install(
     provider: SdkTracerProvider,
 ) -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
     let tracer = provider.tracer(SERVICE);
-    let print = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_filter(filter);
+    let print = crate::print_layer().with_filter(filter);
     let export = tracing_opentelemetry::layer()
         .with_tracer(tracer)
         .with_filter(trace_filter);

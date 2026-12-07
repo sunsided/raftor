@@ -14,6 +14,8 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
+        # Kubernetes manifests hold several documents.
+        args: [--allow-multiple-documents]
       - id: mixed-line-ending
         args: [--fix=lf]
 

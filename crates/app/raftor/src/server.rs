@@ -60,6 +60,10 @@ pub use crate::server::config::ServerConfig;
 /// lease runs out first.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// How often the leader looks for a balancing move (ADR 0010): a node that joins gets
+/// Shards one Handoff per pace at most.
+const BALANCE_PACE: Duration = Duration::from_secs(5);
+
 /// Milliseconds between the leader's heartbeats. openraft's default (50 ms) leaves each
 /// RPC 37.5 ms, too little for a TLS peer on a loaded host.
 const HEARTBEAT_MS: u64 = 250;
@@ -303,8 +307,13 @@ impl Server {
         Ok(())
     }
 
-    /// Complete Handoffs and keep the voter count, while this node leads.
+    /// Complete Handoffs, keep the voter count, and even out shard counts, while this node
+    /// leads.
     fn run_background(&self) {
+        let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
+        self.runtime.spawn(Box::pin(async move {
+            raftor_balancing::run(&*control, &*runtime, BALANCE_PACE).await;
+        }));
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
         self.runtime.spawn(Box::pin(async move {
             raftor_handoff::run(&*control, &*runtime, DRAIN).await;

@@ -1,0 +1,98 @@
+# Three `account-node` replicas behind a headless service (issue #104). Each pod finds the
+# others through the service's DNS name, ordinal 0 founds the cluster, and a pod that
+# stops leaves the cluster first, handing off its Shards.
+apiVersion: v1
+kind: Service
+metadata:
+  name: raftor
+  namespace: raftor
+spec:
+  clusterIP: None
+  # Pods are listed before they are ready: a starting node must find the others to join.
+  publishNotReadyAddresses: true
+  selector:
+    app: raftor
+  ports:
+    - name: raftor
+      port: 7000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: raftor
+  namespace: raftor
+spec:
+  serviceName: raftor
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: raftor
+  template:
+    metadata:
+      labels:
+        app: raftor
+    spec:
+      # Leaving hands off every Shard first; give it longer than the leave may take.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: node
+          image: raftor/account-node:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            # Only ordinal 0 founds the cluster; the others join through discovery.
+            - |
+              if [ "${POD_NAME##*-}" = 0 ]; then export RAFTOR_BOOTSTRAP_VOTERS=3; fi
+              exec /usr/local/bin/account-node
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RAFTOR_DATA_DIR
+              value: /data
+            - name: RAFTOR_LISTEN
+              value: 0.0.0.0:7000
+            - name: RAFTOR_ADVERTISE
+              value: $(POD_NAME).raftor.$(NAMESPACE).svc.cluster.local:7000
+            - name: RAFTOR_DISCOVERY_DNS
+              value: raftor.$(NAMESPACE).svc.cluster.local:7000
+            - name: RAFTOR_TLS_CA
+              value: /tls/ca.crt
+            - name: RAFTOR_TLS_CERT
+              value: /tls/tls.crt
+            - name: RAFTOR_TLS_KEY
+              value: /tls/tls.key
+            - name: RAFTOR_LOG
+              value: info,openraft=warn
+          ports:
+            - name: raftor
+              containerPort: 7000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: raftor-node-tls
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 100Mi

@@ -15,6 +15,7 @@ publish = false
 openraft = { workspace = true, features = ["serde", "type-alias"] }
 postcard.workspace = true
 raftor-activation.workspace = true
+raftor-balancing.workspace = true
 raftor-codec.workspace = true
 raftor-control.workspace = true
 raftor-domain.workspace = true
