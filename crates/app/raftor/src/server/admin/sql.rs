@@ -9,7 +9,8 @@
 //!
 //! - An authorizer allows only `SELECT`, reading tables, recursive common table
 //!   expressions and the functions in [`FUNCTIONS`]. It refuses `ATTACH`, `PRAGMA`, DDL,
-//!   writes and every other function, such as `load_extension`.
+//!   writes, transactions, pragma table functions and every other function, such as
+//!   `load_extension`. The schema reads from `sqlite_schema`.
 //! - It runs one statement and no more, and it may attach no database.
 //! - A text or blob is capped at [`MAX_VALUE_BYTES`], the query at [`MAX_QUERY_BYTES`], and
 //!   the result at [`MAX_ROWS`] rows.
@@ -254,6 +255,15 @@ mod tests {
         matches!(query(text, &tables(), soon()), Err(Failure::Query(_)))
     }
 
+    /// The message `text` is refused with, as a query; panics if it is served or the server
+    /// fails.
+    fn refusal(text: &str) -> String {
+        match query(text, &tables(), soon()) {
+            Err(Failure::Query(message)) => message,
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
     /// Two members and one shard.
     fn tables() -> Vec<(&'static str, Value)> {
         vec![
@@ -298,6 +308,27 @@ mod tests {
         assert_eq!(empty, json!([]));
     }
 
+    /// Every allow-listed function kind is served, and the schema reads from `sqlite_schema`.
+    #[test]
+    fn serves_allowed_functions_and_the_schema() {
+        let rows = query(
+            "SELECT upper('a') AS u, iif(1, 2, 3) AS i, printf('%d', 7) AS p, \
+             'ab' LIKE 'a%' AS l, count(*) AS c FROM members",
+            &tables(),
+            soon(),
+        )
+        .unwrap();
+        assert_eq!(rows, json!([{"u": "A", "i": 2, "p": "7", "l": 1, "c": 2}]));
+
+        let schema = query(
+            "SELECT name FROM sqlite_schema WHERE name = 'shards'",
+            &tables(),
+            soon(),
+        )
+        .unwrap();
+        assert_eq!(schema, json!([{"name": "shards"}]));
+    }
+
     /// Writes, schema changes, attachments, pragmas and a second statement are refused.
     #[test]
     fn refuses_all_but_reading() {
@@ -314,6 +345,9 @@ mod tests {
             "SELECT load_extension('x')",
             "SELECT zeroblob(10)",
             "SELECT randomblob(10)",
+            "SELECT * FROM pragma_table_info('members')",
+            "BEGIN",
+            "SAVEPOINT s",
         ] {
             assert!(refused(text), "{text} was served");
         }
@@ -324,20 +358,20 @@ mod tests {
     fn caps_the_work() {
         let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
                        SELECT count(*) FROM n";
-        assert!(refused(endless));
+        assert_eq!(refusal(endless), "interrupted");
         let heavy = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                      WHERE i < 100000000) SELECT count(*) FROM n \
                      WHERE replace(printf('%500d', i), ' ', 'x') LIKE '%1'";
         let clock = TokioRuntime::new();
         let start = clock.read();
-        assert!(refused(heavy));
+        assert_eq!(refusal(heavy), "interrupted", "the deadline ended it");
         let took = clock.read().duration_since(start);
         assert!(took < Duration::from_secs(1), "{took:?}");
-        assert!(refused("SELECT printf('%2000d', 1)"));
-        assert!(refused(&format!("SELECT '{}'", "x".repeat(5_000))));
+        assert!(refusal("SELECT printf('%2000d', 1)").contains("too big"));
+        assert!(refusal(&format!("SELECT '{}'", "x".repeat(5_000))).contains("longer than"));
 
         let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                     WHERE i < 20000) SELECT i FROM n";
-        assert!(refused(many));
+        assert!(refusal(many).contains("more than"));
     }
 }

@@ -226,8 +226,13 @@ fn sql_response(
         Ok(tables) => tables,
         Err(error) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     };
-    let Ok(_running) = SQL_RUNNING.try_lock() else {
-        return plain(StatusCode::SERVICE_UNAVAILABLE, "another query is running");
+    // A query that panicked left the lock poisoned; it guards no data, so take it anyway.
+    let _running = match SQL_RUNNING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return plain(StatusCode::SERVICE_UNAVAILABLE, "another query is running");
+        }
     };
 
     let clock = Arc::clone(runtime);
