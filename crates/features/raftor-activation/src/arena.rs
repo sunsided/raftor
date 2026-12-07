@@ -38,6 +38,7 @@ use tokio::sync::oneshot;
 
 use crate::Config;
 use crate::Grain;
+use crate::GrainKind;
 use crate::Host;
 use crate::activation;
 use crate::context::Staged;
@@ -186,6 +187,8 @@ pub(crate) struct Arena<G: Grain> {
     inner: Mutex<Inner<G>>,
     /// The metrics of grain type `G`.
     metrics: Metrics,
+    /// The grain type's identity and constructor.
+    kind: GrainKind<G>,
 }
 
 impl<G: Grain> Arena<G> {
@@ -195,6 +198,7 @@ impl<G: Grain> Arena<G> {
         runtime: RuntimeRef,
         storage: Arc<dyn GrainStorage>,
         config: Config,
+        kind: GrainKind<G>,
     ) -> Self {
         Self {
             host,
@@ -208,8 +212,14 @@ impl<G: Grain> Arena<G> {
                 fenced: false,
                 contexts: HashMap::new(),
             }),
-            metrics: Metrics::new(G::TYPE_ID),
+            metrics: Metrics::new(kind.type_id()),
+            kind,
         }
+    }
+
+    /// The grain type's identity and constructor.
+    pub(crate) fn kind(&self) -> &GrainKind<G> {
+        &self.kind
     }
 
     /// The host this arena belongs to.
@@ -593,6 +603,7 @@ impl<G: Grain> Arena<G> {
     /// arena exists.
     pub(crate) fn start_sweeper(self: &Arc<Self>) {
         let (arena, runtime) = (Arc::downgrade(self), self.runtime.clone());
+        let grain_type = self.kind.type_id().0;
         let period = self.config.idle_timeout.checked_div(4).unwrap_or_default();
         self.runtime.spawn(Box::pin(async move {
             loop {
@@ -600,7 +611,7 @@ impl<G: Grain> Arena<G> {
                 let Some(arena) = arena.upgrade() else { break };
                 let deactivated = arena.deactivate_idle(runtime.read());
                 if deactivated > 0 {
-                    tracing::debug!(grain_type = G::TYPE_ID.0, deactivated, "idle sweep");
+                    tracing::debug!(grain_type, deactivated, "idle sweep");
                 }
             }
         }));
@@ -752,10 +763,7 @@ fn dehydrate<G: Grain>(body: Option<Arc<Body<G>>>) -> Vec<u8> {
     };
 
     std::panic::catch_unwind(AssertUnwindSafe(|| body.grain.dehydrate())).unwrap_or_else(|_| {
-        tracing::warn!(
-            grain_type = G::TYPE_ID.0,
-            "dehydrate hook panicked, context lost"
-        );
+        tracing::warn!("dehydrate hook panicked, context lost");
         Vec::new()
     })
 }

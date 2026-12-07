@@ -112,7 +112,8 @@ impl<G: Grain> Activation<G> {
             return None;
         };
 
-        let span = tracing::debug_span!("activate", grain = %self.id, grain_type = G::TYPE_ID.0);
+        let span =
+            tracing::debug_span!("activate", grain = %self.id, grain_type = self.id.type_id.0);
         match load(&self.arena, &self.id, epoch).instrument(span).await {
             Ok(body) => {
                 self.arena.activation_succeeded(&self.id);
@@ -416,7 +417,7 @@ async fn load<G: Grain>(
         None => Staged::new(G::State::default(), None, epoch),
     };
     let mut body = Body {
-        grain: G::default(),
+        grain: arena.kind().make(),
         state,
     };
     if let Some(context) = arena.take_context(id) {
@@ -424,7 +425,7 @@ async fn load<G: Grain>(
         if std::panic::catch_unwind(AssertUnwindSafe(|| grain.rehydrate(&context))).is_err() {
             // Like a lost context: the grain starts from `Default` and its state, no strike.
             tracing::warn!(grain = %id, "rehydrate hook panicked, context lost");
-            body.grain = G::default();
+            body.grain = arena.kind().make();
         }
     }
 
@@ -482,20 +483,20 @@ fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
             parent: caller,
             "turn",
             grain = %id,
-            grain_type = G::TYPE_ID.0,
+            grain_type = id.type_id.0,
             method = G::method_id(request).0,
             kind = ?G::kind(request),
         ),
         Envelope::Timer(name) => tracing::debug_span!(
             "timer",
             grain = %id,
-            grain_type = G::TYPE_ID.0,
+            grain_type = id.type_id.0,
             timer = name,
         ),
         Envelope::Reminder { name, missed, .. } => tracing::debug_span!(
             "reminder",
             grain = %id,
-            grain_type = G::TYPE_ID.0,
+            grain_type = id.type_id.0,
             reminder = name.as_str(),
             missed,
         ),
