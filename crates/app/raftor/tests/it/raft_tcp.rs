@@ -49,9 +49,11 @@ use tokio::task::JoinHandle;
 
 use crate::account::Account;
 use crate::account::AccountRef;
+use crate::tcp::IMPOSTOR;
 use crate::tcp::NAME;
 use crate::tcp::Scratch;
 use crate::tcp::tls;
+use crate::tcp::tls_with_impostor;
 
 openraft::declare_raft_types!(
     /// Control-plane commands on tokio, over the real network.
@@ -392,4 +394,43 @@ async fn a_node_joins_under_a_later_leader() {
         late.control.current().last_applied() >= applied
     })
     .await;
+}
+
+/// A peer whose certificate names another host cannot speak for a member: it gets no
+/// member-only answer under the member's id, and it cannot join as a member (issue #97).
+/// The member's own certificate gets the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impostor_cannot_speak_for_a_member() {
+    let (_files, security, impostor) = tls_with_impostor();
+    let members = cluster(&security).await;
+    let address = &members[0].address;
+    let cluster_id = members[0].control.current().cluster_id().unwrap();
+
+    let mut real = raw(address, &security, 2, cluster_id).await;
+    assert!(answers(&mut real, 7, &()).await, "node 2 got no answer");
+    let mut fake = raw(address, &impostor, 2, cluster_id).await;
+    assert!(
+        !answers(&mut fake, 7, &()).await,
+        "an impostor spoke for node 2"
+    );
+
+    let mut fake = raw(address, &impostor, 2, Uuid::nil()).await;
+    let join = (2_u64, format!("{IMPOSTOR}:1"));
+    assert!(
+        !answers(&mut fake, 5, &join).await,
+        "an impostor joined as node 2"
+    );
+    let entry = membership_entry(&members[0].control, 2);
+    assert_eq!(
+        entry,
+        Some(members[1].address.clone()),
+        "node 2's entry changed"
+    );
+}
+
+/// The address in the Raft membership entry of `node`, as `control` sees it.
+fn membership_entry(control: &Control, node: u64) -> Option<String> {
+    let metrics = control.raft().metrics().borrow_watched().clone();
+    let membership = metrics.membership_config.membership();
+    membership.get_node(&node).map(|entry| entry.addr.clone())
 }

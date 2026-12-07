@@ -14,7 +14,9 @@ use raftor_rt::Runtime as _;
 use raftor_rt::net::TcpStream;
 use raftor_transport::Handler;
 use raftor_transport::TrafficKind;
+use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
+use raftor_transport::security::host_of;
 use tokio::sync::watch;
 
 use super::ClusterTraffic;
@@ -125,7 +127,7 @@ impl Shared {
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
         stream.set_nodelay(true)?;
-        let mut stream = self.security.accept(stream).await?;
+        let (mut stream, identity) = self.security.accept(stream).await?;
         // The answer names the kind the peer asked for; the grain kind here is a default.
         let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
             .await
@@ -135,7 +137,10 @@ impl Shared {
         }
 
         match theirs.kind {
-            TrafficKind::Grain => Ok(Accepted::Grain(stream, handler(local))),
+            TrafficKind::Grain => {
+                self.proves(theirs.node, &identity)?;
+                Ok(Accepted::Grain(stream, handler(local)))
+            }
             TrafficKind::Cluster => {
                 let traffic = self
                     .cluster_traffic
@@ -144,6 +149,7 @@ impl Shared {
                 let peer = ClusterPeer {
                     node: theirs.node,
                     stated_cluster: !theirs.cluster.is_nil(),
+                    identity,
                 };
                 Ok(Accepted::Cluster(stream, Arc::clone(traffic), peer))
             }
@@ -173,10 +179,31 @@ pub(super) fn refused(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, reason)
 }
 
-/// The host part of `address`, `host:port` or `[v6]:port`.
-fn host_of(address: &str) -> &str {
-    let host = address
-        .rsplit_once(':')
-        .map_or(address, |(host, _port)| host);
-    host.trim_start_matches('[').trim_end_matches(']')
+impl Shared {
+    /// Check that a peer that claims to be node `node` has a certificate that names the
+    /// host of the node's address (issue #97). A node this one has no address for yet,
+    /// such as one that joined a moment ago, passes: it impersonates no known node.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::PermissionDenied`] when the certificate names another host.
+    fn proves(&self, node: NodeId, identity: &PeerIdentity) -> io::Result<()> {
+        let Some(address) = (self.addresses)(node) else {
+            return Ok(());
+        };
+
+        if identity.covers(&address) {
+            return Ok(());
+        }
+
+        tracing::warn!(
+            node = node.0,
+            %address,
+            "refused a peer whose certificate does not name its node's host"
+        );
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the certificate does not name the node's host",
+        ))
+    }
 }

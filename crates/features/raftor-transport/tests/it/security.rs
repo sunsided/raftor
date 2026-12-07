@@ -20,10 +20,12 @@ use raftor_rt::TokioRuntime;
 use raftor_transport::Client;
 use raftor_transport::Handler;
 use raftor_transport::security::Mode;
+use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Security;
 use raftor_transport::security::SecurityError;
 use raftor_transport::security::Settings;
 use raftor_transport::security::TlsFiles;
+use raftor_transport::security::host_of;
 use raftor_transport::security::resolve;
 use raftor_transport::serve;
 use rcgen::BasicConstraints;
@@ -132,7 +134,7 @@ async fn call_across(server: Security, client: Security) -> Result<Response, Str
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        if let Ok(stream) = server.accept(stream).await {
+        if let Ok((stream, _identity)) = server.accept(stream).await {
             let _served = serve(stream, doubler(), &TokioRuntime::new()).await;
         }
     });
@@ -239,4 +241,31 @@ fn test_files_are_removed() {
 
     drop(cluster);
     assert!(!dir.exists());
+}
+
+/// A certificate covers an address whose host it names, as a DNS name or an IP address,
+/// and no other; an unproven peer covers any (issue #97).
+#[test]
+fn an_identity_covers_the_hosts_its_certificate_names() {
+    let certificate = |name: &str| {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec![name.to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        PeerIdentity::Certificate(certificate.der().clone())
+    };
+
+    let named = certificate("node-1.raftor");
+    assert!(named.covers("node-1.raftor:7000"));
+    assert!(!named.covers("node-2.raftor:7000"));
+    assert!(!named.covers("127.0.0.1:7000"));
+
+    let ip = certificate("::1");
+    assert!(ip.covers("[::1]:7000"));
+    assert!(!ip.covers("[::2]:7000"));
+
+    assert!(PeerIdentity::Unproven.covers("anything:1"));
+    assert_eq!(host_of("[::1]:7000"), "::1");
+    assert_eq!(host_of("node:7000"), "node");
 }

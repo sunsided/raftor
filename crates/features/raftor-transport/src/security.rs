@@ -21,12 +21,14 @@ use std::sync::Arc;
 use rustls::ClientConfig;
 use rustls::RootCertStore;
 use rustls::ServerConfig;
+use rustls::client::verify_server_name;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::PemObject as _;
+use rustls::server::ParsedCertificate;
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use tokio::io::AsyncRead;
@@ -178,18 +180,71 @@ impl Security {
         }
     }
 
-    /// Protect an incoming `stream`.
+    /// Protect an incoming `stream`; the stream and who the peer proved to be.
     ///
     /// # Errors
     ///
     /// Fails when the TLS handshake fails, such as when the peer presents no certificate or
     /// one the cluster's CA did not sign.
-    pub async fn accept<S: Stream + 'static>(&self, stream: S) -> io::Result<Box<dyn Stream>> {
+    pub async fn accept<S: Stream + 'static>(
+        &self,
+        stream: S,
+    ) -> io::Result<(Box<dyn Stream>, PeerIdentity)> {
         match self {
-            Self::Plain => Ok(Box::new(stream)),
-            Self::Tls(tls) => Ok(Box::new(tls.acceptor.accept(stream).await?)),
+            Self::Plain => Ok((Box::new(stream), PeerIdentity::Unproven)),
+            Self::Tls(tls) => {
+                let stream = tls.acceptor.accept(stream).await?;
+                let certificate = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(<[_]>::first)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "no client certificate")
+                    })?
+                    .clone()
+                    .into_owned();
+                Ok((Box::new(stream), PeerIdentity::Certificate(certificate)))
+            }
         }
     }
+}
+
+/// Who the peer of an accepted connection proved to be.
+#[derive(Clone, Debug)]
+pub enum PeerIdentity {
+    /// Nothing: Raftor does not protect the connection (`mesh`, `insecure_dev`). Any name
+    /// is taken on trust.
+    Unproven,
+    /// The certificate the peer presented, which the cluster's CA signed.
+    Certificate(CertificateDer<'static>),
+}
+
+impl PeerIdentity {
+    /// Whether the peer may speak for the node at `address` (`host:port` or
+    /// `[v6]:port`): its certificate names the host, as a DNS name or an IP address. An
+    /// [`PeerIdentity::Unproven`] peer may speak for any.
+    #[must_use]
+    pub fn covers(&self, address: &str) -> bool {
+        let Self::Certificate(certificate) = self else {
+            return true;
+        };
+
+        let Ok(name) = ServerName::try_from(host_of(address)) else {
+            return false;
+        };
+        ParsedCertificate::try_from(certificate)
+            .is_ok_and(|parsed| verify_server_name(&parsed, &name).is_ok())
+    }
+}
+
+/// The host part of `address`, `host:port` or `[v6]:port`.
+#[must_use]
+pub fn host_of(address: &str) -> &str {
+    let host = address
+        .rsplit_once(':')
+        .map_or(address, |(host, _port)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Mutual TLS, loaded from [`TlsFiles`].

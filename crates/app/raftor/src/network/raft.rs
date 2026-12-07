@@ -58,6 +58,7 @@ use raftor_domain::BoxFuture;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::NodeId;
 use raftor_transport::read_frame;
+use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
 use raftor_transport::write_frame;
 use serde::Deserialize;
@@ -387,12 +388,14 @@ where
 }
 
 /// Who is on the other end of a connection for cluster traffic, as its handshake said.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ClusterPeer {
     /// The node id it stated.
     pub(crate) node: NodeId,
     /// Whether it stated a Cluster Id, which it does once it belongs to a cluster.
     pub(crate) stated_cluster: bool,
+    /// Who its certificate proves it to be, if Raftor runs TLS.
+    pub(crate) identity: PeerIdentity,
 }
 
 /// Answer the control plane's RPCs arriving on `stream` from `peer` with `control` until
@@ -402,7 +405,8 @@ pub(crate) struct ClusterPeer {
 /// # Errors
 ///
 /// Fails when the stream breaks, a frame does not decode, Raft stops, a peer that is not
-/// admitted sends an RPC only members may send, or a peer asks to join for another node.
+/// admitted sends an RPC only members may send, or a `Join` or `Drain` does not speak for
+/// the peer itself (see `speaks_for_itself`).
 pub(crate) async fn serve_control<C, S>(
     mut stream: S,
     control: Arc<RaftControlNode<C>>,
@@ -421,7 +425,7 @@ where
             io::Error::new(io::ErrorKind::InvalidData, format!("unknown RPC {code}"))
         })?;
         // Checked on every frame: membership changes while a connection lasts.
-        if kind.needs_member() && !admitted(&control, peer, kind) {
+        if kind.needs_member() && !admitted(&control, &peer, kind) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("node {} outside the cluster sent {kind:?}", peer.node.0),
@@ -430,7 +434,8 @@ where
 
         let reply = match kind {
             RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
-                answer_membership(&*control, peer, kind, payload).await?
+                speaks_for_itself(&control, &peer, kind, payload)?;
+                answer_membership(&*control, kind, payload).await?
             }
             RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
                 answer_raft(control.raft(), kind, payload).await?
@@ -450,7 +455,8 @@ where
 /// Cluster Id, so it stays out until it joins again. Its vote could otherwise carry a
 /// higher term and depose the leader.
 ///
-/// The peer must also be in this node's Raft membership, as voter or learner. There is
+/// The peer must also be in this node's Raft membership, as voter or learner, and its
+/// certificate must name the host of its membership entry (issue #97). There is
 /// one exception, for replication only (`AppendEntries`, `InstallSnapshot`). A node that
 /// is not in its own membership accepts replication from any peer that states an id. Such
 /// a node is fresh, or a new learner. A new learner can apply the bootstrap long before
@@ -459,18 +465,88 @@ where
 /// would make it refuse its leader.
 fn admitted<C: ControlConfig>(
     control: &RaftControlNode<C>,
-    peer: ClusterPeer,
+    peer: &ClusterPeer,
     kind: RpcType,
 ) -> bool {
     if !peer.stated_cluster {
         return false;
     }
 
-    let metrics = control.raft().metrics().borrow_watched().clone();
+    let watch = control.raft().metrics();
+    let metrics = watch.borrow_watched();
     let membership = metrics.membership_config.membership();
-    let member = |node: NodeId| membership.get_node(&node.0).is_some();
+    match membership.get_node(&peer.node.0) {
+        Some(entry) => proves(peer, &entry.addr),
+        None => kind.replicates() && membership.get_node(&control.id().0).is_none(),
+    }
+}
 
-    member(peer.node) || (kind.replicates() && !member(control.id()))
+/// The address in the Raft membership entry of `node`, if it has one.
+fn entry_address<C: ControlConfig>(control: &RaftControlNode<C>, node: NodeId) -> Option<String> {
+    let watch = control.raft().metrics();
+    let metrics = watch.borrow_watched();
+    let membership = metrics.membership_config.membership();
+    membership.get_node(&node.0).map(|entry| entry.addr.clone())
+}
+
+/// Whether `peer` proves that it is the node at `address`: its certificate names the
+/// host (ADR 0009, issue #97). A refusal is logged: it means a peer that claims another
+/// node's id, or a certificate without the node's name.
+fn proves(peer: &ClusterPeer, address: &str) -> bool {
+    let proven = peer.identity.covers(address);
+    if !proven {
+        tracing::warn!(
+            node = peer.node.0,
+            address,
+            "refused a peer whose certificate does not name its node's host"
+        );
+    }
+
+    proven
+}
+
+/// Check that a membership RPC from `peer` speaks for the peer itself. A `Join` names the
+/// peer's own id, and the peer's certificate names the host of the node's membership
+/// entry, or of the address it joins with if it has none. A `Drain` names the peer's own
+/// id.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] when the RPC speaks for another node; an
+/// [`io::ErrorKind::InvalidData`] error when the payload does not decode.
+fn speaks_for_itself<C: ControlConfig>(
+    control: &RaftControlNode<C>,
+    peer: &ClusterPeer,
+    kind: RpcType,
+    payload: &[u8],
+) -> io::Result<()> {
+    let (node, address) = match kind {
+        RpcType::Join => {
+            let (node, addr): (u64, String) =
+                postcard::from_bytes(payload).map_err(invalid_data)?;
+            let address = entry_address(control, NodeId(node)).unwrap_or(addr);
+            (NodeId(node), Some(address))
+        }
+        RpcType::Drain => {
+            let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;
+            (NodeId(node), None)
+        }
+        _ => return Ok(()),
+    };
+
+    let denied = |reason: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    if node != peer.node {
+        return denied(format!("node {} spoke for node {}", peer.node.0, node.0));
+    }
+
+    if address.is_some_and(|address| !proves(peer, &address)) {
+        return denied(format!(
+            "node {}'s certificate does not name its host",
+            node.0
+        ));
+    }
+
+    Ok(())
 }
 
 /// The reply frame to the Raft RPC `kind` with `payload`.
@@ -515,10 +591,9 @@ where
     reply.map_err(invalid_data)
 }
 
-/// The reply frame to the membership RPC `kind` with `payload`, from `peer`.
+/// The reply frame to the membership RPC `kind` with `payload`.
 async fn answer_membership(
     control: &dyn ControlNode,
-    peer: ClusterPeer,
     kind: RpcType,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
@@ -527,14 +602,6 @@ async fn answer_membership(
         RpcType::Join => {
             let (node, addr): (u64, String) =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
-            // A node joins only itself: the id must be the one its handshake stated.
-            if NodeId(node) != peer.node {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("node {} asked to join node {node}", peer.node.0),
-                ));
-            }
-
             postcard::to_allocvec(&control.admit(NodeId(node), addr).await?)
         }
         RpcType::Drain => {
