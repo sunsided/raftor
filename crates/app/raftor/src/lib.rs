@@ -174,10 +174,14 @@ pub use crate::server::membership_addresses;
 pub use raftor_transport::TrafficKind;
 pub use raftor_transport::security;
 
+// The grain macros name `::raftor`, which the built-in session grain needs here too.
+extern crate self as raftor;
+
 mod client;
 mod gateway;
 mod network;
 mod server;
+pub mod session;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
