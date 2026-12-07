@@ -77,3 +77,23 @@ with no reload from external storage. That makes failover warm.
     runs out while the group idles, and the next write fails with `LeaseExpired`. The
     group host therefore passes a `ReadIndex` barrier before writing after an idle
     spell. The barrier refreshes the lease, and the read rule above needs it anyway.
+- 2026-12-07: An owner whose log is behind, from a second spike. Steps: node 2 was cut
+  off while node 1 committed a write with node 3; node 1 crashed; the links healed. Node
+  2, named owner, then ran `trigger().elect(false)` 20 times and never won: node 3 refuses
+  its vote to a candidate with a shorter log, and never campaigns itself. The failover
+  above needed no wait only because the new owner's log was complete. The behind case is
+  common: after a crash under load, the followers rarely hold the same tail. Hence:
+  - The owner retries its election until it leads or stops being owner, without a limit.
+  - When the owner has not won within one lease, it asks the other replicas to campaign
+    for it. A replica campaigns only for a node its control state names as the owner.
+  - A helper that wins replicates its log to the owner, and the owner's next election
+    wins. In the spike: node 3 won at its first attempt, node 2 caught up from its
+    appends, and node 2's next `elect` won in a new term; node 3 stepped down. No
+    leadership transfer is needed. openraft's `transfer_leader` would need a network RPC
+    of its own.
+  - A helper never serves. Reads and writes require this node to be the shard's owner in
+    the control state, as well as the group's leader.
+  - An owner with an empty log initializes the group only when a majority of its replicas,
+    itself included, report no log of the group. Then no entry was ever committed.
+    Otherwise it asks for a helper as above. Initializing next to an existing log would
+    start a second history at index 0.
