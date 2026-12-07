@@ -108,13 +108,20 @@ impl Drop for Process {
     }
 }
 
-/// A port free on the loopback interface, for a node to bind.
+/// A port free on the loopback interface, for a node to bind. Taken below Linux's
+/// ephemeral range (32768 and up), where the `:0` binds of other tests never land, so none
+/// can take it between this check and the node's bind.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = usize::try_from(std::process::id()).unwrap();
+    (0..1_000)
+        .map(|_| {
+            let n = NEXT.fetch_add(7_919, Ordering::Relaxed);
+            let offset = base.wrapping_mul(7_919).wrapping_add(n) % 12_000;
+            u16::try_from(offset.saturating_add(20_000)).unwrap()
+        })
+        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
         .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The variables of a node at `port` with the TLS files in `pem`, joining through `seed`.

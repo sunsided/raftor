@@ -54,6 +54,16 @@ pub use crate::server::config::ServerConfig;
 /// lease runs out first.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// Milliseconds between the leader's heartbeats. openraft's default (50 ms) leaves each
+/// RPC 37.5 ms, too little for a TLS peer on a loaded host.
+const HEARTBEAT_MS: u64 = 250;
+
+/// The shortest election timeout, in milliseconds: several missed heartbeats.
+const ELECTION_MIN_MS: u64 = 1_000;
+
+/// The longest election timeout, in milliseconds.
+const ELECTION_MAX_MS: u64 = 2_000;
+
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -240,9 +250,14 @@ async fn open_raft(
     let raft_error = |error: &dyn fmt::Display| ServerError::Raft(error.to_string());
     let log_store = FjallLogStore::<TypeConfig>::open(config.data_dir.join("raft"))?.inline_io();
     let machine = ControlStateMachine::with_store(log_store.snapshots()?)?;
-    let settings = openraft::Config::default()
-        .validate()
-        .map_err(|e| raft_error(&e))?;
+    let settings = openraft::Config {
+        heartbeat_interval: HEARTBEAT_MS,
+        election_timeout_min: ELECTION_MIN_MS,
+        election_timeout_max: ELECTION_MAX_MS,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|e| raft_error(&e))?;
     let raft = openraft::Raft::new(
         id.0,
         Arc::new(settings),
