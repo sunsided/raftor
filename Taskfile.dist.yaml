@@ -72,6 +72,11 @@ tasks:
       # The latest cert-manager release, resolved now rather than pinned in the script.
       - deploy/kubernetes/e2e.sh "$(gh api repos/cert-manager/cert-manager/releases/latest -q .tag_name)"
 
+  bench:quic-loss:
+    desc: Compare grain calls over TCP and QUIC under packet loss, in a container (needs docker)
+    cmds:
+      - deploy/bench/quic-loss.sh {{.CLI_ARGS}}
+
   test:doc:
     desc: Run doctests (nextest does not run them)
     aliases: [test:docs]

@@ -207,8 +207,26 @@ reject mismatches.
     check binds node ids to certificates over QUIC too.
   - QUIC has no plaintext. A server whose listen address is QUIC refuses `mesh` and
     `insecure_dev` at startup (`SecurityError::QuicNeedsTls`). It does not make up a key.
-  - For now, each connection carries one bidirectional stream, used as a TCP
-    connection's byte stream. The handshake and Raft run on it unchanged. Grain calls
-    still share that one stream, so QUIC does not yet avoid head-of-line blocking. A
-    stream per grain call comes next.
+  - A connection's first bidirectional stream serves as a TCP connection's byte stream.
+    The handshake and Raft run on it unchanged. Grain calls get their own streams, as
+    described in the next amendment.
   - A build without the feature refuses a `quic:` address with `Unsupported`.
+- 2026-12-07: A QUIC stream per grain call (issue #103, second part).
+  - Over QUIC, the connection's first stream carries the handshake, and then cluster
+    traffic as before. Each grain call then opens a stream of its own: the request, the
+    sending side finished, then the answer, in the same frames as over TCP. The
+    receiving side serves each stream the peer opens. QUIC bounds the streams at
+    `MAX_IN_FLIGHT`, the bound a TCP connection has. A lost packet now holds up its own
+    call only.
+  - Measured with `task bench:quic-loss`: release build, 64 concurrent callers, 6400
+    calls from one node to grains on another, netem loss on the loopback of a container.
+
+    | loss | TCP p50 | TCP p99 | QUIC p50 | QUIC p99 |
+    |------|---------|---------|----------|----------|
+    | 0 %  | 1.9 ms  | 3.5 ms  | 2.9 ms   | 4.9 ms   |
+    | 2 %  | 3.2 ms  | 212 ms  | 4.6 ms   | 9.0 ms   |
+    | 5 %  | 4.1 ms  | 215 ms  | 3.1 ms   | 9.4 ms   |
+
+    Under loss, TCP's tail sits at its 200 ms minimum retransmission timeout. QUIC's
+    tail stays under 10 ms. Without loss, QUIC costs about 1 ms more per call. Opening
+    a stream per call costs more than writing a frame. TCP stays the default.

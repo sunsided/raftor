@@ -11,8 +11,10 @@ use raftor_domain::CallError;
 use raftor_domain::control::NodeId;
 use raftor_domain::remote::Response;
 use raftor_rt::Runtime as _;
+use raftor_rt::RuntimeRef;
 use raftor_telemetry::W3cContext;
 use raftor_transport::Handler;
+use raftor_transport::Streams;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
@@ -22,6 +24,7 @@ use tracing::Instrument as _;
 use super::ClusterTraffic;
 use super::Local;
 use super::Shared;
+use super::socket::Connected;
 use super::socket::Incoming;
 use crate::network::raft::ClusterPeer;
 use crate::network::receive;
@@ -32,8 +35,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What an accepted connection carries, past its handshake.
 enum Accepted {
-    /// Grain calls, for the handler.
-    Grain(Box<dyn Stream>, Handler),
+    /// Grain calls, for the handler: on the stream, or one per stream of the connection
+    /// when it has [`Streams`].
+    Grain(Box<dyn Stream>, Option<Arc<dyn Streams>>, Handler),
     /// Control-plane RPCs from the peer the handshake named.
     Cluster(Box<dyn Stream>, ClusterTraffic, ClusterPeer),
 }
@@ -51,21 +55,21 @@ impl Shared {
         to: Option<NodeId>,
         address: &str,
         kind: TrafficKind,
-    ) -> io::Result<Box<dyn Stream>> {
+    ) -> io::Result<Connected> {
         let local = self
             .local
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
 
-        let mut stream = super::socket::connect(address, &self.security).await?;
-        let theirs = raftor_transport::initiate(&mut stream, &local.hello(kind))
+        let mut connected = super::socket::connect(address, &self.security).await?;
+        let theirs = raftor_transport::initiate(&mut connected.stream, &local.hello(kind))
             .await
             .map_err(io::Error::other)?;
         if to.is_some_and(|to| theirs.node != to) {
             return Err(refused("the peer is another node than its address says"));
         }
 
-        Ok(stream)
+        Ok(connected)
     }
 
     /// `setup`, or an error once [`SETUP_TIMEOUT`] passes first.
@@ -92,8 +96,12 @@ impl Shared {
     ) {
         let served: BoxFuture<'_, io::Result<()>> =
             match self.within_setup(self.accept(incoming, only)).await {
-                Ok(Accepted::Grain(stream, handler)) => {
-                    Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
+                Ok(Accepted::Grain(_, Some(streams), handler)) => {
+                    let runtime: RuntimeRef = self.runtime.clone();
+                    Box::pin(raftor_transport::serve_streams(streams, handler, runtime))
+                }
+                Ok(Accepted::Grain(stream, None, handler)) => {
+                    Box::pin(raftor_transport::serve(stream, handler, &*self.runtime))
                 }
                 Ok(Accepted::Cluster(stream, traffic, peer)) => traffic(stream, peer),
                 Err(error) => {
@@ -125,7 +133,7 @@ impl Shared {
             .local
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
-        let (mut stream, identity) = incoming.protect(&self.security).await?;
+        let (mut stream, identity, streams) = incoming.protect(&self.security).await?;
         // The answer names the kind the peer asked for; the grain kind here is a default.
         let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
             .await
@@ -137,7 +145,7 @@ impl Shared {
         match theirs.kind {
             TrafficKind::Grain => {
                 self.proves(theirs.node, &identity)?;
-                Ok(Accepted::Grain(stream, handler(local)))
+                Ok(Accepted::Grain(stream, streams, handler(local)))
             }
             TrafficKind::Cluster => {
                 let traffic = self

@@ -1,4 +1,7 @@
-//! Pipelined connections: many calls in flight on one stream, answered in any order.
+//! Pipelined connections: many calls in flight on one stream, answered in any order. On a
+//! connection that carries many streams, such as QUIC's, each call takes a stream of its
+//! own instead ([`Client::per_call`], [`serve_streams`]), so a lost packet holds up only
+//! its own call.
 
 use std::collections::HashMap;
 use std::io;
@@ -12,8 +15,10 @@ use raftor_domain::CallError;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_rt::Runtime;
+use raftor_rt::RuntimeRef;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt as _;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
 use tokio::sync::OwnedSemaphorePermit;
@@ -24,6 +29,26 @@ use crate::frame::read_frame;
 use crate::frame::write_frame;
 use crate::message::Message;
 use crate::message::TraceContext;
+use crate::security::Stream;
+
+/// A connection that carries many streams, such as a QUIC connection: the calling side
+/// opens one per call, the receiving side serves each the peer opens.
+pub trait Streams: Send + Sync {
+    /// Open a stream; the peer sees it once something is written to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails once the connection has ended.
+    fn open(&self) -> BoxFuture<'static, io::Result<Box<dyn Stream>>>;
+
+    /// The next stream the peer opens; `None` once either side closed the connection on
+    /// purpose.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection fails otherwise, such as when it times out or is reset.
+    fn accept(&self) -> BoxFuture<'static, io::Result<Option<Box<dyn Stream>>>>;
+}
 
 /// The most calls one connection runs at once on the receiving side. Past it, [`serve`]
 /// stops reading until a call finishes, so a fast sender cannot spawn without bound.
@@ -64,12 +89,22 @@ struct Shared {
 /// The calling side of a connection. Cheap to clone; clones share the connection, which
 /// closes when the last clone drops.
 ///
-/// A task reads answers and hands each to the call with its id. When the connection ends,
-/// every call in flight, and every later call, fails with [`CallError::Unavailable`].
+/// On one stream ([`Client::new`]), a task reads answers and hands each to the call with
+/// its id. When the connection ends, every call in flight, and every later call, fails
+/// with [`CallError::Unavailable`].
 #[derive(Clone)]
 pub struct Client {
     /// The connection.
-    shared: Arc<Shared>,
+    inner: Inner,
+}
+
+/// The connection of a [`Client`].
+#[derive(Clone)]
+enum Inner {
+    /// One stream, which every call shares.
+    Pipelined(Arc<Shared>),
+    /// Many streams, one per call.
+    PerCall(Arc<dyn Streams>),
 }
 
 impl Client {
@@ -90,14 +125,27 @@ impl Client {
             _stop: stop,
         };
         Self {
-            shared: Arc::new(shared),
+            inner: Inner::Pipelined(Arc::new(shared)),
+        }
+    }
+
+    /// The calling side of `streams`: each call opens a stream of its own, sends its
+    /// request, and reads the answer on it. The peer serves them with [`serve_streams`].
+    #[must_use]
+    pub fn per_call(streams: Arc<dyn Streams>) -> Self {
+        Self {
+            inner: Inner::PerCall(streams),
         }
     }
 
     /// Whether `other` is a clone of this client, on the same connection.
     #[must_use]
     pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.shared, &other.shared)
+        match (&self.inner, &other.inner) {
+            (Inner::Pipelined(this), Inner::Pipelined(other)) => Arc::ptr_eq(this, other),
+            (Inner::PerCall(this), Inner::PerCall(other)) => Arc::ptr_eq(this, other),
+            _ => false,
+        }
     }
 
     /// Send `request`, with the caller's `trace` context, and wait for its answer.
@@ -111,29 +159,91 @@ impl Client {
         request: Request,
         trace: Option<TraceContext>,
     ) -> Result<Response, CallError> {
-        let shared = &self.shared;
-        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let bytes = Message::Call { id, request, trace }
-            .encode()
-            .map_err(|error| CallError::Transport(error.to_string()))?;
-        let (answer, answered) = oneshot::channel();
-        {
-            let mut waiting = lock(&shared.pending);
-            if waiting.closed {
-                return Err(CallError::Unavailable);
-            }
-            waiting.calls.insert(id, answer);
+        match &self.inner {
+            Inner::Pipelined(shared) => call_pipelined(shared, request, trace).await,
+            Inner::PerCall(streams) => call_on_own_stream(&**streams, request, trace).await,
         }
+    }
+}
 
-        let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
-        if let Err(error) = written {
-            lock(&shared.pending).calls.remove(&id);
-            tracing::debug!(%error, "sending a call failed");
+/// Send `request` on the stream that `shared` writes to, and wait for the task that reads
+/// answers to hand over the one with its id.
+///
+/// # Errors
+///
+/// As [`Client::call`].
+async fn call_pipelined(
+    shared: &Shared,
+    request: Request,
+    trace: Option<TraceContext>,
+) -> Result<Response, CallError> {
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let bytes = encode_call(id, request, trace)?;
+    let (answer, answered) = oneshot::channel();
+    {
+        let mut waiting = lock(&shared.pending);
+        if waiting.closed {
             return Err(CallError::Unavailable);
         }
-
-        answered.await.map_err(|_| CallError::Unavailable)
+        waiting.calls.insert(id, answer);
     }
+
+    let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
+    if let Err(error) = written {
+        lock(&shared.pending).calls.remove(&id);
+        tracing::debug!(%error, "sending a call failed");
+        return Err(CallError::Unavailable);
+    }
+
+    answered.await.map_err(|_| CallError::Unavailable)
+}
+
+/// Open a stream on `streams`, send `request` on it, close its sending side, and read the
+/// answer.
+///
+/// # Errors
+///
+/// As [`Client::call`].
+async fn call_on_own_stream(
+    streams: &dyn Streams,
+    request: Request,
+    trace: Option<TraceContext>,
+) -> Result<Response, CallError> {
+    let bytes = encode_call(0, request, trace)?;
+    let unavailable = |error: io::Error| {
+        tracing::debug!(%error, "a call on its own stream failed");
+        CallError::Unavailable
+    };
+    let mut stream = streams.open().await.map_err(unavailable)?;
+    write_frame(&mut stream, &bytes)
+        .await
+        .map_err(unavailable)?;
+    stream.shutdown().await.map_err(unavailable)?;
+
+    let frame = read_frame(&mut stream)
+        .await
+        .map_err(unavailable)?
+        .ok_or(CallError::Unavailable)?;
+    match Message::decode(&frame) {
+        Ok(Message::Answer { response, .. }) => Ok(response),
+        Ok(Message::Call { .. }) => Err(CallError::Transport("a call came back".to_owned())),
+        Err(error) => Err(CallError::Transport(error.to_string())),
+    }
+}
+
+/// The frame of call `id`.
+///
+/// # Errors
+///
+/// [`CallError::Transport`] when the request cannot be encoded.
+fn encode_call(
+    id: u64,
+    request: Request,
+    trace: Option<TraceContext>,
+) -> Result<Vec<u8>, CallError> {
+    Message::Call { id, request, trace }
+        .encode()
+        .map_err(|error| CallError::Transport(error.to_string()))
 }
 
 /// Hand each answer on `reader` to its call until the connection ends or `stop` fires,
@@ -219,6 +329,30 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
             .map_err(|_| io::Error::other("the call slots closed"))?;
         let response = handler(request, trace);
         runtime.spawn(Box::pin(answer(id, response, writer.clone(), slot)));
+    }
+
+    Ok(())
+}
+
+/// Serve every stream the peer opens on `streams` as [`serve`] serves one, each on its
+/// own task of `runtime`. Returns when the peer closes the connection. How many streams
+/// run at once is the connection's to bound, as QUIC does.
+///
+/// # Errors
+///
+/// Fails when the connection fails.
+pub async fn serve_streams(
+    streams: Arc<dyn Streams>,
+    handler: Handler,
+    runtime: RuntimeRef,
+) -> io::Result<()> {
+    while let Some(stream) = streams.accept().await? {
+        let (handler, inner) = (handler.clone(), Arc::clone(&runtime));
+        runtime.spawn(Box::pin(async move {
+            if let Err(error) = serve(stream, handler, &*inner).await {
+                tracing::debug!(%error, "a call stream failed");
+            }
+        }));
     }
 
     Ok(())

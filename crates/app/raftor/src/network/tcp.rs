@@ -112,7 +112,7 @@ struct Shared {
     /// Where this node serves grain calls, once it serves them on a port of their own.
     grain_address: OnceLock<String>,
     /// Runs the tasks of connections.
-    runtime: TokioRuntime,
+    runtime: Arc<TokioRuntime>,
 }
 
 /// Serves one connection of cluster traffic from a peer, past its handshake, until it ends.
@@ -158,7 +158,7 @@ impl TcpNetwork {
             local: OnceLock::new(),
             cluster_traffic: OnceLock::new(),
             grain_address: OnceLock::new(),
-            runtime: TokioRuntime::new(),
+            runtime: Arc::new(TokioRuntime::new()),
         };
 
         Self {
@@ -257,7 +257,10 @@ impl TcpNetwork {
             let shared = Arc::clone(&shared);
             Box::pin(async move {
                 let opening = shared.dial(Some(NodeId(target)), &address, TrafficKind::Cluster);
-                shared.within_setup(opening).await
+                shared
+                    .within_setup(opening)
+                    .await
+                    .map(|connected| connected.stream)
             })
         })
     }
@@ -362,8 +365,11 @@ impl Shared {
     async fn open(&self, to: NodeId) -> io::Result<Client> {
         let address = (self.addresses)(to).ok_or_else(|| setup::refused("the node is unknown"))?;
         let address = self.grain_address_of(to, &address).await.unwrap_or(address);
-        let stream = self.dial(Some(to), &address, TrafficKind::Grain).await?;
+        let connected = self.dial(Some(to), &address, TrafficKind::Grain).await?;
 
-        Ok(Client::new(stream, &self.runtime))
+        Ok(match connected.streams {
+            Some(streams) => Client::per_call(streams),
+            None => Client::new(connected.stream, &*self.runtime),
+        })
     }
 }

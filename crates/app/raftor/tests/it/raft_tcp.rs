@@ -630,3 +630,64 @@ async fn a_quic_address_needs_tls() {
         "a QUIC address ran under mesh"
     );
 }
+
+/// Grain calls over TCP and over QUIC, side by side, for a run under packet loss (issue
+/// #103): many callers at once, each call's latency, reported as p50, p99 and the
+/// slowest. Ignored, so CI does not run it; `task bench:quic-loss` runs it in a container
+/// with loss on its loopback interface.
+#[cfg(feature = "quic")]
+#[ignore = "a benchmark: run it under packet loss with task bench:quic-loss"]
+#[tokio::test(flavor = "multi_thread")]
+async fn grain_calls_under_packet_loss() {
+    let (_files, security) = tls();
+    let tcp = cluster(&security).await;
+    let tcp = latencies(&tcp[2].node).await;
+    let quic = quic_cluster(&security).await;
+    let quic = latencies(&quic[2].node).await;
+
+    println!("transport  calls    p50 ms    p99 ms    max ms");
+    for (name, mut latencies) in [("tcp", tcp), ("quic", quic)] {
+        latencies.sort_unstable();
+        // The latency in milliseconds that `percent` % of the calls stay within.
+        let at =
+            |percent: usize| latencies[(latencies.len() - 1) * percent / 100].as_secs_f64() * 1e3;
+        println!(
+            "{name:<9}  {:>5}  {:>8.2}  {:>8.2}  {:>8.2}",
+            latencies.len(),
+            at(50),
+            at(99),
+            at(100)
+        );
+    }
+}
+
+/// The latency of each of [`BENCH_CALLERS`] times [`BENCH_CALLS`] deposits from `node`,
+/// with every caller on a grain of its own, which another node owns. Each grain gets one
+/// call first, unmeasured, so activation is not counted.
+#[cfg(feature = "quic")]
+async fn latencies(node: &Node) -> Vec<Duration> {
+    let mut callers = tokio::task::JoinSet::new();
+    for caller in 0..BENCH_CALLERS {
+        let account: AccountRef = node.get(caller);
+        callers.spawn(async move {
+            account.deposit(1).await.unwrap();
+            let mut latencies = Vec::with_capacity(BENCH_CALLS);
+            for _ in 0..BENCH_CALLS {
+                let start = std::time::Instant::now();
+                account.deposit(1).await.unwrap();
+                latencies.push(start.elapsed());
+            }
+            latencies
+        });
+    }
+
+    callers.join_all().await.concat()
+}
+
+/// How many callers [`latencies`] runs at once.
+#[cfg(feature = "quic")]
+const BENCH_CALLERS: u64 = 64;
+
+/// How many calls each of them makes, one after the other.
+#[cfg(feature = "quic")]
+const BENCH_CALLS: usize = 100;
