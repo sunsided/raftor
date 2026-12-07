@@ -105,8 +105,9 @@ impl<G: Grain> TurnEnv<G> {
     }
 }
 
-/// A number that grows each time another node takes over a grain's shard: the Epoch the
-/// activation writes its state under (ADR 0004). Send it with each write to a system
+/// A number that grows each time another node takes over a grain's shard, or its owner
+/// places it anew: the Epoch the activation writes its state under (ADR 0004), then its
+/// placement generation. Send it with each write to a system
 /// outside the cluster, which keeps the highest token it has seen and refuses lower ones.
 /// A deposed owner that still computes then cannot overwrite what the new owner wrote.
 ///

@@ -681,21 +681,14 @@ impl Host {
         }
     }
 
-    /// The Epoch this node writes `grain`'s state under: its shard's, as the [`Remote`]
-    /// sees it when the grain activates; [`Epoch::ZERO`] on a host without one. `None` when
+    /// The Epoch this node writes `grain`'s state under and the placement generation, read at
+    /// once ([`Remote::placement`]): the shard's Epoch, as the [`Remote`] sees it when the
+    /// grain activates; [`Epoch::ZERO`] and generation 0 on a host without one. `None` when
     /// another node owns the grain by now, which must not be activated here.
-    pub(crate) fn epoch(&self, grain: &GrainId) -> Option<Epoch> {
+    pub(crate) fn placement(&self, grain: &GrainId) -> Option<(Epoch, u64)> {
         self.remote
             .as_ref()
-            .map_or(Some(Epoch::ZERO), |remote| remote.epoch(grain))
-    }
-
-    /// The placement generation `grain` activates under ([`Remote::generation`]); 0 on a
-    /// host without a remote.
-    pub(crate) fn generation(&self, grain: &GrainId) -> u64 {
-        self.remote
-            .as_ref()
-            .map_or(0, |remote| remote.generation(grain))
+            .map_or(Some((Epoch::ZERO, 0)), |remote| remote.placement(grain))
     }
 
     /// The calls queued for each activation since the last time this ran, as pairs of the
