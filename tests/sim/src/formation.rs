@@ -217,12 +217,30 @@ impl Formation {
     /// Add host `name`, which finds peers through `discovery`; `bootstrap` designates the one
     /// node that may found the cluster, with three voters.
     pub fn add(&mut self, name: &str, bootstrap: bool, discovery: Arc<dyn Discovery>) {
+        self.add_host(name, bootstrap, false, discovery);
+    }
+
+    /// Add host `name` as an ephemeral member, which never votes and owns no shard (issue
+    /// #169); it finds peers through `discovery`.
+    pub fn add_ephemeral(&mut self, name: &str, discovery: Arc<dyn Discovery>) {
+        self.add_host(name, false, true, discovery);
+    }
+
+    /// [`Formation::add`], as an ephemeral member if `ephemeral`.
+    fn add_host(
+        &mut self,
+        name: &str,
+        bootstrap: bool,
+        ephemeral: bool,
+        discovery: Arc<dyn Discovery>,
+    ) {
         self.hosts = self.hosts.wrapping_add(1);
         let start = HostStart {
             name: name.to_owned(),
             seed: self.seed.wrapping_add(self.hosts),
             disk: self.disks.path().join(name),
             bootstrap: bootstrap.then_some(Settings { voters: 3 }),
+            ephemeral,
             maintained: self.maintained,
             grains: self.grains.clone(),
             discovery,
@@ -337,6 +355,8 @@ struct HostStart {
     disk: PathBuf,
     /// The settings to found the cluster with, on the bootstrap node only.
     bootstrap: Option<Settings>,
+    /// Whether to join as an ephemeral member.
+    ephemeral: bool,
     /// Whether to run voter maintenance after joining.
     maintained: bool,
     /// What to run a grain node with after joining, if any.
@@ -388,6 +408,7 @@ impl HostStart {
             // DNS; a real node advertises an address its peers can resolve.
             addr: format!("{}:{PORT}", self.name),
             bootstrap: self.bootstrap,
+            ephemeral: self.ephemeral,
         };
         join_or_bootstrap(&startup, &*self.discovery, &TcpPeers, &*node, &*runtime).await?;
         self.report(|members| members.joined.insert(self.name.clone()));

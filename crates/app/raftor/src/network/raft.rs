@@ -109,6 +109,10 @@ pub(crate) enum RpcType {
     /// A request between the replicas of a replicated shard's group (issue #130; members
     /// only). The sender is the peer the handshake proved, never a field of the payload.
     Replica,
+    /// Ask the node to admit another one as an ephemeral member (membership, issue #169).
+    /// A node of an older build refuses the code, so the joining node never becomes a
+    /// full member by mistake.
+    JoinEphemeral,
 }
 
 impl RpcType {
@@ -126,6 +130,7 @@ impl RpcType {
             Self::Serve => 9,
             Self::Renew => 10,
             Self::Replica => 11,
+            Self::JoinEphemeral => 12,
         }
     }
 
@@ -143,6 +148,7 @@ impl RpcType {
             9 => Some(Self::Serve),
             10 => Some(Self::Renew),
             11 => Some(Self::Replica),
+            12 => Some(Self::JoinEphemeral),
             _ => None,
         }
     }
@@ -151,7 +157,7 @@ impl RpcType {
     /// Cluster Id and to join: a wiped node keeps its id, and its vote request could carry
     /// a higher term and depose the leader (ADR 0009).
     fn needs_member(self) -> bool {
-        !matches!(self, Self::ClusterId | Self::Join)
+        !matches!(self, Self::ClusterId | Self::Join | Self::JoinEphemeral)
     }
 
     /// Whether it carries the leader's log to a follower or learner.
@@ -480,6 +486,7 @@ where
         let reply = match kind {
             RpcType::ClusterId
             | RpcType::Join
+            | RpcType::JoinEphemeral
             | RpcType::Drain
             | RpcType::Serve
             | RpcType::Renew => {
@@ -602,7 +609,7 @@ fn speaks_for_itself<C: ControlConfig>(
     payload: &[u8],
 ) -> io::Result<()> {
     let (node, address) = match kind {
-        RpcType::Join => {
+        RpcType::Join | RpcType::JoinEphemeral => {
             let (node, addr): (u64, String) =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
             let address = entry_address(control, NodeId(node)).unwrap_or(addr);
@@ -671,6 +678,7 @@ where
         }
         RpcType::ClusterId
         | RpcType::Join
+        | RpcType::JoinEphemeral
         | RpcType::Drain
         | RpcType::GrainAddress
         | RpcType::Load
@@ -695,10 +703,11 @@ async fn answer_membership(
 ) -> io::Result<Vec<u8>> {
     let reply = match kind {
         RpcType::ClusterId => postcard::to_allocvec(&control.current().cluster_id()),
-        RpcType::Join => {
+        RpcType::Join | RpcType::JoinEphemeral => {
             let (node, addr): (u64, String) =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
-            postcard::to_allocvec(&control.admit(NodeId(node), addr).await?)
+            let ephemeral = matches!(kind, RpcType::JoinEphemeral);
+            postcard::to_allocvec(&control.admit(NodeId(node), addr, ephemeral).await?)
         }
         RpcType::Drain => {
             let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;

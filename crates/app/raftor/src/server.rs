@@ -110,6 +110,11 @@ const APPLY_LIMIT: Duration = Duration::from_secs(60);
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long [`Server::stop`] moves placed grains to their owners before the handoff,
+/// which then has its own [`LEAVE_LIMIT`]. A move under way at the deadline may overrun
+/// it by up to one call timeout, so the drain starts at most that much later.
+const EVACUATE_LIMIT: Duration = Duration::from_secs(30);
+
 openraft::declare_raft_types!(
     /// The control plane's Raft types in a server: commands on tokio, nodes by address.
     pub TypeConfig:
@@ -394,7 +399,8 @@ impl Server {
         }
     }
 
-    /// Leave the cluster: hand off this node's Shards while it still serves, then stop
+    /// Leave the cluster: move the grains other owners placed here back to them
+    /// ([`Node::evacuate`]), hand off this node's Shards while it still serves, then stop
     /// Raft and the gateway. Whether the Shards left before the time limit.
     ///
     /// # Errors
@@ -402,6 +408,9 @@ impl Server {
     /// [`ServerError::Io`] when the drain cannot be requested; [`ServerError::Raft`] when
     /// Raft does not shut down.
     pub async fn stop(self) -> Result<bool, ServerError> {
+        // While this node is still active, so each grain moves without a wait (issue #171).
+        let moved = self.node.evacuate(EVACUATE_LIMIT).await;
+        tracing::info!(moved, "moved placed grains to their owners");
         let left = raftor_membership::leave(
             self.id,
             &self.network,
@@ -428,6 +437,7 @@ impl Server {
             node: self.id,
             addr: config.membership_address().to_owned(),
             bootstrap: config.bootstrap,
+            ephemeral: config.ephemeral,
         };
         let discovery: Box<dyn Discovery> = match &config.discovery_dns {
             Some((host, port)) => Box::new(DnsDiscovery::new(host.clone(), *port).named()),

@@ -1,0 +1,55 @@
+[package]
+name = "raftor-storage-foundationdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A FoundationDB Grain State storage provider for Raftor"
+# Not released yet (ROADMAP); release automation comes with the first published API.
+publish = false
+
+# The client links libfdb_c, which a build host may not have: only `--cfg raftor_fdb`
+# (`task test:foundationdb`) builds the provider, so `--all-features` never does.
+[target.'cfg(raftor_fdb)'.dependencies]
+raftor-domain.workspace = true
+foundationdb = { version = "0.11.0", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
+
+[target.'cfg(raftor_fdb)'.dev-dependencies]
+raftor-domain = { workspace = true, features = ["conformance"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The workspace lints, except that `unsafe_code` is `deny`, not `forbid`: the client
+# network starts through one `unsafe fn` (`foundationdb::boot`), which the test calls
+# under a scoped `#[expect]` (issue #129). Keep the rest in step with the workspace's.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(raftor_fdb)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+mod_module_files = "deny"
+missing_docs_in_private_items = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+cognitive_complexity = "warn"
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+let_underscore_must_use = "deny"
+unwrap_in_result = "deny"
+panic_in_result_fn = "deny"
+missing_assert_message = "deny"
+lossy_float_literal = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "allow"

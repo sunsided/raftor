@@ -58,11 +58,12 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
     plan
 }
 
-/// How many shards each active node owns; the nodes that may receive a shard.
+/// How many shards each active node owns; the nodes that may receive a shard, so not the
+/// ephemeral ones ([`ControlState::takes_shards`]).
 pub(crate) fn active_load(state: &ControlState) -> BTreeMap<NodeId, usize> {
     let mut load: BTreeMap<NodeId, usize> = state
         .members()
-        .filter(|(_, status)| *status == Status::Active)
+        .filter(|&(node, _)| state.takes_shards(node))
         .map(|(node, _)| (node, 0))
         .collect();
     for shard in state.shards() {
@@ -142,6 +143,20 @@ mod tests {
     /// The first shards of `state`.
     fn firsts(state: &ControlState) -> Vec<u64> {
         state.shards().map(|shard| shard.first).collect()
+    }
+
+    /// A dead owner's shards never go to an ephemeral member (issue #169).
+    #[test]
+    fn an_ephemeral_member_gets_no_shard() {
+        let mut state = three();
+        state
+            .apply(4, Command::JoinEphemeral { node: NodeId(4) })
+            .unwrap();
+        state.apply(5, Command::Dead { node: NodeId(1) }).unwrap();
+
+        let plan = reassignments(&state);
+        assert_eq!(plan.len(), firsts(&state).len());
+        assert!(plan.iter().all(|(_, owner)| [2, 3].contains(&owner.0)));
     }
 
     /// Nothing moves while every owner lives.

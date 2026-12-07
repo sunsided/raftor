@@ -46,6 +46,13 @@ impl Outbound {
 }
 
 impl Outbound {
+    /// The grains this node runs for other owners, each with its owner: what it moves off
+    /// before it leaves (issue #171).
+    #[must_use]
+    pub fn placed_here(&self) -> Vec<(GrainId, NodeId)> {
+        self.router.placements.placed_here(self.local)
+    }
+
     /// Ask the Shard Owner of `call`'s grain to move its activation to node `to` (issue
     /// #128); `call` names the grain and how long to wait, as `runtime` tells, its method
     /// and arguments are not used. Returns whether the grain runs on `to` now.

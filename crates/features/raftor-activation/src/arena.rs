@@ -448,8 +448,13 @@ impl<G: Grain> Arena<G> {
         }
 
         // While fenced the tick is skipped but the timer lives on: an activation that is
-        // still running when the lease comes back keeps its timers.
-        if !fenced {
+        // still running when the lease comes back keeps its timers. A tick still queued
+        // stands for this one too, so a busy grain does not pile up ticks (issue #189).
+        let queued = entry
+            .queue
+            .iter()
+            .any(|turn| matches!(turn, Envelope::Timer(queued) if *queued == name));
+        if !fenced && !queued {
             self.enqueue(entry, id.clone(), Envelope::Timer(name));
         }
 

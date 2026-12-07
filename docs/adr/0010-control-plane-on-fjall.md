@@ -170,3 +170,35 @@ runs out are reassigned through the crash path.
   member and merged by maximum, so around a Handoff its share may read low for one
   pace. Load is not replicated: a new leader starts from
   whatever the members counted since they were last asked.
+- 2026-12-08: Ephemeral members (issue #169; research report
+  `docs/research/ephemeral-nodes.md`, section 5.4). The maintainer decided as follows.
+  - **A role.** This amends "Members carry a status (active or dead), not a role" of
+    2026-12-06. A node may join as an ephemeral member (`Command::JoinEphemeral`, through
+    the `JoinEphemeral` membership RPC, `RAFTOR_EPHEMERAL=true`). Join and role are one
+    log entry, so no table shows it as an ordinary member. Its status stays `Active`. The
+    set of ephemeral members is the control state's last field (snapshot format 6). The
+    role is not a copy of openraft's voter or learner state, which the 2026-12-06 text
+    guards against: it says which nodes may never vote or own, and openraft does not
+    know it.
+  - **No vote.** Voter maintenance never promotes an ephemeral learner. This amends "the
+    leader keeps a configured voter count by promoting learners": a cluster with fewer
+    stable nodes than `voters` runs with fewer voters, an odd number as before.
+  - **No shards.** Balancing, crash reassignment and the leaving path give shards only
+    to members that take them (`ControlState::takes_shards`), and the state machine
+    refuses `Assign`, `BeginHandoff` and `Replicate` that name an ephemeral member.
+  - **Placement.** `prefer_local` may place grains on it, as on any active member at
+    least as new as the owner. `least_loaded` never does: a short-lived host is a poor
+    target for grains its callers did not create.
+  - **Grain types.** An ephemeral member registers every grain type, as any member
+    (ADRs 0008 and 0009 unchanged).
+  - **Left out here:** removing dead ephemeral members (issue #170) and migrating placed
+    grains off a draining host (issue #171).
+- 2026-12-08: Dead ephemeral members are removed (issue #170). This amends "a dead node
+  stays dead and stays a learner" of 2026-12-06 for ephemeral members only; a dead
+  stable member still stays, so it is replicated to if it comes back. A short-lived node
+  gets a new id at most starts, so each crash would otherwise leave a member and a
+  learner behind for good. The leader removes a dead ephemeral member that holds no
+  shard and no vote as it removes a leaving one: it commits `Leave`, then removes the
+  node from Raft. It also removes any learner the control state no longer lists, whose
+  removal failed after its `Leave` committed. Placement is unaffected: an owner waits
+  as long for a host that was removed as for one that is dead, since neither is active.

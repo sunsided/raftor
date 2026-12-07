@@ -127,3 +127,5 @@ with no reload from external storage. That makes failover warm.
   entries, since each holds a whole record and the append travels in one frame. The
   owner waits at most one election timeout for each replica's answer to a probe or a
   campaign request, so a silent replica cannot use up the owner's whole time limit.
+- 2026-12-08: A replica set names active members that take shards: never an ephemeral
+  member (ADR 0010, amendment of the same day, issue #169). `Replicate` refuses one.
