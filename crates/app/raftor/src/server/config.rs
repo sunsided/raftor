@@ -38,6 +38,10 @@ pub struct ServerConfig {
     pub discovery_dns: Option<(String, u16)>,
     /// The settings to found a cluster with, on the one bootstrap node; `None` elsewhere.
     pub bootstrap: Option<Settings>,
+    /// Whether to join as an ephemeral member, as a short-lived application node: it never
+    /// votes and owns no shard, so its joins and leaves move no shard (issue #169). Not
+    /// with [`ServerConfig::bootstrap`].
+    pub ephemeral: bool,
     /// How connections are protected.
     pub security: security::Settings,
     /// Where the admin endpoint listens (`host:port`, plaintext, no authentication: bind it
@@ -87,6 +91,7 @@ impl ServerConfig {
     /// | `RAFTOR_SEEDS` | [`ServerConfig::seeds`], comma-separated | none |
     /// | `RAFTOR_DISCOVERY_DNS` | [`ServerConfig::discovery_dns`], `name:port` | none |
     /// | `RAFTOR_BOOTSTRAP_VOTERS` | found a cluster with this many voters | do not found |
+    /// | `RAFTOR_EPHEMERAL` | [`ServerConfig::ephemeral`], `true` or `false` | `false` |
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
     /// | `RAFTOR_TLS_CA`, `RAFTOR_TLS_CERT`, `RAFTOR_TLS_KEY` | PEM files for `tls` | none |
     /// | `RAFTOR_ADMIN_LISTEN` | [`ServerConfig::admin_listen`] | no admin endpoint |
@@ -102,7 +107,7 @@ impl ServerConfig {
     /// or a cluster address to advertise without a cluster port to listen on.
     /// [`ConfigError::Invalid`] for a multiaddr that names no node, a voter count or mode
     /// that does not parse, a DNS discovery name without a port, or DNS discovery beside
-    /// static seeds.
+    /// static seeds, or an ephemeral node that would found the cluster.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let address = |name: &'static str| var(name).map(|a| node_address(name, &a)).transpose();
@@ -129,6 +134,22 @@ impl ServerConfig {
             });
         }
 
+        let bootstrap = bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?;
+        let ephemeral = match var("RAFTOR_EPHEMERAL").as_deref() {
+            None | Some("false") => false,
+            Some("true") if bootstrap.is_none() => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    name: "RAFTOR_EPHEMERAL",
+                    reason: if other == "true" {
+                        "the bootstrap node owns every shard, so it cannot be ephemeral".to_owned()
+                    } else {
+                        format!("{other:?} is neither true nor false")
+                    },
+                });
+            }
+        };
+
         Ok(Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
             cluster_advertise: address("RAFTOR_CLUSTER_ADVERTISE")?
@@ -138,7 +159,8 @@ impl ServerConfig {
             listen,
             seeds,
             discovery_dns,
-            bootstrap: bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?,
+            bootstrap,
+            ephemeral,
             security: security_settings(&var)?,
             admin_listen: var("RAFTOR_ADMIN_LISTEN"),
             gateway_listen: var("RAFTOR_GATEWAY_LISTEN"),
@@ -421,6 +443,20 @@ mod tests {
         );
         let voters = [BASE[0], BASE[1], ("RAFTOR_BOOTSTRAP_VOTERS", "many")];
         assert!(matches!(config(&voters), Err(ConfigError::Invalid { .. })));
+        let ephemeral = [BASE[0], BASE[1], ("RAFTOR_EPHEMERAL", "yes")];
+        assert!(matches!(
+            config(&ephemeral),
+            Err(ConfigError::Invalid { .. })
+        ));
+        let founder = [
+            BASE[0],
+            BASE[1],
+            ("RAFTOR_EPHEMERAL", "true"),
+            ("RAFTOR_BOOTSTRAP_VOTERS", "1"),
+        ];
+        assert!(matches!(config(&founder), Err(ConfigError::Invalid { .. })));
+        let fine = [BASE[0], BASE[1], ("RAFTOR_EPHEMERAL", "true")];
+        assert!(config(&fine).unwrap().ephemeral);
         let mode = [BASE[0], BASE[1], ("RAFTOR_SECURITY", "none")];
         assert!(matches!(config(&mode), Err(ConfigError::Invalid { .. })));
         let seed = [BASE[0], BASE[1], ("RAFTOR_SEEDS", "/dns/a")];

@@ -127,10 +127,16 @@ impl PeerClient for TcpNetwork {
         peer: &'a str,
         node: NodeId,
         addr: &'a str,
+        ephemeral: bool,
     ) -> BoxFuture<'a, io::Result<Admission>> {
+        let kind = if ephemeral {
+            RpcType::JoinEphemeral
+        } else {
+            RpcType::Join
+        };
         Box::pin(async move {
             self.shared
-                .membership(None, peer, RpcType::Join, &(node.0, addr))
+                .membership(None, peer, kind, &(node.0, addr))
                 .await
         })
     }

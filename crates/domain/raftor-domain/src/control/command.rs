@@ -110,6 +110,14 @@ pub enum Command {
         /// The nodes that keep its records.
         replicas: BTreeSet<NodeId>,
     },
+    /// Add `node` as an active, ephemeral member (issue #169): it never votes and never
+    /// owns, receives or replicates a shard, so a short-lived node causes no Handoff and no
+    /// voter change. It hosts grains placed near their callers, as any active member does.
+    /// Appended last: an older build cannot decode it (ADR 0008).
+    JoinEphemeral {
+        /// The joining node.
+        node: NodeId,
+    },
 }
 
 impl fmt::Display for Command {
@@ -119,6 +127,7 @@ impl fmt::Display for Command {
                 cluster_id, node, ..
             } => write!(f, "bootstrap cluster {cluster_id} on node {}", node.0),
             Self::Join { node } => write!(f, "join node {}", node.0),
+            Self::JoinEphemeral { node } => write!(f, "join node {} as ephemeral", node.0),
             Self::Leave { node } => write!(f, "leave node {}", node.0),
             Self::Dead { node } => write!(f, "node {} dead", node.0),
             Self::Assign { shard, owner } => {
@@ -210,6 +219,8 @@ pub enum Rejection {
     },
     /// A replica set that lacks the shard's owner, or whose size is even or zero.
     InvalidReplicas(u64),
+    /// The node is an ephemeral member, which holds no shard (issue #169).
+    EphemeralNode(NodeId),
 }
 
 impl fmt::Display for Rejection {
@@ -250,6 +261,7 @@ impl fmt::Display for Rejection {
                 f,
                 "replicas of shard {shard:#018x} must be an odd set holding its owner"
             ),
+            Self::EphemeralNode(node) => write!(f, "node {} is ephemeral", node.0),
         }
     }
 }

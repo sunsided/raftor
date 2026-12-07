@@ -607,7 +607,10 @@ impl Placements {
 
         match self.of(grain) {
             Placement::PreferLocal if may_host(from) => from,
-            Placement::LeastLoaded => least_loaded(local, state, book, may_host),
+            // A short-lived host is a poor target for grains its callers did not create.
+            Placement::LeastLoaded => least_loaded(local, state, book, |node| {
+                may_host(node) && !state.is_ephemeral(node)
+            }),
             _ => local,
         }
     }
@@ -897,6 +900,31 @@ mod tests {
         placements.note(&moved, NodeId(2), TokioRuntime::new().read());
         assert!(!accept(&moved, 3), "the released placement");
         assert!(accept(&moved, 4), "a newer placement");
+    }
+
+    /// A grain placed near its caller runs on an ephemeral member, but least-loaded
+    /// placement never picks one (issue #169).
+    #[test]
+    fn least_loaded_skips_an_ephemeral_member() {
+        let state = cluster(&[Command::JoinEphemeral { node: NodeId(4) }]);
+        let start = TokioRuntime::new().read();
+        let later = start.checked_add(WAIT).unwrap();
+        let place = |placements: &Placements, key| {
+            placements.note(&state, NodeId(1), start);
+            let grain = GrainId::new(GrainTypeId(9), GrainKey::from_u64(key));
+            let route = Route::new(&state, state.shard_of(&grain).unwrap());
+            match placements.decide(&grain, route, NodeId(4), &state, later) {
+                Decision::Here => 1,
+                Decision::There(node, _) => node.0,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let near = placements(Placement::PreferLocal, None);
+        assert_eq!(place(&near, 1), 4, "near its caller");
+        let spread = placements(Placement::LeastLoaded, None);
+        let hosts: Vec<u64> = (1..=6).map(|key| place(&spread, key)).collect();
+        assert_eq!(hosts, [1, 2, 3, 1, 2, 3]);
     }
 
     /// A table change noted on arrival starts the wait then, not at the next call.

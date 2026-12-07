@@ -170,8 +170,12 @@ pub struct ControlState {
     /// second Epoch is no longer the shard's is void: the shard was assigned anew since.
     /// A shard without a valid entry was assigned under its own Epoch, so `Bootstrap` and
     /// the commands that assign a shard need no entry.
-    /// Last, so that a snapshot without it decodes with an empty map appended.
+    /// Last but one, so that a snapshot without it and [`ControlState::ephemeral`] decodes
+    /// with two empty collections appended.
     assigned: BTreeMap<u64, (Epoch, Epoch)>,
+    /// The ephemeral members ([`Command::JoinEphemeral`]). Last, so that a snapshot without
+    /// it decodes with an empty set appended.
+    ephemeral: BTreeSet<NodeId>,
 }
 
 impl ControlState {
@@ -207,6 +211,11 @@ impl ControlState {
                 settings,
             } => self.bootstrap(epoch, cluster_id, node, settings),
             Command::Join { node } => self.join(node),
+            Command::JoinEphemeral { node } => {
+                self.join(node)?;
+                self.ephemeral.insert(node);
+                Ok(())
+            }
             Command::Leave { node } => self.leave(node),
             Command::Dead { node } => self.declare_dead(node),
             Command::Assign { shard, owner } => self.assign(epoch, shard, owner),
@@ -314,6 +323,19 @@ impl ControlState {
         self.replicas.get(&first)
     }
 
+    /// Whether `node` is an ephemeral member ([`Command::JoinEphemeral`]): it never votes
+    /// and never owns, receives or replicates a shard.
+    #[must_use]
+    pub fn is_ephemeral(&self, node: NodeId) -> bool {
+        self.ephemeral.contains(&node)
+    }
+
+    /// Whether `node` may be given shards: an active member that is not ephemeral.
+    #[must_use]
+    pub fn takes_shards(&self, node: NodeId) -> bool {
+        self.status(node) == Some(Status::Active) && !self.is_ephemeral(node)
+    }
+
     /// Whether `node` may own the shard starting at `first`: any node may own a shard
     /// without replicas, and only a replica one with them.
     #[must_use]
@@ -412,6 +434,7 @@ impl ControlState {
         self.members.remove(&node);
         self.serves.remove(&node);
         self.incarnations.remove(&node);
+        self.ephemeral.remove(&node);
 
         Ok(())
     }
@@ -598,9 +621,11 @@ impl ControlState {
         self.status(node).ok_or(Rejection::UnknownNode(node))
     }
 
-    /// Fail unless `node` is an active member, which may receive shards.
+    /// Fail unless `node` is an active member that is not ephemeral, which may receive
+    /// shards.
     fn require_active(&self, node: NodeId) -> Result<(), Rejection> {
         match self.require_member(node)? {
+            Status::Active if self.ephemeral.contains(&node) => Err(Rejection::EphemeralNode(node)),
             Status::Active => Ok(()),
             Status::Dead => Err(Rejection::DeadNode(node)),
             Status::Leaving => Err(Rejection::LeavingNode(node)),

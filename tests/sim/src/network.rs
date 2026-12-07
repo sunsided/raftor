@@ -119,6 +119,9 @@ struct JoinRequest {
     node: u64,
     /// Its address.
     addr: String,
+    /// Whether it joins as an ephemeral member.
+    #[serde(default)]
+    ephemeral: bool,
 }
 
 /// The control-plane node every host runs.
@@ -158,7 +161,11 @@ async fn membership(
         RpcType::ClusterId => serde_json::to_vec(&node.current().cluster_id()),
         RpcType::Join => {
             let req: JoinRequest = serde_json::from_slice(payload).map_err(invalid_data)?;
-            serde_json::to_vec(&node.admit(DomainNodeId(req.node), req.addr).await?)
+            serde_json::to_vec(
+                &node
+                    .admit(DomainNodeId(req.node), req.addr, req.ephemeral)
+                    .await?,
+            )
         }
         RpcType::Drain => {
             let leaving: u64 = serde_json::from_slice(payload).map_err(invalid_data)?;
@@ -186,10 +193,12 @@ impl PeerClient for TcpPeers {
         peer: &'a str,
         node: DomainNodeId,
         addr: &'a str,
+        ephemeral: bool,
     ) -> BoxFuture<'a, io::Result<Admission>> {
         let req = JoinRequest {
             node: node.0,
             addr: addr.to_owned(),
+            ephemeral,
         };
         Box::pin(async move { request(peer, RpcType::Join, &req).await })
     }

@@ -84,6 +84,19 @@ mod maintain {
         );
     }
 
+    /// An ephemeral learner never votes, even with fewer stable nodes than voters (issue
+    /// #169): node 3 stays a learner, and with two stable nodes one votes.
+    #[test]
+    fn an_ephemeral_learner_never_votes() {
+        let mut state = state(3, &[2]);
+        state
+            .apply(3, Command::JoinEphemeral { node: NodeId(3) })
+            .unwrap();
+        let view = view(&[1], &[2, 3]);
+
+        assert_eq!(plan(&view, &state, &silence(&view)), Plan::default());
+    }
+
     /// With two nodes, one votes: the voter count stays odd.
     #[test]
     fn voter_count_stays_odd() {
