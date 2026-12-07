@@ -229,8 +229,9 @@ async fn a_closed_connection_is_replaced() {
 }
 
 /// After a connect to a node fails, calls to it fail at once for a short back-off instead
-/// of each connecting anew, and connect again once it is over (issue #124).
-#[tokio::test(flavor = "multi_thread")]
+/// of each connecting anew, and connect again once it is over (issue #124). On a paused
+/// clock, which the transport's runtime reads, so wall time cannot end the back-off early.
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_node_fails_calls_fast() {
     let (_files, security) = tls();
     let closed = TcpListener::bind("127.0.0.1:0")
@@ -262,7 +263,7 @@ async fn an_unreachable_node_fails_calls_fast() {
         "the second call did not connect"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::advance(std::time::Duration::from_millis(150)).await;
     assert_eq!(account.deposit(1).await, Err(CallError::Unavailable));
     assert_eq!(
         dials.load(Ordering::SeqCst),
