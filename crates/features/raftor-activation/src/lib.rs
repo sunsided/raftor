@@ -33,6 +33,7 @@ mod sync;
 pub mod wire;
 
 pub use crate::context::ExclusiveContext;
+pub use crate::context::FencingToken;
 pub use crate::context::SharedContext;
 pub use crate::grain::Grain;
 pub use crate::grain::Replier;
