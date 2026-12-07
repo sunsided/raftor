@@ -316,6 +316,22 @@ _Avoid_: Handoff
 The Leader's work to spread shards evenly over nodes, one Handoff at a time.
 _Avoid_: Rebalance (for a single move)
 
+**Replicated Shard**:
+A shard whose Grain State lives in its Replica Group instead of a Storage Provider of its
+own. Only its Replicas may own it.
+
+**Replica**:
+One of the fixed, odd set of nodes that keep a Replicated Shard's records.
+_Avoid_: Voter (a Control Plane role), copy
+
+**Replica Group**:
+The Raft group of a Replicated Shard's Replicas, separate from the Control Plane. Its leader
+is the Shard Owner; elections start only when asked.
+
+**Helper**:
+A Replica that campaigns in its Replica Group when the Shard Owner asks, so that its log
+reaches an owner whose log is behind. It never serves reads or writes.
+
 ### Network
 
 **Transport**:
