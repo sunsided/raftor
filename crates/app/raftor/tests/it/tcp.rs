@@ -12,9 +12,7 @@ use raftor::CallError;
 use raftor::ControlView;
 use raftor::Node;
 use raftor::NodeId;
-use raftor::Peer;
 use raftor::TcpNetwork;
-use raftor::Uuid;
 use raftor::security::Security;
 use raftor::security::Settings;
 use raftor::security::TlsFiles;
@@ -35,9 +33,6 @@ use crate::cluster::view;
 
 /// The name in every test node's certificate.
 pub(crate) const NAME: &str = "localhost";
-
-/// The cluster every test node belongs to.
-pub(crate) const CLUSTER: Uuid = Uuid::from_u128(1);
 
 /// A directory of PEM files, removed with its private key on drop.
 pub(crate) struct Scratch(pub(crate) PathBuf);
@@ -109,20 +104,14 @@ async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Runnin
         listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addresses: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-    let peers: HashMap<NodeId, Peer> = (1..)
+    let book: HashMap<NodeId, String> = (1..)
         .zip(&addresses)
-        .map(|(id, address)| {
-            let peer = Peer {
-                address: address.to_string(),
-                name: NAME.to_owned(),
-            };
-            (NodeId(id), peer)
-        })
+        .map(|(id, address)| (NodeId(id), format!("{NAME}:{}", address.port())))
         .collect();
 
     let mut nodes = Vec::new();
     for ((id, listener), address) in (1..).zip(listeners).zip(addresses) {
-        let network = TcpNetwork::new(CLUSTER, security.clone(), peers.clone());
+        let network = TcpNetwork::with_addresses(security.clone(), book.clone());
         let node = Node::builder()
             .cluster(NodeId(id), Arc::clone(view), &network)
             .grain::<Account>()
@@ -160,8 +149,9 @@ async fn calls_cross_tcp_with_mutual_tls() {
     assert_eq!(counts, [0, 1, 0]);
 }
 
-/// Stopping the owner's listener closes its connections. The caller's next call fails,
-/// since it may have run, and the call after it connects anew.
+/// Stopping the owner's listener closes its connections. A call that meets the closed
+/// connection fails, since it may have run, and the call after it connects anew. The
+/// connections close on their own tasks, so the first call may still get through.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_connection_is_replaced() {
     let (_files, security) = tls();
@@ -175,10 +165,13 @@ async fn a_closed_connection_is_replaced() {
     let _aborted = (&mut owner.serving).await;
     owner.serving = serve(&owner.network, owner.address).await;
 
-    assert_eq!(account.deposit(4).await, Err(CallError::Unavailable));
-    assert_eq!(
-        account.deposit(4).await,
-        Ok(7),
-        "the owner kept its activation"
-    );
+    // The retry runs on a new connection, so only the first call may meet the old one.
+    match account.deposit(4).await {
+        Ok(7) => {}
+        Err(CallError::Unavailable) => {
+            let retried = account.deposit(4).await;
+            assert_eq!(retried, Ok(7), "the owner kept its activation");
+        }
+        other => panic!("unexpected first answer: {other:?}"),
+    }
 }

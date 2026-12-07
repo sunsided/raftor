@@ -1,23 +1,32 @@
 //! The control plane over TCP with mutual TLS (issue #52; AC-1 of E6, in one process).
 //!
-//! Three Raft nodes form a cluster and replicate. They route grain calls by what they
-//! replicated. When the first one stops, the others elect a new leader. A `cfg(test)`
-//! module, so helpers may unwrap.
+//! Three Raft nodes form a cluster: one founds it, the others join it through membership
+//! RPCs over TCP. Their logs replicate, and grain calls find their owner at the address
+//! of its Raft membership entry. When the first node stops, the others elect a new
+//! leader. A node outside the cluster may ask for the Cluster Id, but not for a vote. A
+//! `cfg(test)` module, so helpers may unwrap.
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver as _;
+use openraft::network::RPCOption;
+use openraft::network::RaftNetworkFactory as _;
+use openraft::network::v2::RaftNetworkV2 as _;
+use openraft::raft::VoteRequest;
+use raftor::__private::Grain as _;
+use raftor::AddressBook;
 use raftor::ControlView;
 use raftor::Node;
 use raftor::NodeId;
-use raftor::Peer;
 use raftor::RaftNetwork;
 use raftor::TcpNetwork;
+use raftor::Uuid;
 use raftor::security::Security;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
@@ -26,13 +35,21 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_membership::PeerClient as _;
+use raftor_membership::Startup;
+use raftor_membership::StaticDiscovery;
+use raftor_membership::join_or_bootstrap;
 use raftor_raft_store::FjallLogStore;
+use raftor_rt::TokioRuntime;
+use raftor_transport::Hello;
+use raftor_transport::PROTOCOL;
+use raftor_transport::TrafficKind;
+use raftor_transport::security::Stream;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::account::Account;
 use crate::account::AccountRef;
-use crate::tcp::CLUSTER;
 use crate::tcp::NAME;
 use crate::tcp::Scratch;
 use crate::tcp::tls;
@@ -45,10 +62,15 @@ openraft::declare_raft_types!(
         Node = BasicNode,
 );
 
-/// One node: its Raft, its control view, its grain node, and the task serving its port.
+/// The control node of a test member.
+type Control = RaftControlNode<TypeConfig>;
+
+/// One node: its control plane, its grain node, and the task serving its port.
 struct Member {
     /// Its control node over Raft.
-    control: Arc<RaftControlNode<TypeConfig>>,
+    control: Arc<Control>,
+    /// Its network, for membership RPCs.
+    network: TcpNetwork,
     /// Its grain node, routing by `control`.
     node: Node,
     /// The address its membership entry names.
@@ -68,19 +90,17 @@ fn disk() -> Scratch {
     Scratch(dir)
 }
 
-/// Start node `id` on `listener`, with grain calls to the others at `peers`: a Raft
-/// instance whose RPCs go over TCP, and a grain node that routes by it. Nothing is founded
-/// or joined yet.
-async fn start(
-    id: u64,
-    listener: TcpListener,
-    peers: &HashMap<NodeId, Peer>,
-    security: &Security,
-) -> Member {
-    let address = format!("{NAME}:{}", listener.local_addr().unwrap().port());
-    let network = TcpNetwork::new(CLUSTER, security.clone(), peers.clone());
+/// Where each node listens, as the Raft membership of `control` says, once it is set.
+fn membership_book(control: Arc<OnceLock<Arc<Control>>>) -> AddressBook {
+    Arc::new(move |node: NodeId| {
+        let metrics = control.get()?.raft().metrics().borrow_watched().clone();
+        let entry = metrics.membership_config.membership().get_node(&node.0)?;
+        Some(entry.addr.clone())
+    })
+}
 
-    let disk = disk();
+/// A Raft instance for node `id`, its RPCs over `network`, its log on `disk`.
+async fn raft(id: u64, network: &TcpNetwork, disk: &Scratch) -> Control {
     let log_store = FjallLogStore::<TypeConfig>::open(disk.0.join("raft"))
         .unwrap()
         .inline_io();
@@ -100,23 +120,60 @@ async fn start(
     )
     .await
     .unwrap();
-    let control = Arc::new(RaftControlNode::new(NodeId(id), raft.clone(), machine));
 
+    RaftControlNode::new(NodeId(id), raft, machine)
+}
+
+/// Start node `id` on a port of its own: its control plane, served over TCP, and a grain
+/// node that routes by it. It belongs to no cluster yet.
+async fn start(id: u64, security: &Security) -> Member {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("{NAME}:{}", listener.local_addr().unwrap().port());
+    let slot = Arc::new(OnceLock::new());
+    let network = TcpNetwork::new(security.clone(), membership_book(Arc::clone(&slot)));
+
+    let disk = disk();
+    let control = Arc::new(raft(id, &network, &disk).await);
+    slot.set(Arc::clone(&control)).ok().unwrap();
     let view: Arc<dyn ControlView> = control.clone();
     let node = Node::builder()
         .cluster(NodeId(id), view, &network)
         .grain::<Account>()
         .build();
-    network.serve_raft(raft);
-    let serving = tokio::spawn(async move { network.serve(listener).await });
+    network.serve_control(Arc::clone(&control));
+    let serving = {
+        let network = network.clone();
+        tokio::spawn(async move { network.serve(listener).await })
+    };
 
     Member {
         control,
+        network,
         node,
         address,
         serving,
         _disk: disk,
     }
+}
+
+/// Make `member` a member: node 1 founds the cluster, the others join through `seed`.
+async fn join(member: &Member, seed: &str) {
+    let bootstrap = (member.control.id() == NodeId(1)).then_some(Settings { voters: 3 });
+    let startup = Startup {
+        node: member.control.id(),
+        addr: member.address.clone(),
+        bootstrap,
+    };
+    let discovery = StaticDiscovery::new(vec![seed.to_owned()]);
+    let runtime = TokioRuntime::new();
+    let joining = join_or_bootstrap(
+        &startup,
+        &discovery,
+        &member.network,
+        &*member.control,
+        &runtime,
+    );
+    joining.await.unwrap();
 }
 
 /// Wait until `done` holds, polling every 50 ms for at most 20 seconds.
@@ -130,56 +187,35 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// Nodes 1 to 3 listening on loopback, each knowing where the others take grain calls.
+/// Nodes 1 to 3, members of one cluster with three voters; returns once each applied the
+/// joins.
 async fn cluster(security: &Security) -> [Member; 3] {
-    let mut listeners = Vec::new();
-    let mut peers = HashMap::new();
-    for id in 1..=3 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = Peer {
-            address: format!("{NAME}:{}", listener.local_addr().unwrap().port()),
-            name: NAME.to_owned(),
-        };
-        peers.insert(NodeId(id), peer);
-        listeners.push(listener);
+    let members = [
+        start(1, security).await,
+        start(2, security).await,
+        start(3, security).await,
+    ];
+    let seed = members[0].address.clone();
+    for member in &members {
+        join(member, &seed).await;
     }
 
-    let mut started = Vec::new();
-    for (id, listener) in (1..).zip(listeners) {
-        started.push(start(id, listener, &peers, security).await);
-    }
-    started.try_into().ok().unwrap()
-}
-
-/// Node 1 founds the cluster and admits the others as voters, all over TCP; returns once
-/// every node applied the joins.
-async fn form(members: &[Member; 3]) {
-    let [first, second, third] = members;
-    let settings = Settings { voters: 3 };
-    let found = first
-        .control
-        .found(NodeId(1), first.address.clone(), CLUSTER, settings);
-    found.await.unwrap();
-    for joining in [second, third] {
-        let id = joining.control.id();
-        let admitted = first.control.admit(id, joining.address.clone()).await;
-        assert_eq!(admitted.unwrap(), Admission::Admitted, "{id:?}");
-    }
     let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
-    first
-        .control
+    let leader = &members[0].control;
+    leader
         .raft()
         .change_membership(voters, false)
         .await
         .unwrap();
-
-    let applied = first.control.current().last_applied();
+    let applied = leader.current().last_applied();
     eventually("the joins replicate", || {
         members
             .iter()
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+
+    members
 }
 
 /// Commit the drain of node 1 on whichever of `candidates` leads, retrying while the
@@ -197,14 +233,13 @@ async fn drain_on_new_leader(candidates: [&Member; 2]) -> &Member {
     panic!("no new leader committed");
 }
 
-/// Three nodes found a cluster over TCP and mutual TLS; their logs replicate, a call runs on
+/// Three nodes form a cluster over TCP and mutual TLS; their logs replicate, a call runs on
 /// the Shard Owner the replicated state names, and when the leader stops the others elect
 /// a new one that commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_control_plane_runs_over_tcp() {
     let (_files, security) = tls();
     let members = cluster(&security).await;
-    form(&members).await;
     let [first, second, third] = &members;
 
     // Bootstrap gave every shard to node 1: a call from node 3 crosses TCP to it.
@@ -224,4 +259,96 @@ async fn the_control_plane_runs_over_tcp() {
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+}
+
+/// A node outside the cluster learns the Cluster Id, but its vote request is refused: a
+/// wiped node keeps its id, and a higher term from it must not depose the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_node_may_ask_but_not_vote() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let stranger = start(4, &security).await;
+
+    let cluster_id = stranger
+        .network
+        .cluster_id(&members[0].address)
+        .await
+        .unwrap();
+    assert_eq!(cluster_id, members[0].control.current().cluster_id());
+
+    let mut factory = RaftNetwork::<TypeConfig>::new(stranger.network.raft_dial());
+    let target = BasicNode::new(members[0].address.clone());
+    let mut connection = factory.new_client(1, &target).await;
+    let vote = VoteRequest::new(openraft::Vote::new(99, 4), None);
+    let option = RPCOption::new(Duration::from_secs(2));
+    assert!(connection.vote(vote, option).await.is_err());
+
+    let term = members[0]
+        .control
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_term;
+    assert!(term < 99, "the stranger's term reached the leader: {term}");
+}
+
+/// A raw cluster connection to `address` from node `node`, stating `cluster`, past the
+/// handshake; it bypasses the node's own rules, as a peer that ignores them would.
+async fn raw(address: &str, security: &Security, node: u64, cluster: Uuid) -> Box<dyn Stream> {
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut stream = security.connect(stream, NAME).await.unwrap();
+    let hello = Hello {
+        protocol: PROTOCOL,
+        cluster,
+        node: NodeId(node),
+        kind: TrafficKind::Cluster,
+        grain_types: [Account::TYPE_ID].into(),
+    };
+    raftor_transport::initiate(&mut stream, &hello)
+        .await
+        .unwrap();
+    stream
+}
+
+/// Whether the node answers RPC `code` with `payload` on `stream`, rather than closing it.
+async fn answers(stream: &mut Box<dyn Stream>, code: u8, payload: &impl serde::Serialize) -> bool {
+    let frame = postcard::to_extend(payload, vec![code]).unwrap();
+    raftor_transport::write_frame(stream, &frame).await.unwrap();
+    matches!(raftor_transport::read_frame(stream).await, Ok(Some(_)))
+}
+
+/// A peer that states the real Cluster Id but is not in the membership cannot vote, and no
+/// peer may ask to join for another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stated_cluster_id_admits_no_stranger() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let address = &members[0].address;
+    let cluster_id = members[0].control.current().cluster_id().unwrap();
+
+    let mut stranger = raw(address, &security, 99, cluster_id).await;
+    let vote = VoteRequest::<TypeConfig>::new(openraft::Vote::new(99, 99), None);
+    assert!(
+        !answers(&mut stranger, 2, &vote).await,
+        "a stranger's vote was answered"
+    );
+    let term = members[0]
+        .control
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_term;
+    assert!(term < 99, "the stranger's term reached the leader: {term}");
+
+    let mut fresh = raw(address, &security, 98, Uuid::nil()).await;
+    let join = (7_u64, "localhost:1".to_owned());
+    assert!(
+        !answers(&mut fresh, 5, &join).await,
+        "a join for another node was answered"
+    );
+    let mut fresh = raw(address, &security, 98, Uuid::nil()).await;
+    assert!(
+        answers(&mut fresh, 4, &()).await,
+        "the Cluster Id was not answered"
+    );
 }

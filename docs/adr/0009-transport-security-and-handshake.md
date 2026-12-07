@@ -95,3 +95,25 @@ reject mismatches.
   - Any failure drops the connection. The next RPC dials again.
   - Deadlines use openraft's `C::timeout`, which follows the runtime of the type
     configuration.
+- 2026-12-07: Fresh nodes and membership over TCP (issue #99).
+  - A node states the Cluster Id of its control view in each handshake. A node that
+    belongs to no cluster yet states the nil id, and is called fresh.
+  - Cluster traffic connects a fresh node to any cluster. It asks for the Cluster Id and
+    to join, and a leader replicates to it before it applied the bootstrap.
+  - Grain traffic needs both sides in the same cluster. Two clusters with ids never
+    connect, so the decision above still holds.
+  - A fresh peer may send only `ClusterId` and `Join`. Raft's RPCs and `Drain` need a
+    member: a wiped node keeps its node id, and a vote from it could carry a higher term
+    and depose the leader.
+  - A member is a peer that states a Cluster Id **and** is in the node's Raft membership,
+    checked on every frame. A stated id alone proves nothing, since anyone may ask for
+    it. A fresh node admits any peer that states an id: the leader replicates to it
+    before it has applied the bootstrap, and it has no vote to protect.
+  - `Join` admits only the node that the handshake named, so no peer joins another.
+  - `Join` from a fresh peer is the point of admission. Under `tls` it needs a
+    certificate that the cluster's CA signed. Under `mesh` it relies on the mesh's
+    authorization (see the trust model above, and #97).
+  - Membership RPCs (codes 4 to 6) use the same frames as Raft's, on a connection of
+    their own, opened by address.
+  - `TcpNetwork` finds a node's grain address in an address book. A running cluster
+    reads it from the Raft membership entry of the node.

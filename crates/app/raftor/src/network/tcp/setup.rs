@@ -1,0 +1,176 @@
+//! Opening connections: dialing, accepting, and handing each to what serves its traffic.
+
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use raftor_activation::wire::encode_failure;
+use raftor_domain::BoxFuture;
+use raftor_domain::CallError;
+use raftor_domain::control::NodeId;
+use raftor_domain::remote::Response;
+use raftor_rt::Runtime as _;
+use raftor_rt::net::TcpStream;
+use raftor_transport::Handler;
+use raftor_transport::TrafficKind;
+use raftor_transport::security::Stream;
+use tokio::sync::watch;
+
+use super::ClusterTraffic;
+use super::Local;
+use super::Shared;
+use crate::network::raft::ClusterPeer;
+use crate::network::receive;
+
+/// How long a new connection may take to connect, protect and introduce itself, in either
+/// direction. A peer that stalls past it is dropped, so it cannot hold a task forever.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What an accepted connection carries, past its handshake.
+enum Accepted {
+    /// Grain calls, for the handler.
+    Grain(Box<dyn Stream>, Handler),
+    /// Control-plane RPCs from the peer the handshake named.
+    Cluster(Box<dyn Stream>, ClusterTraffic, ClusterPeer),
+}
+
+impl Shared {
+    /// Connect to `address`, protect the stream for the host part of it as TLS name, and
+    /// run the handshake for `kind` traffic; the peer must be node `to`, if given.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node is not built yet, `address` is unreachable, TLS fails, or the
+    /// handshake refuses the peer or names another node than `to`.
+    pub(super) async fn dial(
+        &self,
+        to: Option<NodeId>,
+        address: &str,
+        kind: TrafficKind,
+    ) -> io::Result<Box<dyn Stream>> {
+        let local = self
+            .local
+            .get()
+            .ok_or_else(|| refused("this node is not built"))?;
+
+        let stream = TcpStream::connect(address).await?;
+        stream.set_nodelay(true)?;
+        let mut stream = self.security.connect(stream, host_of(address)).await?;
+        let theirs = raftor_transport::initiate(&mut stream, &local.hello(kind))
+            .await
+            .map_err(io::Error::other)?;
+        if to.is_some_and(|to| theirs.node != to) {
+            return Err(refused("the peer is another node than its address says"));
+        }
+
+        Ok(stream)
+    }
+
+    /// `setup`, or an error once [`SETUP_TIMEOUT`] passes first.
+    pub(super) async fn within_setup<T>(
+        &self,
+        setup: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        tokio::select! {
+            result = setup => result,
+            () = self.runtime.sleep(SETUP_TIMEOUT) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the connection setup took too long",
+            )),
+        }
+    }
+
+    /// Protect `stream`, run the handshake as acceptor, then serve the traffic on it until
+    /// the connection ends or `closed` says that the listener stopped.
+    pub(super) async fn connection(
+        self: Arc<Self>,
+        stream: TcpStream,
+        mut closed: watch::Receiver<()>,
+    ) {
+        let served: BoxFuture<'_, io::Result<()>> =
+            match self.within_setup(self.accept(stream)).await {
+                Ok(Accepted::Grain(stream, handler)) => {
+                    Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
+                }
+                Ok(Accepted::Cluster(stream, traffic, peer)) => traffic(stream, peer),
+                Err(error) => {
+                    tracing::debug!(%error, "a connection was refused");
+                    return;
+                }
+            };
+
+        tokio::select! {
+            served = served => {
+                if let Err(error) = served {
+                    tracing::debug!(%error, "a connection failed");
+                }
+            }
+            _ = closed.changed() => tracing::debug!("the listener stopped; connection closed"),
+        }
+    }
+
+    /// Protect `stream` and run the handshake as acceptor; the stream and what serves the
+    /// traffic it asked for.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
+    /// or the peer asks for cluster traffic while the control plane is not served here.
+    async fn accept(&self, stream: TcpStream) -> io::Result<Accepted> {
+        let local = self
+            .local
+            .get()
+            .ok_or_else(|| refused("this node is not built"))?;
+        stream.set_nodelay(true)?;
+        let mut stream = self.security.accept(stream).await?;
+        // The answer names the kind the peer asked for; the grain kind here is a default.
+        let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
+            .await
+            .map_err(io::Error::other)?;
+        match theirs.kind {
+            TrafficKind::Grain => Ok(Accepted::Grain(stream, handler(local))),
+            TrafficKind::Cluster => {
+                let traffic = self
+                    .cluster_traffic
+                    .get()
+                    .ok_or_else(|| refused("the control plane is not served here"))?;
+                let peer = ClusterPeer {
+                    node: theirs.node,
+                    stated_cluster: !theirs.cluster.is_nil(),
+                };
+                Ok(Accepted::Cluster(stream, Arc::clone(traffic), peer))
+            }
+        }
+    }
+}
+
+/// Runs each call arriving for `local` on its host, as [`receive`] does in memory.
+fn handler(local: &Local) -> Handler {
+    let (host, inbound, id) = (local.host.clone(), local.inbound.clone(), local.id);
+
+    Arc::new(move |request, _trace| {
+        let (host, inbound) = (host.upgrade(), inbound.clone());
+        Box::pin(async move {
+            let Some(host) = host else {
+                tracing::debug!(node = id.0, "a call arrived after the node stopped");
+                return Response::Reply(encode_failure(CallError::Unavailable));
+            };
+
+            receive(&host, &inbound, request).await
+        })
+    })
+}
+
+/// An error that refuses a connection for `reason`.
+pub(super) fn refused(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionRefused, reason)
+}
+
+/// The host part of `address`, `host:port` or `[v6]:port`.
+fn host_of(address: &str) -> &str {
+    let host = address
+        .rsplit_once(':')
+        .map_or(address, |(host, _port)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}

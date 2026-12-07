@@ -117,3 +117,64 @@ fn an_impossible_grain_type_count_is_refused() {
 
     assert_eq!(raftor_transport::decode_hello(&bytes), None);
 }
+
+/// The hello of node `node` with no cluster yet, asking for `kind` traffic.
+fn fresh(node: u64, kind: TrafficKind) -> Hello {
+    Hello {
+        cluster: Uuid::nil(),
+        kind,
+        ..hello(node)
+    }
+}
+
+/// A fresh node reaches a member over cluster traffic, to ask for the Cluster Id and to
+/// join; the member's answer names its cluster.
+#[tokio::test]
+async fn a_fresh_node_reaches_a_member_for_cluster_traffic() {
+    let (near, far) = shake(fresh(1, TrafficKind::Cluster), hello(2)).await;
+
+    assert_eq!(near.unwrap().cluster, Uuid::from_u128(1));
+    assert!(far.unwrap().cluster.is_nil());
+}
+
+/// A member reaches a fresh node over cluster traffic, as a leader replicates to a new
+/// learner before it has applied the bootstrap.
+#[tokio::test]
+async fn a_member_reaches_a_fresh_node_for_cluster_traffic() {
+    let mut leader = hello(1);
+    leader.kind = TrafficKind::Cluster;
+    let (near, far) = shake(leader, fresh(2, TrafficKind::Cluster)).await;
+
+    let (near, far) = (near.unwrap(), far.unwrap());
+    assert!(near.cluster.is_nil());
+    assert_eq!(far.cluster, Uuid::from_u128(1));
+    assert_eq!(
+        (near.kind, far.kind),
+        (TrafficKind::Cluster, TrafficKind::Cluster)
+    );
+}
+
+/// Grain traffic needs both sides in one cluster: a fresh node is refused either way.
+#[tokio::test]
+async fn grain_traffic_needs_a_member_on_both_sides() {
+    let (near, far) = shake(fresh(1, TrafficKind::Grain), hello(2)).await;
+    assert!(matches!(near, Err(Refusal::Cluster { .. })), "{near:?}");
+    assert!(matches!(far, Err(Refusal::Cluster { .. })), "{far:?}");
+
+    let (near, far) = shake(hello(1), fresh(2, TrafficKind::Grain)).await;
+    assert!(matches!(near, Err(Refusal::Cluster { .. })), "{near:?}");
+    assert!(matches!(far, Err(Refusal::Cluster { .. })), "{far:?}");
+}
+
+/// Members of two clusters stay apart over cluster traffic too.
+#[tokio::test]
+async fn members_of_two_clusters_stay_apart() {
+    let mut ours = hello(1);
+    ours.kind = TrafficKind::Cluster;
+    let mut theirs = hello(2);
+    theirs.cluster = Uuid::from_u128(2);
+    let (near, far) = shake(ours, theirs).await;
+
+    assert!(matches!(near, Err(Refusal::Cluster { .. })), "{near:?}");
+    assert!(matches!(far, Err(Refusal::Cluster { .. })), "{far:?}");
+}

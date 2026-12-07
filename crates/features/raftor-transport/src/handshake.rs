@@ -171,7 +171,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     };
     write_frame(stream, &encode(&answer)).await?;
 
-    logged(check(ours, &theirs).map(|()| theirs))
+    logged(check(&answer, &theirs).map(|()| theirs))
 }
 
 /// Log `result`'s refusal, if any, and pass it on.
@@ -184,13 +184,18 @@ fn logged(result: Result<Hello, Refusal>) -> Result<Hello, Refusal> {
 }
 
 /// Whether `theirs` may talk to `ours`: same protocol, cluster and grain types.
+///
+/// A nil Cluster Id means "not a member of any cluster yet" (ADR 0009). Cluster traffic
+/// connects a fresh node to any cluster: it asks for the Cluster Id and to join, and a
+/// leader replicates to it before it has applied the bootstrap. Grain traffic needs both
+/// sides in the same cluster. Which RPCs a fresh peer may send is the server's to limit.
 fn check(ours: &Hello, theirs: &Hello) -> Result<(), Refusal> {
     if theirs.protocol != ours.protocol {
         return Err(Refusal::Protocol {
             theirs: theirs.protocol,
         });
     }
-    if theirs.cluster != ours.cluster {
+    if !same_cluster(ours, theirs) {
         return Err(Refusal::Cluster {
             theirs: theirs.cluster,
         });
@@ -211,6 +216,15 @@ fn check(ours: &Hello, theirs: &Hello) -> Result<(), Refusal> {
     }
 
     Ok(())
+}
+
+/// Whether `ours` and `theirs` count as one cluster for the traffic `ours` carries.
+fn same_cluster(ours: &Hello, theirs: &Hello) -> bool {
+    let fresh = ours.cluster.is_nil() || theirs.cluster.is_nil();
+    match ours.kind {
+        TrafficKind::Cluster => fresh || ours.cluster == theirs.cluster,
+        TrafficKind::Grain => !fresh && ours.cluster == theirs.cluster,
+    }
 }
 
 /// Read the peer's hello.
