@@ -182,5 +182,6 @@ reject mismatches.
   - Under `mesh` and `insecure_dev`, the socket's file permissions guard it. Raftor sets no
     mode: the process umask and the directory's permissions decide.
   - Binding replaces a socket file that no listener answers on, left by a node that is
-    gone; it refuses a live socket or a path that is not a socket. Dropping the listener
-    removes the file.
+    gone (a connect is refused); it refuses a live socket, a socket it may not connect to,
+    and a path that is not a socket. Dropping the listener removes the file. A process
+    that exits without dropping it leaves the file behind, which the next bind replaces.

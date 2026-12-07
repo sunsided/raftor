@@ -289,7 +289,8 @@ async fn three_nodes_run_over_unix_sockets() {
     let Ok(members) = <[Member; 3]>::try_from(started) else {
         unreachable!("three nodes started")
     };
-    let members = form(members).await;
+    let forming = tokio::time::timeout(Duration::from_secs(60), form(members));
+    let members = forming.await.expect("the cluster formed within a minute");
 
     let account: AccountRef = members[2].node.get(9);
     assert_eq!(account.deposit(5).await, Ok(5));

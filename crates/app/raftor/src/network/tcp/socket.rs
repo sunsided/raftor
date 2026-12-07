@@ -173,12 +173,18 @@ pub mod unix {
         }
     }
 
-    /// Remove the socket file at `path` if no listener answers on it; `taken`, the bind's
-    /// error, if one does or if `path` is not a socket.
+    /// Remove the socket file at `path` if it refuses connections, which means no
+    /// listener has it; `taken`, the bind's error, if `path` is not a socket, a listener
+    /// answers, or connecting fails otherwise, such as for lack of permission.
     async fn remove_stale(path: &Path, taken: io::Error) -> io::Result<()> {
         let is_socket = std::fs::symlink_metadata(path)?.file_type().is_socket();
-        if !is_socket || UnixStream::connect(path).await.is_ok() {
+        if !is_socket {
             return Err(taken);
+        }
+
+        match UnixStream::connect(path).await {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+            _ => return Err(taken),
         }
 
         tracing::info!(path = %path.display(), "replaced a stale socket file");
