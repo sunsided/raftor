@@ -112,6 +112,13 @@ pub trait Remote: Send + Sync {
     /// no node does yet.
     fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
 
+    /// Whether this node may run `grain` without a call that names it, as for a reminder
+    /// that is due: it serves the grain, or owns its shard and, for a grain of a non-owner
+    /// [`Placement`], has placed it on itself now. By default, whether it is not remote.
+    fn claim(&self, grain: &GrainId) -> bool {
+        !self.is_remote(grain)
+    }
+
     /// Deliver `call` to the grain's owner and return the encoded reply.
     ///
     /// # Errors

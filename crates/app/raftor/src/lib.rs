@@ -384,8 +384,12 @@ impl NodeBuilder {
         }
         let mut inbound = None;
         if let Some(cluster) = &self.cluster {
-            let placements =
-                Placements::new(self.placements, self.placement_wait, self.incarnation);
+            let placements = Placements::new(
+                self.placements,
+                self.placement_wait,
+                self.incarnation,
+                runtime.clone(),
+            );
             let router = Router::placing(Arc::clone(&cluster.view), placements);
             let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
             let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());

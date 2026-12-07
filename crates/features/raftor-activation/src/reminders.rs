@@ -43,7 +43,8 @@ pub(crate) async fn run(host: Weak<Host>, store: Arc<dyn ReminderStorage>, runti
 }
 
 /// Start firing every reminder in `store` that is due at `now_ms`, whose grain `host`
-/// serves, and that is not firing yet. Each firing runs on a task of its own, so that one
+/// claims ([`Host::claims`]: it serves the grain, or places it on itself as its owner),
+/// and that is not firing yet. Each firing runs on a task of its own, so that one
 /// slow grain delays no other.
 async fn poll_once(
     host: &Arc<Host>,
@@ -64,7 +65,7 @@ async fn poll_once(
 
     let due = reminders
         .into_iter()
-        .filter(|r| r.due_ms <= now_ms && host.serves(&r.grain));
+        .filter(|r| r.due_ms <= now_ms && host.claims(&r.grain));
     for reminder in due {
         let key = (reminder.grain.clone(), reminder.name.clone());
         if !lock(in_flight).insert(key.clone()) {

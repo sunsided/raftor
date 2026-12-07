@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use raftor::ExclusiveContext;
 use raftor::MemoryNetwork;
+use raftor::MemoryStorage;
 use raftor::Node;
 use raftor::NodeId;
+use raftor::SharedContext;
 use raftor_domain::control::Command;
 use raftor_domain::control::ControlView as _;
 
@@ -26,7 +28,7 @@ pub struct Near {
     calls: u64,
 }
 
-#[raftor::grain(type_id = 90, prefer_local)]
+#[raftor::grain(type_id = 95, prefer_local)]
 impl Near {
     /// Count this call and return the count so far.
     #[method(id = 1)]
@@ -36,17 +38,56 @@ impl Near {
     }
 }
 
-/// Nodes 1 to 3 of a three-node cluster in which node 1 owns every shard, on one network,
-/// with the view they share.
+/// The persisted state of a [`Beacon`].
+#[derive(Default, raftor::Message)]
+pub struct BeaconState {
+    /// Reminder turns that committed.
+    #[id(1)]
+    fires: u64,
+}
+
+/// A prefer-local grain that counts the firings of its reminder.
+#[derive(Default)]
+pub struct Beacon;
+
+#[raftor::grain(type_id = 96, state = BeaconState, prefer_local)]
+impl Beacon {
+    /// Register a reminder every `millis`.
+    #[method(id = 1)]
+    async fn start(&mut self, ctx: &mut ExclusiveContext<'_, Self>, millis: u64) -> bool {
+        let period = Duration::from_millis(millis);
+        ctx.register_reminder("beat", period).await.is_ok()
+    }
+
+    /// The firings so far.
+    #[method(id = 2)]
+    fn fires(&self, ctx: &SharedContext<'_, Self>) -> u64 {
+        ctx.state().fires
+    }
+
+    /// Count a firing.
+    #[reminder]
+    fn on_reminder(&mut self, ctx: &mut ExclusiveContext<'_, Self>, _name: &str, _missed: u64) {
+        let state = ctx.state_mut();
+        state.fires = state.fires.saturating_add(1);
+    }
+}
+
+/// Nodes 1 to 3 of a three-node cluster in which node 1 owns every shard, on one network
+/// and one storage, with the view they share.
 fn trio() -> (Arc<View>, Vec<Node>) {
     let shared = view(state(&[]));
     let network = MemoryNetwork::new();
+    let storage = Arc::new(MemoryStorage::new());
     let nodes = (1..=3)
         .map(|node_id| {
             let routes: Arc<dyn raftor::ControlView> = shared.clone();
             node()
+                .storage(storage.clone())
+                .reminders(storage.clone())
                 .cluster(NodeId(node_id), routes, &network)
                 .grain::<Near>()
+                .grain::<Beacon>()
                 .build()
         })
         .collect();
@@ -181,4 +222,28 @@ async fn a_host_that_goes_hands_the_grain_on() {
     assert_eq!(hit(&nodes[1]).await, 1, "placed anew on node 3");
     assert_eq!(hit(&nodes[0]).await, 2);
     assert_eq!(activations(&nodes), [0, 1]);
+}
+
+/// A placed grain's reminder fires where the grain runs, and once its host is dead, the
+/// owner places the grain on itself to fire it, though nobody calls it.
+#[tokio::test(start_paused = true)]
+async fn a_reminder_follows_the_placed_grain() {
+    let (routes, mut nodes) = trio();
+    let beacon: BeaconRef = nodes[1].get(1);
+    assert_eq!(beacon.start(100).await, Ok(true));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let fired = beacon.fires().await.expect("the call runs");
+    assert!(fired > 0, "the reminder fired on its host");
+    assert_eq!(activations(&nodes), [0, 1, 0]);
+
+    commit(&routes, Command::Dead { node: NodeId(2) }).await;
+    nodes.remove(1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(activations(&nodes), [1, 0], "the owner took the grain");
+    let beacon: BeaconRef = nodes[0].get(1);
+    let refired = beacon.fires().await.expect("the call runs");
+    assert!(
+        refired > fired,
+        "the reminder fired on the owner: {fired} then {refired}"
+    );
 }

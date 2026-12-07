@@ -68,6 +68,27 @@ impl Remote for Outbound {
             .map(|route| route.epoch)
     }
 
+    /// For a grain of a non-owner placement without a grant here: whether this node owns
+    /// its shard and places it on itself now.
+    fn claim(&self, grain: &GrainId) -> bool {
+        if self.router.placements.of(grain) == Placement::Owner {
+            return !self.is_remote(grain);
+        }
+
+        if self.router.granted(grain, self.local).is_some() {
+            return true;
+        }
+
+        self.router
+            .route(grain)
+            .filter(|route| route.owner == self.local && route.moving_to.is_none())
+            .is_some_and(|route| {
+                self.router
+                    .placements
+                    .claim(grain, route, &self.router.view.current())
+            })
+    }
+
     /// Send `call` along the current route.
     ///
     /// - On [`Response::Stale`], wait until this node has applied the receiver's table

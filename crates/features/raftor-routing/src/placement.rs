@@ -35,11 +35,12 @@ use raftor_domain::control::NodeId;
 use raftor_domain::control::Status;
 use raftor_domain::remote::Placement;
 use raftor_rt::Instant;
+use raftor_rt::RuntimeRef;
 
 use crate::Route;
 
 /// The placement of each grain type, and what this node knows of placed grains.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Placements {
     /// The placement of each registered grain type; a type not listed is
     /// [`Placement::Owner`].
@@ -51,6 +52,9 @@ pub struct Placements {
     /// one for it, its shards still carry the Epochs of its earlier run, and it places
     /// nothing. `None` for a node whose earlier runs placed nothing it could have lost.
     incarnation: Option<u64>,
+    /// Time, for decisions made without a call; `None` where every type runs on its
+    /// owner.
+    clock: Option<RuntimeRef>,
     /// Grants and the directory.
     book: Mutex<Book>,
 }
@@ -85,8 +89,8 @@ pub(crate) enum Decision {
 
 impl Placements {
     /// Grains of `types` placed by their placement; the owner waits `wait` after an Epoch
-    /// change before it places one. A node that restarts with the directory lost passes
-    /// the `incarnation` it commits at start ([`Command::Renew`]).
+    /// change before it places one, as `clock` tells. A node that restarts with the
+    /// directory lost passes the `incarnation` it commits at start ([`Command::Renew`]).
     ///
     /// [`Command::Renew`]: raftor_domain::control::Command::Renew
     #[must_use]
@@ -94,13 +98,28 @@ impl Placements {
         types: HashMap<GrainTypeId, Placement>,
         wait: Duration,
         incarnation: Option<u64>,
+        clock: RuntimeRef,
     ) -> Self {
         Self {
             types,
             wait,
             incarnation,
+            clock: Some(clock),
             book: Mutex::default(),
         }
+    }
+
+    /// Whether node `local`, owning `grain`'s shard under `route` in `state`, places the
+    /// grain on itself now, for a run without a call ([`Remote::claim`]).
+    ///
+    /// [`Remote::claim`]: raftor_domain::remote::Remote::claim
+    pub(crate) fn claim(&self, grain: &GrainId, route: Route, state: &ControlState) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+
+        let now = clock.read();
+        self.decide(grain, route, route.owner, state, now) == Decision::Here
     }
 
     /// The placement of `grain`'s type.
@@ -275,6 +294,7 @@ mod tests {
             HashMap::from([(GrainTypeId(9), placement)]),
             WAIT,
             incarnation,
+            std::sync::Arc::new(TokioRuntime::new()),
         )
     }
 
