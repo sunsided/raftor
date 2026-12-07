@@ -312,6 +312,20 @@ mod tests {
             ("h:7", "h:8")
         );
         assert_eq!(c.with_bound_ports(Some(9), Some(9)).advertise, "h:7");
+
+        let multiaddrs = [
+            BASE[0],
+            ("RAFTOR_LISTEN", "/ip4/0.0.0.0/tcp/0"),
+            ("RAFTOR_CLUSTER_LISTEN", "/ip4/0.0.0.0/tcp/0"),
+            ("RAFTOR_CLUSTER_ADVERTISE", "/dns/h/tcp/0"),
+        ];
+        let c = config(&multiaddrs)
+            .unwrap()
+            .with_bound_ports(Some(7), Some(8));
+        assert_eq!(
+            (c.advertise.as_str(), c.membership_address()),
+            ("0.0.0.0:7", "h:8")
+        );
     }
 
     /// A cluster port of its own goes into the membership, advertised as listened by
