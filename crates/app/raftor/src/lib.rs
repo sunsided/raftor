@@ -104,6 +104,7 @@ use std::time::Duration;
 
 pub use raftor_activation::Config;
 pub use raftor_activation::ExclusiveContext;
+pub use raftor_activation::GrainKind;
 pub use raftor_activation::Host;
 pub use raftor_activation::MemoryStorage;
 pub use raftor_activation::Reference;
@@ -122,7 +123,7 @@ pub use raftor_domain::StorageError;
 pub use raftor_domain::Uuid;
 pub use raftor_domain::control::ControlView;
 pub use raftor_domain::control::NodeId;
-use raftor_domain::control::Versions;
+pub use raftor_domain::control::Versions;
 pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::reminder;
@@ -262,6 +263,37 @@ impl Node {
     /// may outlive the node.
     pub(crate) fn downgrade(&self) -> std::sync::Weak<Host> {
         Arc::downgrade(&self.host)
+    }
+
+    /// Call `method` of grain `grain` with encoded `args`, as a caller built against
+    /// `interface` at `version`, and return the encoded reply
+    /// ([`__private::wire::decode_reply`]). The call goes to the node that runs the grain,
+    /// as a typed reference's would. This is how callers reach a grain type registered
+    /// with [`NodeBuilder::kind`], which has no typed reference. Must be called inside the
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// The [`CallError`] of a call that could not be delivered to another node, such as
+    /// [`CallError::Unavailable`] when it cannot be reached. Every other failure, such as
+    /// a timeout or the method's own error, is in the encoded reply.
+    pub fn call(
+        &self,
+        grain: GrainId,
+        interface: InterfaceId,
+        version: u16,
+        method: MethodId,
+        args: Vec<u8>,
+    ) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
+        self.host.call(RemoteCall {
+            grain,
+            interface,
+            version,
+            method,
+            args,
+            chain: raftor_domain::CallChain::root(),
+            timeout: None,
+        })
     }
 
     /// Run `call`, which another node encoded ([`__private::wire`]), here, and return its
@@ -405,6 +437,21 @@ impl NodeBuilder {
     pub fn grain<G: Grain>(mut self) -> Self {
         self.grains.push(Box::new(HostBuilder::grain::<G>));
         self.placements.insert(G::TYPE_ID, G::PLACEMENT);
+        self
+    }
+
+    /// Register the grain type `kind` describes, hosted by the Rust grain type `G`, which
+    /// may host other such grain types too: the identity comes from `kind`, the behaviour
+    /// from `G`. Typed references do not reach it; callers use [`Node::call`]. A node that
+    /// joins a cluster must register the same types as every other node (ADR 0009).
+    ///
+    /// # Panics
+    ///
+    /// [`NodeBuilder::build`] panics if the type id or the interface id is taken.
+    #[must_use]
+    pub fn kind<G: Grain>(mut self, kind: GrainKind<G>) -> Self {
+        self.placements.insert(kind.type_id(), kind.placed());
+        self.grains.push(Box::new(move |host| host.kind(kind)));
         self
     }
 

@@ -154,3 +154,8 @@ application error from an infrastructure error.
 - 2026-12-07: Replica groups (issue #130) add the cluster RPC 11, which carries a group's
   Raft and helper requests. An older build closes the connection on it. Groups run only
   once `Command::Replicate` is committed, which needs every node on a new build anyway.
+- 2026-12-07: Grain types registered at run time (issue #132). `NodeBuilder::kind` registers
+  a grain type whose ids and constructor are values (`GrainKind`), not a Rust type's
+  constants, so one Rust type can host several grain types, such as WebAssembly components.
+  The same id rules apply. Typed references do not reach such a type, so callers send it
+  encoded calls with `Node::call`, which routes them as a typed reference would.

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::Grain;
+use crate::GrainKind;
 use crate::Replier;
 use crate::arena::Arena;
 use crate::outbox::Outbox;
@@ -137,21 +138,18 @@ impl<G: Grain> ErasedArena for Arena<G> {
     }
 
     fn grain_type(&self) -> GrainTypeId {
-        G::TYPE_ID
+        self.kind().type_id()
     }
 
     fn interface(&self) -> (InterfaceId, Versions) {
-        let versions = Versions {
-            min: G::MIN_VERSION,
-            max: G::VERSION,
-        };
-        (G::INTERFACE_ID, versions)
+        (self.kind().interface(), self.kind().versions())
     }
 
     fn fence(&self, fenced: bool) {
         if fenced {
             let deactivated = Arena::fence(self);
-            tracing::info!(grain_type = G::TYPE_ID.0, deactivated, "lease lost, fenced");
+            let grain_type = self.kind().type_id().0;
+            tracing::info!(grain_type, deactivated, "lease lost, fenced");
         } else {
             Arena::unfence(self);
         }
@@ -191,13 +189,12 @@ impl<G: Grain> ErasedArena for Arena<G> {
     /// node. A call for another interface or version than this type serves answers
     /// [`CallError::VersionMismatch`] without running.
     fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
-        if call.interface != G::INTERFACE_ID
-            || !(G::MIN_VERSION..=G::VERSION).contains(&call.version)
-        {
+        let kind = self.kind();
+        if !kind.serves(call.interface, call.version) {
             tracing::debug!(
-                grain_type = G::TYPE_ID.0,
-                served_interface = G::INTERFACE_ID.0,
-                served_version = G::VERSION,
+                grain_type = kind.type_id().0,
+                served_interface = kind.interface().0,
+                served_version = kind.versions().max,
                 called_interface = call.interface.0,
                 called_version = call.version,
                 "grain type serves another interface version"
@@ -237,8 +234,9 @@ pub struct HostBuilder {
     storage: Arc<dyn GrainStorage>,
     /// Shared settings.
     config: Config,
-    /// One factory per registered grain type, by Rust type.
-    arenas: Vec<(TypeId, ArenaFactory)>,
+    /// One factory per registered grain type, with its Rust type when typed references
+    /// reach it ([`HostBuilder::grain`]).
+    arenas: Vec<(Option<TypeId>, ArenaFactory)>,
     /// Registered grain type ids, to refuse duplicates.
     type_ids: HashSet<u32>,
     /// Registered interface ids; in v1 each interface has one grain type (ADR 0008).
@@ -308,22 +306,40 @@ impl HostBuilder {
     /// another registered type implements the same interface: in v1 each interface has
     /// exactly one grain type (ADR 0008).
     #[must_use]
-    pub fn grain<G: Grain>(mut self) -> Self {
+    pub fn grain<G: Grain>(self) -> Self {
+        self.register(Some(TypeId::of::<G>()), GrainKind::<G>::of())
+    }
+
+    /// Register the grain type `kind` describes, hosted by the Rust type `G`, which may host
+    /// other such grain types too. Typed references do not reach it: callers send it
+    /// encoded calls ([`Host::call`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`HostBuilder::grain`], for the ids `kind` states.
+    #[must_use]
+    pub fn kind<G: Grain>(self, kind: GrainKind<G>) -> Self {
+        self.register(None, kind)
+    }
+
+    /// Register `kind`, reached by typed references when `typed` names its Rust type.
+    fn register<G: Grain>(mut self, typed: Option<TypeId>, kind: GrainKind<G>) -> Self {
+        let (type_id, interface) = (kind.type_id(), kind.interface());
         assert!(
-            self.type_ids.insert(G::TYPE_ID.0),
+            self.type_ids.insert(type_id.0),
             "grain type id {} registered twice",
-            G::TYPE_ID.0
+            type_id.0
         );
         assert!(
-            self.interface_ids.insert(G::INTERFACE_ID),
+            self.interface_ids.insert(interface),
             "interface id {} is implemented by two grain types",
-            G::INTERFACE_ID.0
+            interface.0
         );
 
-        let factory: ArenaFactory = Box::new(|host, runtime, storage, config| {
-            Arc::new(Arena::<G>::new(host, runtime, storage, config))
+        let factory: ArenaFactory = Box::new(move |host, runtime, storage, config| {
+            Arc::new(Arena::<G>::new(host, runtime, storage, config, kind))
         });
-        self.arenas.push((TypeId::of::<G>(), factory));
+        self.arenas.push((typed, factory));
         self
     }
 
@@ -341,16 +357,20 @@ impl HostBuilder {
             ..
         } = self;
         let host = Arc::new_cyclic(|weak: &Weak<Host>| {
-            let arenas: HashMap<TypeId, Arc<dyn ErasedArena>> = arenas
+            let built: Vec<(Option<TypeId>, Arc<dyn ErasedArena>)> = arenas
                 .into_iter()
-                .map(|(type_id, factory)| {
+                .map(|(typed, factory)| {
                     let arena = factory(weak.clone(), runtime.clone(), storage.clone(), config);
-                    (type_id, arena)
+                    (typed, arena)
                 })
                 .collect();
-            let by_grain_type = arenas
-                .values()
-                .map(|arena| (arena.grain_type(), Arc::clone(arena)))
+            let by_grain_type = built
+                .iter()
+                .map(|(_, arena)| (arena.grain_type(), Arc::clone(arena)))
+                .collect();
+            let arenas = built
+                .into_iter()
+                .filter_map(|(typed, arena)| Some((typed?, arena)))
                 .collect();
 
             Host {
@@ -361,7 +381,7 @@ impl HostBuilder {
                 config,
             }
         });
-        for arena in host.arenas.values() {
+        for arena in host.by_grain_type.values() {
             Arc::clone(arena).start_sweeper();
         }
 
@@ -401,9 +421,9 @@ async fn follow_lease(host: Weak<Host>, lease: Arc<dyn Lease>) {
 
 /// The activations of every registered grain type on one node.
 pub struct Host {
-    /// One arena per registered grain type, by Rust type.
+    /// The arenas typed references reach, by Rust type.
     arenas: HashMap<TypeId, Arc<dyn ErasedArena>>,
-    /// The same arenas by grain type id, for calls from other nodes.
+    /// Every arena by grain type id, for encoded calls and everything else.
     by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
     /// Where calls to grains owned by other nodes go; `None` on a single node.
     remote: Option<Arc<dyn Remote>>,
@@ -519,7 +539,7 @@ impl Host {
     /// which a node states to the cluster (issue #123).
     #[must_use]
     pub fn interfaces(&self) -> std::collections::BTreeMap<InterfaceId, Versions> {
-        self.arenas
+        self.by_grain_type
             .values()
             .map(|arena| arena.interface())
             .collect()
@@ -585,9 +605,35 @@ impl Host {
         }
     }
 
+    /// Make `call` from this node, as a typed reference would: send it to the node that
+    /// runs the grain if another one does, else run it here. It waits at most the call
+    /// timeout ([`Config::call_timeout`]), or less if `call` says so. Resolves to the encoded reply
+    /// ([`crate::wire`]), which holds the method's result or its [`CallError`]. This is how
+    /// callers reach a grain type registered through [`HostBuilder::kind`], which typed
+    /// references do not.
+    ///
+    /// Must be called inside the runtime.
+    ///
+    /// # Errors
+    ///
+    /// The [`CallError`] of a call that could not be delivered to another node, such as
+    /// [`CallError::Unavailable`] when it cannot be reached.
+    pub fn call(&self, mut call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
+        call.timeout = Some(call.timeout.map_or(self.config.call_timeout, |timeout| {
+            timeout.min(self.config.call_timeout)
+        }));
+        match &self.remote {
+            Some(remote) if remote.is_remote(&call.grain) => remote.call(call),
+            _ => {
+                let local = self.call_encoded(call);
+                Box::pin(async move { Ok(local.await) })
+            }
+        }
+    }
+
     /// Stop serving (`true`) or serve again (`false`), on every arena.
     fn fence(&self, fenced: bool) {
-        for arena in self.arenas.values() {
+        for arena in self.by_grain_type.values() {
             arena.fence(fenced);
         }
     }
@@ -600,7 +646,9 @@ impl Host {
         let Some(remote) = &self.remote else { return };
         let moved = |grain: &GrainId| remote.is_remote(grain);
 
-        let deactivated: usize = self.arenas.values().map(|arena| arena.retire(&moved)).sum();
+        let deactivated: usize = (self.by_grain_type.values())
+            .map(|arena| arena.retire(&moved))
+            .sum();
         if deactivated > 0 {
             tracing::debug!(deactivated, "retired activations of moved grains");
         }
@@ -621,7 +669,7 @@ impl Host {
     /// calls to activations that have gone since.
     #[must_use]
     pub fn take_calls(&self) -> Vec<(u64, u64)> {
-        self.arenas
+        self.by_grain_type
             .values()
             .flat_map(|arena| arena.take_calls())
             .collect()
@@ -630,7 +678,7 @@ impl Host {
     /// How many activations exist across all grain types.
     #[must_use]
     pub fn activation_count(&self) -> usize {
-        self.arenas
+        self.by_grain_type
             .values()
             .map(|arena| arena.activation_count())
             .sum()
@@ -740,10 +788,11 @@ impl<G: Grain> GrainRef<G> {
         let timeout = control
             .deadline
             .map(|deadline| deadline.saturating_duration_since(runtime.read()));
+        let kind = self.arena.kind();
         let reply = remote.call(RemoteCall {
             grain: self.id.clone(),
-            interface: G::INTERFACE_ID,
-            version: G::VERSION,
+            interface: kind.interface(),
+            version: kind.versions().max,
             method: encoded.method,
             args: encoded.args,
             chain,
