@@ -103,3 +103,32 @@ application error from an infrastructure error.
   `/`, `"` and non-printable bytes as `%XX`, so `1/42` and `1/"42"` stay apart. Node
   addresses in the membership and the transport keep their plain form (`host:port`,
   `unix:<path>`, `quic:host:port`); `RAFTOR_*` address variables accept either.
+- 2026-12-07: Version-aware routing and rolling upgrades (issue #123). This replaces the
+  2026-12-04 rule that an interface version bump needs a full cluster restart.
+  - A grain type accepts calls of `min_version..=version` (`#[grain(min_version = …)]`,
+    defaulting to `version`).
+  - At every start a node states, for each interface it serves, the versions it accepts.
+    It does so through the leader as `Command::Serve`, so a node restarted on a new build
+    replaces its entry. The control state keeps the entries, and they leave with the
+    member.
+  - Routing fails a call with `VersionMismatch` before sending it when the Shard Owner's
+    entry excludes the call's version. An owner without an entry gets the call, as
+    before.
+  - Balancing, the crash path and leaving moves send a shard only to a node at least as
+    new as its owner: for every interface the owner stated, the target stated it too and
+    accepts every version the owner accepts. While the newest node owns the most shards,
+    none flow back to older nodes; those balance among themselves, and the newest node
+    spreads its shards once the others run its build. Shards flow toward the new build.
+    A node that has not stated every interface yet, such as one that just joined, is no
+    target. An owner that stated nothing, as on a build before issue #123, may move its
+    shards to any node. The crash path and leaving moves fall back to any node, because
+    the shard must go somewhere.
+  - The procedure:
+    1. Ship version N+1 with `min_version = N`, as a build that keeps N's methods.
+    2. Replace nodes one at a time. Shards move to the new nodes, which serve callers of
+       both versions, while a new caller's call to a shard still on an old node fails
+       fast.
+    3. Once no node runs N, a later build may raise `min_version`.
+  - The rollout of this change itself needs one last full restart. Older builds cannot
+    decode `Command::Serve` in the log and would stop applying it. Snapshots move to
+    format 2, and format 1 still loads.

@@ -17,6 +17,7 @@ use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::control::Versions;
 use raftor_domain::lease::Lease;
 use raftor_domain::quarantine;
 use raftor_domain::reminder::ReminderStorage;
@@ -85,6 +86,9 @@ trait ErasedArena: Send + Sync {
     /// The grain type the arena hosts.
     fn grain_type(&self) -> GrainTypeId;
 
+    /// The interface the grain type implements, and the versions it accepts.
+    fn interface(&self) -> (InterfaceId, Versions);
+
     /// Stop serving (`true`) or serve again (`false`); see [`Arena::fence`].
     fn fence(&self, fenced: bool);
 
@@ -124,6 +128,14 @@ impl<G: Grain> ErasedArena for Arena<G> {
         G::TYPE_ID
     }
 
+    fn interface(&self) -> (InterfaceId, Versions) {
+        let versions = Versions {
+            min: G::MIN_VERSION,
+            max: G::VERSION,
+        };
+        (G::INTERFACE_ID, versions)
+    }
+
     fn fence(&self, fenced: bool) {
         if fenced {
             let deactivated = Arena::fence(self);
@@ -151,7 +163,9 @@ impl<G: Grain> ErasedArena for Arena<G> {
     /// node. A call for another interface or version than this type serves answers
     /// [`CallError::VersionMismatch`] without running.
     fn call_encoded(self: Arc<Self>, call: RemoteCall) -> BoxFuture<'static, Vec<u8>> {
-        if (call.interface, call.version) != (G::INTERFACE_ID, G::VERSION) {
+        if call.interface != G::INTERFACE_ID
+            || !(G::MIN_VERSION..=G::VERSION).contains(&call.version)
+        {
             tracing::debug!(
                 grain_type = G::TYPE_ID.0,
                 served_interface = G::INTERFACE_ID.0,
@@ -423,6 +437,16 @@ impl Host {
     #[must_use]
     pub fn grain_types(&self) -> std::collections::BTreeSet<GrainTypeId> {
         self.by_grain_type.keys().copied().collect()
+    }
+
+    /// The interfaces of the grain types registered here, with the versions each accepts,
+    /// which a node states to the cluster (issue #123).
+    #[must_use]
+    pub fn interfaces(&self) -> std::collections::BTreeMap<InterfaceId, Versions> {
+        self.arenas
+            .values()
+            .map(|arena| arena.interface())
+            .collect()
     }
 
     /// A reference to grain `key` of type `R::Grain`, for calls from outside any grain.

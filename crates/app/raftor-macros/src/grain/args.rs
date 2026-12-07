@@ -1,5 +1,6 @@
 //! The arguments of
-//! `#[grain(type_id = …, interface = …, version = …, state = …, parallel, unconfirmed)]`.
+//! `#[grain(type_id = …, interface = …, version = …, min_version = …, state = …, parallel,
+//! unconfirmed)]`.
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -17,6 +18,9 @@ pub(crate) struct Args {
     pub(crate) interface: u32,
     /// `version = n`: the interface version; defaults to 1.
     pub(crate) version: u16,
+    /// `min_version = n`: the oldest interface version the type still accepts calls of;
+    /// defaults to `version`. Never above it.
+    pub(crate) min_version: u16,
     /// `state = Type`: the Grain State type; defaults to `()`.
     pub(crate) state: TokenStream,
     /// `parallel`: run shared turns as parallel tasks.
@@ -30,7 +34,7 @@ pub(crate) struct Args {
 impl Args {
     /// Parse the attribute's arguments; `type_id` is required.
     pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
-        let (mut type_id, mut interface, mut version) = (None, None, None);
+        let (mut type_id, mut interface, mut version, mut min_version) = (None, None, None, None);
         let (mut state, mut parallel, mut unconfirmed, mut local) = (None, false, false, false);
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("type_id") {
@@ -39,6 +43,8 @@ impl Args {
                 interface = Some(int(&meta)?);
             } else if meta.path.is_ident("version") {
                 version = Some(int(&meta)?);
+            } else if meta.path.is_ident("min_version") {
+                min_version = Some(int(&meta)?);
             } else if meta.path.is_ident("state") {
                 let ty: Type = meta.value()?.parse()?;
                 state = Some(quote!(#ty));
@@ -50,7 +56,8 @@ impl Args {
                 local = true;
             } else {
                 return Err(meta.error(
-                    "expected type_id, interface, version, state, parallel, unconfirmed or local",
+                    "expected type_id, interface, version, min_version, state, parallel, \
+                     unconfirmed or local",
                 ));
             }
             Ok(())
@@ -60,10 +67,20 @@ impl Args {
         let type_id = type_id
             .ok_or_else(|| syn::Error::new(Span::call_site(), "#[grain] needs `type_id = …`"))?;
 
+        let version = version.unwrap_or(1);
+        let min_version = min_version.unwrap_or(version);
+        if min_version > version {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`min_version` must not be above `version`",
+            ));
+        }
+
         Ok(Self {
             type_id,
             interface: interface.unwrap_or(type_id),
-            version: version.unwrap_or(1),
+            version,
+            min_version,
             state: state.unwrap_or_else(|| quote!(())),
             parallel,
             unconfirmed,

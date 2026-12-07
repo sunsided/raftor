@@ -14,6 +14,7 @@ use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use openraft::impls::ChangeMembers;
 use raftor_domain::BoxFuture;
+use raftor_domain::InterfaceId;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
 use raftor_domain::control::Command;
@@ -24,6 +25,7 @@ use raftor_domain::control::LeaderView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_domain::control::Versions;
 
 use crate::ControlConfig;
 use crate::ControlStateMachine;
@@ -213,6 +215,25 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
     fn drain(&self, node: NodeId) -> BoxFuture<'_, io::Result<Admission>> {
         Box::pin(async move {
             match self.propose(Command::Drain { node }, None).await? {
+                Ok(()) => Ok(Admission::Admitted),
+                Err(not_leader) => Ok(not_leader),
+            }
+        })
+    }
+
+    fn serve(
+        &self,
+        node: NodeId,
+        interface: InterfaceId,
+        versions: Versions,
+    ) -> BoxFuture<'_, io::Result<Admission>> {
+        Box::pin(async move {
+            let serve = Command::Serve {
+                node,
+                interface,
+                versions,
+            };
+            match self.propose(serve, None).await? {
                 Ok(()) => Ok(Admission::Admitted),
                 Err(not_leader) => Ok(not_leader),
             }

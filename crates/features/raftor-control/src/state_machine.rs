@@ -67,10 +67,14 @@ impl<C> ControlConfig for C where
 {
 }
 
-/// The first byte of every snapshot: version 1 is the postcard encoding of [`Applied`]. Raise
+/// The first byte of every snapshot: version 2 is the postcard encoding of [`Applied`]. Raise
 /// it when that encoding changes, and keep reading the old one while snapshots of it may
 /// still exist.
-const SNAPSHOT_FORMAT: u8 = 1;
+const SNAPSHOT_FORMAT: u8 = 2;
+
+/// The format before the control state listed the versions members serve (issue #123). Its
+/// encoding of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+const FORMAT_BEFORE_VERSIONS: u8 = 1;
 
 /// Everything applied so far; also the snapshot format.
 #[derive(Serialize, Deserialize)]
@@ -165,7 +169,7 @@ impl<C: ControlConfig> ControlStateMachine<C> {
             .map(|bytes| decode::<StoredSnapshot<C>>(&bytes))
             .transpose()?;
         let (applied, snapshot) = match saved {
-            Some(snapshot) => (decode::<Applied<C>>(&snapshot.data)?, Some(snapshot)),
+            Some(snapshot) => (decode_applied::<C>(&snapshot.data)?, Some(snapshot)),
             None => (Applied::default(), None),
         };
         let state = Arc::new(applied.state.clone());
@@ -319,7 +323,7 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let applied: Applied<C> = decode(&data)?;
+        let applied: Applied<C> = decode_applied(&data)?;
         let state = Arc::new(applied.state.clone());
         let mut inner = self.lock();
         let snapshot = StoredSnapshot {
@@ -352,10 +356,26 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     postcard::to_extend(value, vec![SNAPSHOT_FORMAT]).map_err(io::Error::other)
 }
 
-/// The value [`encode`] wrote into `bytes`.
+/// The [`Applied`] state in `bytes`, written by [`encode`] in this format or the one
+/// before. The last field of the format before, the control state's map of served versions,
+/// is missing: an empty map is one zero byte, its length, which is appended.
+fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
+    match bytes.split_first() {
+        Some((&FORMAT_BEFORE_VERSIONS, encoded)) => {
+            let mut upgraded = Vec::with_capacity(encoded.len().saturating_add(1));
+            upgraded.extend_from_slice(encoded);
+            upgraded.push(0);
+            postcard::from_bytes(&upgraded).map_err(io::Error::other)
+        }
+        _ => decode(bytes),
+    }
+}
+
+/// The value [`encode`] wrote into `bytes`, in this format or the one before, whose
+/// encoding of everything but [`Applied`] is the same.
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     match bytes.split_first() {
-        Some((&SNAPSHOT_FORMAT, encoded)) => {
+        Some((&(SNAPSHOT_FORMAT | FORMAT_BEFORE_VERSIONS), encoded)) => {
             postcard::from_bytes(encoded).map_err(io::Error::other)
         }
         other => {

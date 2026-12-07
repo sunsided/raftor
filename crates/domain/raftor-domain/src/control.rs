@@ -31,6 +31,7 @@ use serde::Serialize;
 use crate::BoxFuture;
 use crate::Epoch;
 use crate::GrainId;
+use crate::InterfaceId;
 use crate::Uuid;
 pub use crate::control::command::Command;
 pub use crate::control::command::Rejection;
@@ -88,6 +89,23 @@ impl Load {
     }
 }
 
+/// The interface versions a node accepts calls of: `min..=max` (issue #123).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Versions {
+    /// The oldest.
+    pub min: u16,
+    /// The newest, which its own calls use.
+    pub max: u16,
+}
+
+impl Versions {
+    /// Whether calls of `version` are accepted.
+    #[must_use]
+    pub fn accepts(self, version: u16) -> bool {
+        (self.min..=self.max).contains(&version)
+    }
+}
+
 /// The identity of a node, generated on its first start and kept in its data directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
@@ -134,6 +152,10 @@ pub struct ControlState {
     /// shards that tile the hash space `0..=u64::MAX`, and splits keep the tiling, without
     /// gaps or overlaps.
     shards: BTreeMap<u64, Shard>,
+    /// The interface versions each member stated it accepts ([`Command::Serve`]); a member
+    /// that stated none is not listed. Last, so that a snapshot without it decodes with an
+    /// empty map appended.
+    serves: BTreeMap<NodeId, BTreeMap<InterfaceId, Versions>>,
 }
 
 impl ControlState {
@@ -176,6 +198,11 @@ impl ControlState {
             Command::BeginHandoff { shard, to } => self.begin_handoff(shard, to),
             Command::CompleteHandoff { shard } => self.complete_handoff(epoch, shard),
             Command::Drain { node } => self.drain(node),
+            Command::Serve {
+                node,
+                interface,
+                versions,
+            } => self.serve(node, interface, versions),
         }
     }
 
@@ -251,6 +278,32 @@ impl ControlState {
         per_shard
     }
 
+    /// The versions of `interface` that `node` accepts; `None` when it stated none, as a
+    /// node on a build before issue #123 does.
+    #[must_use]
+    pub fn versions(&self, node: NodeId, interface: InterfaceId) -> Option<Versions> {
+        self.serves.get(&node)?.get(&interface).copied()
+    }
+
+    /// Whether shards may move from `from` to `to` without leaving callers behind: for
+    /// every interface `from` stated, `to` stated one and accepts every version `from`
+    /// accepts. So during a rolling upgrade shards flow toward the new build, which still
+    /// accepts the old version, never back (issue #123). A node that has not yet stated
+    /// all of them, such as one that just joined, is not a target. When `from` stated
+    /// nothing, as a node on a build before issue #123, any target is allowed, as before.
+    #[must_use]
+    pub fn at_least_as_new(&self, to: NodeId, from: NodeId) -> bool {
+        let Some(from) = self.serves.get(&from) else {
+            return true;
+        };
+        let to = self.serves.get(&to);
+
+        from.iter().all(|(interface, from)| {
+            to.and_then(|to| to.get(interface))
+                .is_some_and(|to| to.min <= from.min && from.max <= to.max)
+        })
+    }
+
     /// The shard grain `id` belongs to; `None` only before bootstrap.
     #[must_use]
     pub fn shard_of(&self, id: &GrainId) -> Option<&Shard> {
@@ -304,6 +357,27 @@ impl ControlState {
         }
 
         self.members.remove(&node);
+        self.serves.remove(&node);
+
+        Ok(())
+    }
+
+    /// Record that `node` accepts `interface` at `versions`.
+    fn serve(
+        &mut self,
+        node: NodeId,
+        interface: InterfaceId,
+        versions: Versions,
+    ) -> Result<(), Rejection> {
+        self.require_member(node)?;
+        if versions.min > versions.max {
+            return Err(Rejection::InvalidVersions(versions));
+        }
+
+        self.serves
+            .entry(node)
+            .or_default()
+            .insert(interface, versions);
 
         Ok(())
     }

@@ -9,10 +9,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::BoxFuture;
+use crate::InterfaceId;
 use crate::Uuid;
 use crate::control::ControlView;
 use crate::control::NodeId;
 use crate::control::Settings;
+use crate::control::Versions;
 
 /// The local node's handle on the control-plane Raft group, for bootstrap and join.
 ///
@@ -59,6 +61,21 @@ pub trait ControlNode: ControlView {
     ///
     /// Fails when Raft fails or rejects the command, such as when `node` is dead.
     fn drain(&self, node: NodeId) -> BoxFuture<'_, io::Result<Admission>>;
+
+    /// Commit that `node` accepts calls of `interface` at `versions` (issue #123), replacing
+    /// what it stated before. Only the leader commits; others answer
+    /// [`Admission::NotLeader`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when Raft fails or rejects the command, such as for a node that is not a
+    /// member.
+    fn serve(
+        &self,
+        node: NodeId,
+        interface: InterfaceId,
+        versions: Versions,
+    ) -> BoxFuture<'_, io::Result<Admission>>;
 
     /// Remove `node`, a leaving node that holds no shard and no vote: commit that it left,
     /// then take it out of the Raft group. Removing a node again succeeds.

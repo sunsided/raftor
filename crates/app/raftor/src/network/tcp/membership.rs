@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::io;
 
 use raftor_domain::BoxFuture;
+use raftor_domain::InterfaceId;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
 use raftor_domain::control::Load;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::ShardLoads;
 use raftor_domain::control::Status;
+use raftor_domain::control::Versions;
 use raftor_membership::PeerClient;
 use raftor_transport::TrafficKind;
 use serde::Serialize;
@@ -20,6 +22,7 @@ use super::Local;
 use super::Shared;
 use super::TcpNetwork;
 use crate::network::raft::RpcType;
+use crate::network::raft::ServePayload;
 use crate::network::raft::exchange;
 
 impl Shared {
@@ -136,6 +139,21 @@ impl PeerClient for TcpNetwork {
         Box::pin(async move {
             self.shared
                 .membership(None, peer, RpcType::Drain, &node.0)
+                .await
+        })
+    }
+
+    fn serve<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        interface: InterfaceId,
+        versions: Versions,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        Box::pin(async move {
+            let payload: ServePayload = (node.0, interface, versions);
+            self.shared
+                .membership(None, peer, RpcType::Serve, &payload)
                 .await
         })
     }

@@ -13,12 +13,14 @@
 
 #![forbid(unsafe_code)]
 
+mod announce;
 mod discovery;
 pub mod identity;
 mod join;
 mod leave;
 mod maintain;
 
+pub use crate::announce::announce;
 pub use crate::discovery::Discovery;
 pub use crate::discovery::DnsDiscovery;
 pub use crate::discovery::Resolver;

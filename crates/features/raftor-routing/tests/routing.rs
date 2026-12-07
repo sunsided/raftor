@@ -24,6 +24,7 @@ mod routing {
     use raftor_domain::control::ControlView;
     use raftor_domain::control::NodeId;
     use raftor_domain::control::Settings;
+    use raftor_domain::control::Versions;
     use raftor_domain::remote::Remote;
     use raftor_domain::remote::RemoteCall;
     use raftor_domain::remote::Request;
@@ -254,6 +255,43 @@ mod routing {
         let outbound = Outbound::new(Router::new(view), NodeId(9), transport.clone());
 
         assert_eq!(outbound.call(call(None)).await, Err(CallError::Unavailable));
+        assert_eq!(transport.sends.lock().unwrap().len(), 2);
+    }
+
+    /// A call of an interface version the owner does not accept fails before it is sent;
+    /// one it accepts, or to an owner that stated nothing, is sent (issue #123).
+    #[tokio::test(start_paused = true)]
+    async fn a_version_the_owner_refuses_is_not_sent() {
+        let mut state = founded();
+        let serve = Command::Serve {
+            node: NodeId(1),
+            interface: InterfaceId(1),
+            versions: Versions { min: 2, max: 3 },
+        };
+        let unstated = state.clone();
+        state.apply(3, serve).unwrap();
+        let transport = Arc::new(Scripted {
+            sends: Mutex::default(),
+            answer: Box::new(|_| Response::Reply(b"done".to_vec())),
+        });
+        let outbound = |state: &ControlState| {
+            let view = Arc::new(View(watch::Sender::new(Arc::new(state.clone()))));
+            Outbound::new(Router::new(view), NodeId(9), transport.clone())
+        };
+
+        let old = call(None);
+        assert_eq!(
+            outbound(&state).call(old.clone()).await,
+            Err(CallError::VersionMismatch)
+        );
+        assert!(transport.sends.lock().unwrap().is_empty());
+
+        let new = RemoteCall {
+            version: 2,
+            ..old.clone()
+        };
+        assert_eq!(outbound(&state).call(new).await, Ok(b"done".to_vec()));
+        assert_eq!(outbound(&unstated).call(old).await, Ok(b"done".to_vec()));
         assert_eq!(transport.sends.lock().unwrap().len(), 2);
     }
 

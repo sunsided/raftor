@@ -11,7 +11,7 @@ use tracing::Instrument as _;
 /// The shards of `state` that need a new owner, each with the node to give it to:
 ///
 /// - a shard whose owner is dead goes to its Handoff's target if that one is alive, else
-///   to the active node owning the fewest shards (the lowest id on a tie);
+///   to the active node owning the fewest shards ([`least_loaded_from`]);
 /// - a shard moving to a dead target goes back to its owner, ending the Handoff, or, if the
 ///   owner is leaving, to the active node owning the fewest shards.
 ///
@@ -33,9 +33,9 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
         let new_owner = match (owner_alive, target) {
             (true, Some(_)) if !target_alive => Some(shard.owner)
                 .filter(|owner| load.contains_key(owner))
-                .or_else(|| least_loaded(&load)),
+                .or_else(|| least_loaded_from(state, &load, shard.owner)),
             (false, Some(to)) if target_alive => Some(to),
-            (false, _) => least_loaded(&load),
+            (false, _) => least_loaded_from(state, &load, shard.owner),
             (true, _) => None,
         };
 
@@ -68,6 +68,21 @@ pub(crate) fn active_load(state: &ControlState) -> BTreeMap<NodeId, usize> {
     load
 }
 
+/// The active node owning the fewest shards among those at least as new as `from`
+/// ([`ControlState::at_least_as_new`], issue #123), else among all, since the shard must go
+/// somewhere; the lowest id on a tie.
+pub(crate) fn least_loaded_from(
+    state: &ControlState,
+    load: &BTreeMap<NodeId, usize>,
+    from: NodeId,
+) -> Option<NodeId> {
+    load.iter()
+        .filter(|&(&node, _)| state.at_least_as_new(node, from))
+        .min_by_key(|&(node, count)| (*count, *node))
+        .map(|(node, _)| *node)
+        .or_else(|| least_loaded(load))
+}
+
 /// The active node owning the fewest shards, the lowest id on a tie.
 pub(crate) fn least_loaded(load: &BTreeMap<NodeId, usize>) -> Option<NodeId> {
     load.iter()
@@ -97,9 +112,11 @@ pub(crate) async fn reassign(local: &dyn ControlNode, shard: u64, owner: NodeId)
 mod tests {
     //! Which shards go where after a node died.
 
+    use raftor_domain::InterfaceId;
     use raftor_domain::Uuid;
     use raftor_domain::control::Command;
     use raftor_domain::control::Settings;
+    use raftor_domain::control::Versions;
 
     use super::*;
 
@@ -146,6 +163,42 @@ mod tests {
         assert_eq!(two + three, firsts(&state).len());
         assert!(two > 0 && three > 0, "{two} and {three}");
         assert!(two.abs_diff(three) <= 1, "{two} and {three}");
+    }
+
+    /// A dead node's shards go to the live nodes at least as new as it, while any is
+    /// (issue #123); with only older nodes left they still go somewhere.
+    #[test]
+    fn dead_owners_shards_prefer_newer_builds() {
+        let mut state = three();
+        for (index, (node, max)) in (4..).zip([(1, 2), (2, 1), (3, 2)]) {
+            let serve = Command::Serve {
+                node: NodeId(node),
+                interface: InterfaceId(7),
+                versions: Versions { min: 1, max },
+            };
+            state.apply(index, serve).unwrap();
+        }
+        let mut both_newer_dead = state.clone();
+        state.apply(7, Command::Dead { node: NodeId(1) }).unwrap();
+
+        let plan = reassignments(&state);
+        assert_eq!(plan.len(), firsts(&state).len());
+        assert!(
+            plan.iter().all(|(_, owner)| *owner == NodeId(3)),
+            "{plan:?}"
+        );
+
+        both_newer_dead
+            .apply(7, Command::Dead { node: NodeId(3) })
+            .unwrap();
+        both_newer_dead
+            .apply(8, Command::Dead { node: NodeId(1) })
+            .unwrap();
+        let plan = reassignments(&both_newer_dead);
+        assert!(
+            plan.iter().all(|(_, owner)| *owner == NodeId(2)),
+            "{plan:?}"
+        );
     }
 
     /// A dead owner's moving shard goes to its target; a shard moving to a dead target goes

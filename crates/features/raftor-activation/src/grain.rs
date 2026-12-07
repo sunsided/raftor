@@ -27,6 +27,10 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     const INTERFACE_ID: InterfaceId;
     /// The interface version this type serves, `version = …`.
     const VERSION: u16;
+    /// The oldest interface version whose calls this type still accepts, `min_version = …`
+    /// (issue #123): during a rolling upgrade, a node on the new version serves callers
+    /// still on the old one. Defaults to [`Grain::VERSION`]; never above it.
+    const MIN_VERSION: u16 = Self::VERSION;
     /// Whether shared turns run as parallel tasks (`#[grain(parallel)]`) instead of
     /// interleaving on the activation's task.
     const PARALLEL: bool;

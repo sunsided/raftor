@@ -19,7 +19,9 @@ pub struct GrainTypeId(pub u32);
 /// The explicit, stable numeric id of a grain interface, `#[grain(interface = …)]`.
 ///
 /// In v1 each interface has exactly one grain type (ADR 0008).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct InterfaceId(pub u32);
 
 /// The explicit, stable numeric id of a method within its interface, `#[method(id = …)]`.

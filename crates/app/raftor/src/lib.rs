@@ -45,9 +45,12 @@
 //!
 //! # `#[grain]`
 //!
-//! `#[raftor::grain(type_id = n, interface = n, version = n, state = Type, parallel,
-//! unconfirmed, local)]` goes on the grain type's inherent `impl` block. Only `type_id` is required; `interface`
-//! defaults to `type_id`, `version` to 1 and `state` to `()`.
+//! `#[raftor::grain(type_id = n, interface = n, version = n, min_version = n, state = Type,
+//! parallel, unconfirmed, local)]` goes on the grain type's inherent `impl` block. Only
+//! `type_id` is required; `interface` defaults to `type_id`, `version` to 1, `min_version`
+//! to `version` and `state` to `()`. The type accepts calls of versions
+//! `min_version..=version`, so a new build that keeps an old version's methods serves its
+//! callers during a rolling upgrade (ADR 0008).
 //!
 //! Every function below may be `fn` or `async fn`; a turn that awaits nothing need not be
 //! `async`.
@@ -106,6 +109,7 @@ pub use raftor_domain::StorageError;
 pub use raftor_domain::Uuid;
 pub use raftor_domain::control::ControlView;
 pub use raftor_domain::control::NodeId;
+use raftor_domain::control::Versions;
 pub use raftor_domain::lease::Lease;
 pub use raftor_domain::quarantine;
 pub use raftor_domain::reminder;
@@ -175,6 +179,11 @@ impl Node {
     #[must_use]
     pub fn activation_count(&self) -> usize {
         self.host.activation_count()
+    }
+
+    /// The interfaces of the grain types registered here, with the versions each accepts.
+    pub(crate) fn interfaces(&self) -> std::collections::BTreeMap<InterfaceId, Versions> {
+        self.host.interfaces()
     }
 
     /// The node's activations, without keeping them alive: for the admin endpoint, which

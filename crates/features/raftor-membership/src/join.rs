@@ -25,11 +25,13 @@ use std::io;
 use std::time::Duration;
 
 use raftor_domain::BoxFuture;
+use raftor_domain::InterfaceId;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
+use raftor_domain::control::Versions;
 use raftor_rt::Runtime;
 
 use crate::Discovery;
@@ -67,6 +69,26 @@ pub trait PeerClient: Send + Sync {
     ///
     /// Fails when `peer` cannot be reached or fails to drain the node.
     fn drain<'a>(&'a self, peer: &'a str, node: NodeId) -> BoxFuture<'a, io::Result<Admission>>;
+
+    /// Ask the node at `peer` to commit that `node` accepts `interface` at `versions`
+    /// ([`announce`](crate::announce())). Unsupported unless implemented.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached or fails to commit; by default with
+    /// [`io::ErrorKind::Unsupported`].
+    fn serve<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        interface: InterfaceId,
+        versions: Versions,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        let _ = (peer, node, interface, versions);
+        Box::pin(std::future::ready(Err(io::Error::from(
+            io::ErrorKind::Unsupported,
+        ))))
+    }
 }
 
 /// Who this node is and whether it may found a cluster.
