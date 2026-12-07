@@ -1,6 +1,7 @@
 //! Grain State storage providers (ADR 0007).
 //!
-//! [`FjallStorage`] keeps each grain's record in a fjall database on the node's disk. It
+//! [`FjallStorage`] keeps each grain's record, and its reminders, in a fjall database on the
+//! node's disk. It
 //! suits a single node: the runtime refuses it in a cluster of more than one node, since a
 //! Shard that moves would leave its state behind.
 
@@ -21,6 +22,10 @@ use fjall::KeyspaceCreateOptions;
 use fjall::PersistMode;
 use raftor_domain::BoxFuture;
 use raftor_domain::GrainId;
+use raftor_domain::GrainKey;
+use raftor_domain::GrainTypeId;
+use raftor_domain::reminder::Reminder;
+use raftor_domain::reminder::ReminderStorage;
 use raftor_domain::storage::Epoch;
 use raftor_domain::storage::Etag;
 use raftor_domain::storage::GrainStorage;
@@ -30,6 +35,9 @@ use raftor_domain::storage::check_write;
 
 /// The keyspace that holds the records.
 const KEYSPACE: &str = "grains";
+
+/// The keyspace that holds the reminders.
+const REMINDERS: &str = "reminders";
 
 /// The bytes of an [`Etag`] at the start of a stored value: epoch, then version, both
 /// big-endian.
@@ -47,6 +55,8 @@ pub struct FjallStorage {
     db: Database,
     /// The records.
     grains: Keyspace,
+    /// The reminders, by shard hash first (see [`reminder_key`]).
+    reminders: Keyspace,
     /// Held across a conditional check and its write, so they are atomic per store.
     writing: Mutex<()>,
 }
@@ -63,8 +73,8 @@ impl FjallStorage {
         Self::new(db)
     }
 
-    /// Keep the records in the `grains` keyspace of `db`, creating it if absent. Others may
-    /// share `db` under other keyspaces.
+    /// Keep the records in the `grains` keyspace of `db` and the reminders in `reminders`,
+    /// creating them if absent. Others may share `db` under other keyspaces.
     ///
     /// # Errors
     ///
@@ -73,10 +83,14 @@ impl FjallStorage {
         let grains = db
             .keyspace(KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
+        let reminders = db
+            .keyspace(REMINDERS, KeyspaceCreateOptions::default)
+            .map_err(io::Error::other)?;
 
         Ok(Self {
             db,
             grains,
+            reminders,
             writing: Mutex::new(()),
         })
     }
@@ -143,6 +157,103 @@ impl FjallStorage {
     }
 }
 
+impl FjallStorage {
+    /// Store `reminder` and sync.
+    fn put_reminder(&self, reminder: &Reminder) -> Result<(), StorageError> {
+        let key = reminder_key(&reminder.grain, &reminder.name);
+        let value = reminder_value(reminder.period_ms, reminder.due_ms);
+        self.reminders.insert(key, value).map_err(unavailable)?;
+        self.sync()
+    }
+
+    /// Delete the reminder `name` of `grain` and sync.
+    fn remove_reminder(&self, grain: &GrainId, name: &str) -> Result<(), StorageError> {
+        self.reminders
+            .remove(reminder_key(grain, name))
+            .map_err(unavailable)?;
+        self.sync()
+    }
+
+    /// Move the reminder from `fired_ms` to `next_ms` if it is still due then.
+    fn move_reminder(
+        &self,
+        grain: &GrainId,
+        name: &str,
+        fired_ms: u64,
+        next_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let key = reminder_key(grain, name);
+        {
+            let _writing = self.lock();
+            let Some(value) = self.reminders.get(&key).map_err(unavailable)? else {
+                return Ok(false);
+            };
+            let (period_ms, due_ms) = decode_reminder(&value)?;
+            if due_ms != fired_ms {
+                return Ok(false);
+            }
+
+            let value = reminder_value(period_ms, next_ms);
+            self.reminders.insert(key, value).map_err(unavailable)?;
+        }
+
+        self.sync()?;
+        Ok(true)
+    }
+
+    /// The reminders whose grains hash into `first..=last`.
+    fn scan_reminders(&self, first: u64, last: u64) -> Result<Vec<Reminder>, StorageError> {
+        let start = first.to_be_bytes().to_vec();
+        let range = match last.checked_add(1) {
+            Some(end) => self.reminders.range(start..end.to_be_bytes().to_vec()),
+            None => self.reminders.range(start..),
+        };
+
+        let mut found = Vec::new();
+        for item in range {
+            let (key, value) = item.into_inner().map_err(unavailable)?;
+            let (grain, name) = decode_reminder_key(&key)?;
+            let (period_ms, due_ms) = decode_reminder(&value)?;
+            found.push(Reminder {
+                grain,
+                name,
+                period_ms,
+                due_ms,
+            });
+        }
+
+        Ok(found)
+    }
+}
+
+impl ReminderStorage for FjallStorage {
+    fn save(&self, reminder: Reminder) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move { self.put_reminder(&reminder) })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        grain: &'a GrainId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move { self.remove_reminder(grain, name) })
+    }
+
+    fn advance<'a>(
+        &'a self,
+        grain: &'a GrainId,
+        name: &'a str,
+        fired_ms: u64,
+        next_ms: u64,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async move { self.move_reminder(grain, name, fired_ms, next_ms) })
+    }
+
+    fn scan(&self, first: u64, last: u64) -> BoxFuture<'_, Result<Vec<Reminder>, StorageError>> {
+        Box::pin(async move { self.scan_reminders(first, last) })
+    }
+}
+
 impl GrainStorage for FjallStorage {
     fn read<'a>(&'a self, id: &'a GrainId) -> BoxFuture<'a, Result<Option<Stored>, StorageError>> {
         Box::pin(async move { self.get(id) })
@@ -177,6 +288,74 @@ fn key(id: &GrainId) -> Vec<u8> {
     let mut key = id.type_id.0.to_be_bytes().to_vec();
     key.extend_from_slice(id.key.as_bytes());
     key
+}
+
+/// The key of the reminder `name` of `grain`: the grain's shard hash, its type id, the
+/// length of its key's canonical bytes (all big-endian), those bytes, then the name. The
+/// hash comes first, so the reminders of a hash range are one key range.
+fn reminder_key(grain: &GrainId, name: &str) -> Vec<u8> {
+    let key = grain.key.as_bytes();
+    let length = u32::try_from(key.len()).unwrap_or(u32::MAX);
+    let mut bytes = Vec::with_capacity(
+        16_usize
+            .saturating_add(key.len())
+            .saturating_add(name.len()),
+    );
+    bytes.extend_from_slice(&grain.shard_hash().to_be_bytes());
+    bytes.extend_from_slice(&grain.type_id.0.to_be_bytes());
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes
+}
+
+/// The grain and name in a reminder key that [`reminder_key`] wrote.
+///
+/// # Errors
+///
+/// [`StorageError::Unavailable`] for a key it did not write.
+fn decode_reminder_key(bytes: &[u8]) -> Result<(GrainId, String), StorageError> {
+    let corrupt = || StorageError::Unavailable("a stored reminder key is malformed".into());
+    let (_hash, rest) = bytes.split_first_chunk::<8>().ok_or_else(corrupt)?;
+    let (type_id, rest) = rest.split_first_chunk::<4>().ok_or_else(corrupt)?;
+    let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(corrupt)?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| corrupt())?;
+    let (key, name) = rest.split_at_checked(length).ok_or_else(corrupt)?;
+    let name = String::from_utf8(name.to_vec()).map_err(|_| corrupt())?;
+    let grain = GrainId::new(
+        GrainTypeId(u32::from_be_bytes(*type_id)),
+        GrainKey::from_canonical(key.to_vec()),
+    );
+
+    Ok((grain, name))
+}
+
+/// A stored reminder value: the period, then the due time, in milliseconds, big-endian.
+fn reminder_value(period_ms: u64, due_ms: u64) -> [u8; 16] {
+    let mut value = [0; 16];
+    let (period, due) = value.split_at_mut(8);
+    period.copy_from_slice(&period_ms.to_be_bytes());
+    due.copy_from_slice(&due_ms.to_be_bytes());
+    value
+}
+
+/// The period and due time in a value that [`reminder_value`] wrote.
+///
+/// # Errors
+///
+/// [`StorageError::Unavailable`] for a value of another length.
+fn decode_reminder(value: &[u8]) -> Result<(u64, u64), StorageError> {
+    let corrupt = || StorageError::Unavailable("a stored reminder is malformed".into());
+    let value: &[u8; 16] = value.try_into().map_err(|_| corrupt())?;
+    let (period, due) = value.split_at(8);
+    let number = |bytes: &[u8]| {
+        bytes
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| corrupt())
+    };
+
+    Ok((number(period)?, number(due)?))
 }
 
 /// A stored value: `etag`, then `data`.
@@ -224,6 +403,7 @@ mod tests {
 
     use raftor_domain::GrainId;
     use raftor_domain::GrainTypeId;
+    use raftor_domain::reminder;
     use raftor_domain::storage::Epoch;
     use raftor_domain::storage::GrainStorage as _;
     use raftor_domain::storage::conformance;
@@ -236,6 +416,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = FjallStorage::open(dir.path()).unwrap();
         assert_eq!(conformance::run(&storage).await, Ok(()));
+    }
+
+    /// The provider passes the reminder suite.
+    #[tokio::test]
+    async fn passes_the_reminder_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        assert_eq!(reminder::conformance::run(&storage).await, Ok(()));
     }
 
     /// A record written before the store closed is read back, with its version, after it
