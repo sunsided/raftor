@@ -112,6 +112,21 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    services:
+      # The Postgres provider's tests (`task test:postgres` locally).
+      postgres:
+        image: postgres:17@sha256:7352e0c4d62bbac8aa69d95e40220a60967c4a19f9c4f65b4d118175f7ce9e3b
+        env:
+          POSTGRES_USER: raftor
+          POSTGRES_PASSWORD: raftor
+          POSTGRES_DB: raftor
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U raftor"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,6 +140,10 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-features --locked
       - run: cargo test --workspace --all-features --doc --locked
+      - name: Postgres provider
+        run: cargo nextest run -p raftor-storage-postgres --run-ignored ignored-only --locked
+        env:
+          RAFTOR_TEST_POSTGRES: host=127.0.0.1 port=5432 user=raftor password=raftor dbname=raftor
       - name: Shuttle schedules of the activation arena
         run: cargo test -p raftor-activation --test shuttle --locked
         env:
