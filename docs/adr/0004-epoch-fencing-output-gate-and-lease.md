@@ -87,3 +87,18 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   never records a quorum acknowledgement for it. Before this, a single-node server lost
   its Lease `L` after it was elected and fenced every grain. Its contacts still count only
   once it has applied their commit index.
+- 2026-12-07: Grain code gets the Epoch as a fencing token (issue #161).
+  `ExclusiveContext::fencing_token` returns a `FencingToken`, which is the Epoch the
+  activation writes its state under. Grain code sends it with writes to systems outside
+  the cluster, and the target keeps the highest token it has seen and refuses lower ones.
+  - **What it guarantees:** a deposed owner that still computes after a Handoff or a crash
+    reassignment holds a lower token than the new owner, so a target that checks it refuses
+    its writes once the new owner has written.
+  - **What it does not do:** it fences nothing at a target that does not check it. It does
+    not fence a write the deposed owner makes before the new owner's first write.
+  - **Placed grains:** a grain of a non-owner placement that is placed again within one
+    Epoch keeps the token, for example after its host died. There, only the Lease
+    separates the two hosts. Adding the placement generation would close this. The
+    generation restarts with the owner, but only under a new Epoch, so the pair would
+    still grow. The host does not see the generation yet, and that change is left for
+    later.

@@ -27,7 +27,9 @@ use crate::ControlStateMachine;
 /// commit index the node has applied (issue #158). A node that hears from the leader but
 /// does not apply the log loses it, as one cut off does.
 ///
-/// A leader that is the only voter holds it while it applies the log.
+/// A leader that is the only voter of every configuration of its membership counts as in
+/// contact at every check, so it holds the Lease while it applies the log. During a joint
+/// change that adds other voters it is not alone, and needs their acknowledgements.
 ///
 /// A node that has never heard from a leader does not hold it.
 pub struct RaftLease<C: ControlConfig> {
