@@ -9,7 +9,8 @@ use raftor_domain::BoxFuture;
 
 /// Where a node finds its peers when it starts.
 pub trait Discovery: Send + Sync {
-    /// The addresses (`host:port`) of nodes that may belong to the cluster, without
+    /// The addresses (`host:port`, or `name@host:port` to check the peer's certificate
+    /// against `name`) of nodes that may belong to the cluster, without
     /// duplicates. The node's own address may be among them.
     ///
     /// # Errors
@@ -56,6 +57,8 @@ pub struct DnsDiscovery {
     port: u16,
     /// How the name is resolved.
     resolver: Resolver,
+    /// Whether peers are listed as `<host>@<ip>:<port>`; see [`DnsDiscovery::named`].
+    named: bool,
 }
 
 impl DnsDiscovery {
@@ -73,7 +76,17 @@ impl DnsDiscovery {
             host: host.into(),
             port,
             resolver,
+            named: false,
         }
+    }
+
+    /// List each peer as `<host>@<ip>:<port>`: a node dials the IP but checks the peer's
+    /// certificate against the resolved name, which every node's certificate then carries
+    /// (ADR 0009). A bare IP names no certificate a node would get.
+    #[must_use]
+    pub fn named(mut self) -> Self {
+        self.named = true;
+        self
     }
 }
 
@@ -84,7 +97,14 @@ impl Discovery for DnsDiscovery {
             let mut peers: Vec<String> = lookup
                 .await?
                 .into_iter()
-                .map(|ip| SocketAddr::new(ip, self.port).to_string())
+                .map(|ip| {
+                    let address = SocketAddr::new(ip, self.port);
+                    if self.named {
+                        format!("{}@{address}", self.host)
+                    } else {
+                        address.to_string()
+                    }
+                })
                 .collect();
             peers.sort();
             peers.dedup();

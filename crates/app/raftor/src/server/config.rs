@@ -30,6 +30,10 @@ pub struct ServerConfig {
     /// Members to ask for the Cluster Id and to join through (`host:port`, by the address
     /// in their membership entry). May include this node's own address.
     pub seeds: Vec<String>,
+    /// A DNS name and port whose addresses are the seeds, as a Kubernetes headless service
+    /// lists its pods; in place of [`ServerConfig::seeds`]. Each peer's certificate must
+    /// name this host (ADR 0009).
+    pub discovery_dns: Option<(String, u16)>,
     /// The settings to found a cluster with, on the one bootstrap node; `None` elsewhere.
     pub bootstrap: Option<Settings>,
     /// How connections are protected.
@@ -72,6 +76,7 @@ impl ServerConfig {
     /// | `RAFTOR_CLUSTER_LISTEN` | [`ServerConfig::cluster_listen`] | one port |
     /// | `RAFTOR_CLUSTER_ADVERTISE` | [`ServerConfig::cluster_advertise`] | `RAFTOR_CLUSTER_LISTEN` |
     /// | `RAFTOR_SEEDS` | [`ServerConfig::seeds`], comma-separated | none |
+    /// | `RAFTOR_DISCOVERY_DNS` | [`ServerConfig::discovery_dns`], `name:port` | none |
     /// | `RAFTOR_BOOTSTRAP_VOTERS` | found a cluster with this many voters | do not found |
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
     /// | `RAFTOR_TLS_CA`, `RAFTOR_TLS_CERT`, `RAFTOR_TLS_KEY` | PEM files for `tls` | none |
@@ -79,7 +84,8 @@ impl ServerConfig {
     /// # Errors
     ///
     /// [`ConfigError::Missing`] for a required variable, for one TLS file without the
-    /// others, or for a cluster address to advertise without a cluster port to listen on; [`ConfigError::Invalid`] for a voter count or mode that does not parse.
+    /// others, or for a cluster address to advertise without a cluster port to listen on; [`ConfigError::Invalid`] for a voter count or mode that does not parse, a DNS
+    /// discovery name without a port, or DNS discovery beside static seeds.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let listen = required("RAFTOR_LISTEN")?;
@@ -94,6 +100,14 @@ impl ServerConfig {
             return Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"));
         }
 
+        let discovery_dns = discovery_dns(var("RAFTOR_DISCOVERY_DNS"))?;
+        if discovery_dns.is_some() && !seeds.is_empty() {
+            return Err(ConfigError::Invalid {
+                name: "RAFTOR_DISCOVERY_DNS",
+                reason: "set either it or RAFTOR_SEEDS".to_owned(),
+            });
+        }
+
         Ok(Self {
             data_dir: required("RAFTOR_DATA_DIR")?.into(),
             cluster_advertise: var("RAFTOR_CLUSTER_ADVERTISE").or_else(|| cluster_listen.clone()),
@@ -101,6 +115,7 @@ impl ServerConfig {
             advertise: var("RAFTOR_ADVERTISE").unwrap_or_else(|| listen.clone()),
             listen,
             seeds,
+            discovery_dns,
             bootstrap: bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?,
             security: security_settings(&var)?,
         })
@@ -153,9 +168,32 @@ impl ServerConfig {
             .map_or(1, |settings| usize::from(settings.voters));
         let own = self.membership_address();
         let others = self.seeds.iter().filter(|s| *s != own).count();
+        // A DNS name lists other nodes, as far as this node can tell at startup.
+        let discovers = others > 0 || self.discovery_dns.is_some();
 
-        founded.max(if others > 0 { 2 } else { 1 })
+        founded.max(if discovers { 2 } else { 1 })
     }
+}
+
+/// The name and port in `discovery`, `name:port`, if set.
+fn discovery_dns(discovery: Option<String>) -> Result<Option<(String, u16)>, ConfigError> {
+    let Some(discovery) = discovery else {
+        return Ok(None);
+    };
+
+    let invalid = |reason: String| ConfigError::Invalid {
+        name: "RAFTOR_DISCOVERY_DNS",
+        reason,
+    };
+    let (host, port) = discovery
+        .rsplit_once(':')
+        .ok_or_else(|| invalid("expected name:port".to_owned()))?;
+    let port = port.parse().map_err(|error| invalid(format!("{error}")))?;
+    if host.is_empty() {
+        return Err(invalid("the name is empty".to_owned()));
+    }
+
+    Ok(Some((host.to_owned(), port)))
 }
 
 /// The bootstrap settings in `voters`, if set.
@@ -274,6 +312,30 @@ mod tests {
             config(&unserved),
             Err(ConfigError::Missing("RAFTOR_CLUSTER_LISTEN"))
         );
+    }
+
+    /// `RAFTOR_DISCOVERY_DNS` takes `name:port`, excludes static seeds, and makes the node
+    /// count as part of a cluster, so the single-node checks refuse it.
+    #[test]
+    fn dns_discovery_parses_and_counts_as_a_cluster() {
+        let mut vars = BASE.to_vec();
+        vars.push(("RAFTOR_DISCOVERY_DNS", "raftor.ns.svc:7000"));
+        let c = config(&vars).unwrap();
+        assert_eq!(c.discovery_dns, Some(("raftor.ns.svc".to_owned(), 7000)));
+        assert_eq!(
+            c.cluster_size(),
+            2,
+            "fjall and insecure_dev must be refused"
+        );
+
+        for bad in ["raftor.ns.svc", ":7000", "raftor:port"] {
+            let mut vars = BASE.to_vec();
+            vars.push(("RAFTOR_DISCOVERY_DNS", bad));
+            assert!(config(&vars).is_err(), "{bad} was accepted");
+        }
+
+        vars.push(("RAFTOR_SEEDS", "a:1"));
+        assert!(config(&vars).is_err(), "seeds beside DNS discovery");
     }
 
     #[test]

@@ -69,6 +69,21 @@ mod membership {
         );
     }
 
+    /// Named DNS discovery lists each address under the name it resolved, for the TLS
+    /// check.
+    #[tokio::test]
+    async fn named_dns_discovery_keeps_the_name() {
+        let resolver: raftor_membership::Resolver = Arc::new(|_host: String| {
+            Box::pin(async { Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]) })
+        });
+        let discovery = DnsDiscovery::with_resolver("raftor.default.svc", 9000, resolver).named();
+
+        assert_eq!(
+            discovery.peers().await.unwrap(),
+            ["raftor.default.svc@10.0.0.1:9000"]
+        );
+    }
+
     /// DNS discovery through the operating system finds `localhost`.
     #[tokio::test]
     async fn dns_discovery_resolves_localhost() {
