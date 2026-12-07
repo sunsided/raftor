@@ -120,6 +120,11 @@ impl RpcType {
     fn needs_member(self) -> bool {
         !matches!(self, Self::ClusterId | Self::Join)
     }
+
+    /// Whether it carries the leader's log to a follower or learner.
+    fn replicates(self) -> bool {
+        matches!(self, Self::AppendEntries | Self::InstallSnapshot)
+    }
 }
 
 /// A full snapshot as sent over the wire.
@@ -410,7 +415,7 @@ where
             io::Error::new(io::ErrorKind::InvalidData, format!("unknown RPC {code}"))
         })?;
         // Checked on every frame: membership changes while a connection lasts.
-        if kind.needs_member() && !admitted(&control, peer) {
+        if kind.needs_member() && !admitted(&control, peer, kind) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("node {} outside the cluster sent {kind:?}", peer.node.0),
@@ -431,16 +436,25 @@ where
     Ok(())
 }
 
-/// Whether `peer` may send the RPCs only members may send: it states a Cluster Id, and it
-/// is in this node's Raft membership, as voter or learner. A node that is not in its own
-/// membership yet admits any peer that states an id: it is fresh, or a learner still
-/// catching up, which may apply the bootstrap long before the entry that made its current
-/// leader a member. Such a node has no vote to protect.
+/// Whether `peer` may send `kind`, an RPC that only members may send.
 ///
-/// A stated id alone proves nothing: a node that belongs to no cluster can repeat the id
-/// it learned. A wiped node keeps its id but states none, so it stays out until it joins
-/// again; its vote could otherwise carry a higher term and depose the leader.
-fn admitted<C: ControlConfig>(control: &RaftControlNode<C>, peer: ClusterPeer) -> bool {
+/// The peer must state a Cluster Id. A stated id alone proves nothing: a node outside the
+/// cluster can ask for the id and repeat it. A wiped node keeps its node id but states no
+/// Cluster Id, so it stays out until it joins again. Its vote could otherwise carry a
+/// higher term and depose the leader.
+///
+/// The peer must also be in this node's Raft membership, as voter or learner. There is
+/// one exception, for replication only (`AppendEntries`, `InstallSnapshot`). A node that
+/// is not in its own membership accepts replication from any peer that states an id. Such
+/// a node is fresh, or a new learner. A new learner can apply the bootstrap long before
+/// the entry that adds its current leader to the membership, and it must accept that
+/// leader in the meantime. It does not accept a vote: a higher term from a stranger
+/// would make it refuse its leader.
+fn admitted<C: ControlConfig>(
+    control: &RaftControlNode<C>,
+    peer: ClusterPeer,
+    kind: RpcType,
+) -> bool {
     if !peer.stated_cluster {
         return false;
     }
@@ -449,7 +463,7 @@ fn admitted<C: ControlConfig>(control: &RaftControlNode<C>, peer: ClusterPeer) -
     let membership = metrics.membership_config.membership();
     let member = |node: NodeId| membership.get_node(&node.0).is_some();
 
-    !member(control.id()) || member(peer.node)
+    member(peer.node) || (kind.replicates() && !member(control.id()))
 }
 
 /// The reply frame to the Raft RPC `kind` with `payload`.

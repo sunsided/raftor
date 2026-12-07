@@ -99,8 +99,8 @@ async fn raft(id: u64, network: &TcpNetwork, disk: &Scratch) -> Control {
         heartbeat_interval: 100,
         election_timeout_min: 300,
         election_timeout_max: 600,
-        // One entry per batch, so a joining node applies the bootstrap before it sees the
-        // later membership entries, as on a long log.
+        // One entry per batch, as on a long log. A new node then applies the bootstrap
+        // before it gets the later membership entries.
         max_payload_entries: 1,
         ..Default::default()
     };
@@ -346,6 +346,16 @@ async fn a_stated_cluster_id_admits_no_stranger() {
     assert!(
         answers(&mut fresh, 4, &()).await,
         "the Cluster Id was not answered"
+    );
+
+    // A node outside its own membership accepts replication from any peer with an id,
+    // but no vote: a stranger's term would make it refuse its leader.
+    let outsider = start(5, &security).await;
+    let mut stranger = raw(&outsider.address, &security, 99, cluster_id).await;
+    let vote = VoteRequest::<TypeConfig>::new(openraft::Vote::new(99, 99), None);
+    assert!(
+        !answers(&mut stranger, 2, &vote).await,
+        "a fresh node answered a vote"
     );
 }
 
