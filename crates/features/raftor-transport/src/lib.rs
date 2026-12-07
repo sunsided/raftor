@@ -23,15 +23,20 @@
 
 mod connection;
 mod frame;
+pub mod gateway;
 mod handshake;
 mod message;
 pub mod security;
 
 pub use crate::connection::Client;
+pub use crate::connection::Exchange;
 pub use crate::connection::Handler;
 pub use crate::connection::MAX_IN_FLIGHT;
+pub use crate::connection::Members;
+pub use crate::connection::Serves;
 pub use crate::connection::Streams;
 pub use crate::connection::serve;
+pub use crate::connection::serve_exchange;
 pub use crate::connection::serve_streams;
 pub use crate::frame::MAX_FRAME;
 pub use crate::frame::read_frame;

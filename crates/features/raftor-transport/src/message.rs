@@ -358,7 +358,7 @@ fn decode_op(input: &mut Reader<'_>) -> Result<Op, DecodeError> {
 }
 
 /// Append `grain` to `out`: type id, key length, key.
-fn encode_grain(grain: &GrainId, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+pub(crate) fn encode_grain(grain: &GrainId, out: &mut Vec<u8>) -> Result<(), DecodeError> {
     let key = grain.key.as_bytes();
     let len = u16::try_from(key.len()).map_err(|_| DecodeError::TooLong)?;
     out.extend_from_slice(&grain.type_id.0.to_be_bytes());
@@ -369,7 +369,7 @@ fn encode_grain(grain: &GrainId, out: &mut Vec<u8>) -> Result<(), DecodeError> {
 }
 
 /// Read a grain written by [`encode_grain`].
-fn decode_grain(input: &mut Reader<'_>) -> Result<GrainId, DecodeError> {
+pub(crate) fn decode_grain(input: &mut Reader<'_>) -> Result<GrainId, DecodeError> {
     let type_id = GrainTypeId(input.u32()?);
     let len = usize::from(input.u16()?);
     let key = GrainKey::from_canonical(input.take(len)?.to_vec());
@@ -378,18 +378,18 @@ fn decode_grain(input: &mut Reader<'_>) -> Result<GrainId, DecodeError> {
 }
 
 /// The unread part of a message.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl Reader<'_> {
     /// The next `len` bytes.
-    fn take(&mut self, len: usize) -> Result<&[u8], DecodeError> {
+    pub(crate) fn take(&mut self, len: usize) -> Result<&[u8], DecodeError> {
         let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::Truncated)?;
         self.0 = tail;
         Ok(head)
     }
 
     /// The next `N` bytes as an array.
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         let (head, tail) = self
             .0
             .split_first_chunk::<N>()
@@ -399,27 +399,27 @@ impl Reader<'_> {
     }
 
     /// The next byte.
-    fn u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
         self.array::<1>().map(|[byte]| byte)
     }
 
     /// The next big-endian `u16`.
-    fn u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {
         self.array().map(u16::from_be_bytes)
     }
 
     /// The next big-endian `u32`.
-    fn u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {
         self.array().map(u32::from_be_bytes)
     }
 
     /// The next big-endian `u64`.
-    fn u64(&mut self) -> Result<u64, DecodeError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, DecodeError> {
         self.array().map(u64::from_be_bytes)
     }
 
     /// Everything left.
-    fn rest(&mut self) -> Vec<u8> {
+    pub(crate) fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0).to_vec()
     }
 }

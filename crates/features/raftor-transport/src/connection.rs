@@ -54,20 +54,100 @@ pub trait Streams: Send + Sync {
 /// stops reading until a call finishes, so a fast sender cannot spawn without bound.
 pub const MAX_IN_FLIGHT: usize = 1024;
 
+/// How the frames of one kind of connection carry calls and answers: between members
+/// ([`Members`]), or between a client and a gateway.
+pub trait Exchange: Send + Sync + 'static {
+    /// What a call carries.
+    type Call: Send + 'static;
+    /// What its answer carries.
+    type Answer: Send + 'static;
+
+    /// The frame of call `id`.
+    ///
+    /// # Errors
+    ///
+    /// Why `call` cannot be encoded.
+    fn encode_call(id: u64, call: Self::Call) -> Result<Vec<u8>, String>;
+
+    /// The id and call in `frame`.
+    ///
+    /// # Errors
+    ///
+    /// Why `frame` holds no call.
+    fn decode_call(frame: &[u8]) -> Result<(u64, Self::Call), String>;
+
+    /// The frame of the answer to call `id`.
+    ///
+    /// # Errors
+    ///
+    /// Why `answer` cannot be encoded.
+    fn encode_answer(id: u64, answer: Self::Answer) -> Result<Vec<u8>, String>;
+
+    /// The id and answer in `frame`.
+    ///
+    /// # Errors
+    ///
+    /// Why `frame` holds no answer.
+    fn decode_answer(frame: &[u8]) -> Result<(u64, Self::Answer), String>;
+}
+
+/// The connections between members: [`Message`]s, a request with its caller's trace
+/// context, answered with a [`Response`].
+pub struct Members;
+
+impl Exchange for Members {
+    type Call = (Request, Option<TraceContext>);
+    type Answer = Response;
+
+    fn encode_call(id: u64, (request, trace): Self::Call) -> Result<Vec<u8>, String> {
+        Message::Call { id, request, trace }
+            .encode()
+            .map_err(|error| error.to_string())
+    }
+
+    fn decode_call(frame: &[u8]) -> Result<(u64, Self::Call), String> {
+        match Message::decode(frame).map_err(|error| error.to_string())? {
+            Message::Call { id, request, trace } => Ok((id, (request, trace))),
+            Message::Answer { .. } => Err("an answer arrived as a call".to_owned()),
+        }
+    }
+
+    fn encode_answer(id: u64, response: Self::Answer) -> Result<Vec<u8>, String> {
+        Message::Answer { id, response }
+            .encode()
+            .map_err(|error| error.to_string())
+    }
+
+    fn decode_answer(frame: &[u8]) -> Result<(u64, Self::Answer), String> {
+        match Message::decode(frame).map_err(|error| error.to_string())? {
+            Message::Answer { id, response } => Ok((id, response)),
+            Message::Call { .. } => Err("a call arrived on the calling side".to_owned()),
+        }
+    }
+}
+
 /// The calls waiting for an answer on one connection.
-#[derive(Default)]
-struct Waiting {
+struct Waiting<A> {
     /// The answer channels, by call id.
-    calls: HashMap<u64, oneshot::Sender<Response>>,
+    calls: HashMap<u64, oneshot::Sender<A>>,
     /// Whether the connection ended; no call may wait any more.
     closed: bool,
 }
 
+impl<A> Default for Waiting<A> {
+    fn default() -> Self {
+        Self {
+            calls: HashMap::new(),
+            closed: false,
+        }
+    }
+}
+
 /// [`Waiting`], shared by the callers and the task that reads answers.
-type Pending = Arc<Mutex<Waiting>>;
+type Pending<A> = Arc<Mutex<Waiting<A>>>;
 
 /// Lock `pending`; a panic elsewhere does not stop answers.
-fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, Waiting> {
+fn lock<A>(pending: &Pending<A>) -> std::sync::MutexGuard<'_, Waiting<A>> {
     pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -75,11 +155,11 @@ fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, Waiting> {
 
 /// What the clones of one [`Client`] share. Dropping it, with the last clone, stops the
 /// task that reads answers, which closes the stream.
-struct Shared {
+struct Shared<E: Exchange> {
     /// The write side; one frame at a time.
     writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
     /// The calls waiting for an answer.
-    pending: Pending,
+    pending: Pending<E::Answer>,
     /// The next call id.
     next_id: AtomicU64,
     /// Held only to be dropped: that tells the reading task to stop.
@@ -92,22 +172,31 @@ struct Shared {
 /// On one stream ([`Client::new`]), a task reads answers and hands each to the call with
 /// its id. When the connection ends, every call in flight, and every later call, fails
 /// with [`CallError::Unavailable`].
-#[derive(Clone)]
-pub struct Client {
+pub struct Client<E: Exchange = Members> {
     /// The connection.
-    inner: Inner,
+    inner: Inner<E>,
+}
+
+impl<E: Exchange> Clone for Client<E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: match &self.inner {
+                Inner::Pipelined(shared) => Inner::Pipelined(Arc::clone(shared)),
+                Inner::PerCall(streams) => Inner::PerCall(Arc::clone(streams)),
+            },
+        }
+    }
 }
 
 /// The connection of a [`Client`].
-#[derive(Clone)]
-enum Inner {
+enum Inner<E: Exchange> {
     /// One stream, which every call shares.
-    Pipelined(Arc<Shared>),
+    Pipelined(Arc<Shared<E>>),
     /// Many streams, one per call.
     PerCall(Arc<dyn Streams>),
 }
 
-impl Client {
+impl<E: Exchange> Client<E> {
     /// The calling side of `stream`; spawns the task that reads its answers on `runtime`.
     pub fn new<S: AsyncRead + AsyncWrite + Send + 'static>(
         stream: S,
@@ -116,7 +205,11 @@ impl Client {
         let (reader, writer) = tokio::io::split(stream);
         let pending = Pending::default();
         let (stop, stopped) = oneshot::channel();
-        runtime.spawn(Box::pin(read_answers(reader, pending.clone(), stopped)));
+        runtime.spawn(Box::pin(read_answers::<E, S>(
+            reader,
+            pending.clone(),
+            stopped,
+        )));
 
         let shared = Shared {
             writer: tokio::sync::Mutex::new(Box::new(writer)),
@@ -148,37 +241,47 @@ impl Client {
         }
     }
 
-    /// Send `request`, with the caller's `trace` context, and wait for its answer.
+    /// Send `call` and wait for its answer.
     ///
     /// # Errors
     ///
     /// [`CallError::Unavailable`] when the connection has ended, or fails or ends before
-    /// the answer arrives; [`CallError::Transport`] when the request cannot be encoded.
+    /// the answer arrives; [`CallError::Transport`] when the call cannot be encoded.
+    pub async fn exchange(&self, call: E::Call) -> Result<E::Answer, CallError> {
+        match &self.inner {
+            Inner::Pipelined(shared) => call_pipelined(shared, call).await,
+            Inner::PerCall(streams) => call_on_own_stream::<E>(&**streams, call).await,
+        }
+    }
+}
+
+impl Client<Members> {
+    /// Send `request`, with the caller's `trace` context, and wait for its answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::exchange`].
     pub async fn call(
         &self,
         request: Request,
         trace: Option<TraceContext>,
     ) -> Result<Response, CallError> {
-        match &self.inner {
-            Inner::Pipelined(shared) => call_pipelined(shared, request, trace).await,
-            Inner::PerCall(streams) => call_on_own_stream(&**streams, request, trace).await,
-        }
+        self.exchange((request, trace)).await
     }
 }
 
-/// Send `request` on the stream that `shared` writes to, and wait for the task that reads
+/// Send `call` on the stream that `shared` writes to, and wait for the task that reads
 /// answers to hand over the one with its id.
 ///
 /// # Errors
 ///
-/// As [`Client::call`].
-async fn call_pipelined(
-    shared: &Shared,
-    request: Request,
-    trace: Option<TraceContext>,
-) -> Result<Response, CallError> {
+/// As [`Client::exchange`].
+async fn call_pipelined<E: Exchange>(
+    shared: &Shared<E>,
+    call: E::Call,
+) -> Result<E::Answer, CallError> {
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-    let bytes = encode_call(id, request, trace)?;
+    let bytes = E::encode_call(id, call).map_err(CallError::Transport)?;
     let (answer, answered) = oneshot::channel();
     {
         let mut waiting = lock(&shared.pending);
@@ -187,10 +290,10 @@ async fn call_pipelined(
         }
         waiting.calls.insert(id, answer);
     }
+    let _waiting = Waits { shared, id };
 
     let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
     if let Err(error) = written {
-        lock(&shared.pending).calls.remove(&id);
         tracing::debug!(%error, "sending a call failed");
         return Err(CallError::Unavailable);
     }
@@ -198,18 +301,33 @@ async fn call_pipelined(
     answered.await.map_err(|_| CallError::Unavailable)
 }
 
-/// Open a stream on `streams`, send `request` on it, close its sending side, and read the
+/// A call waiting for its answer on a pipelined connection. Dropping it, once the answer
+/// came, or the write failed, or the caller stopped waiting, removes the call's entry, so
+/// a call whose answer never comes does not stay for the life of the connection.
+struct Waits<'a, E: Exchange> {
+    /// The connection the call was sent on.
+    shared: &'a Shared<E>,
+    /// The call's id.
+    id: u64,
+}
+
+impl<E: Exchange> Drop for Waits<'_, E> {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).calls.remove(&self.id);
+    }
+}
+
+/// Open a stream on `streams`, send `call` on it, close its sending side, and read the
 /// answer.
 ///
 /// # Errors
 ///
-/// As [`Client::call`].
-async fn call_on_own_stream(
+/// As [`Client::exchange`].
+async fn call_on_own_stream<E: Exchange>(
     streams: &dyn Streams,
-    request: Request,
-    trace: Option<TraceContext>,
-) -> Result<Response, CallError> {
-    let bytes = encode_call(0, request, trace)?;
+    call: E::Call,
+) -> Result<E::Answer, CallError> {
+    let bytes = E::encode_call(0, call).map_err(CallError::Transport)?;
     let unavailable = |error: io::Error| {
         tracing::debug!(%error, "a call on its own stream failed");
         CallError::Unavailable
@@ -224,33 +342,16 @@ async fn call_on_own_stream(
         .await
         .map_err(unavailable)?
         .ok_or(CallError::Unavailable)?;
-    match Message::decode(&frame) {
-        Ok(Message::Answer { response, .. }) => Ok(response),
-        Ok(Message::Call { .. }) => Err(CallError::Transport("a call came back".to_owned())),
-        Err(error) => Err(CallError::Transport(error.to_string())),
-    }
-}
-
-/// The frame of call `id`.
-///
-/// # Errors
-///
-/// [`CallError::Transport`] when the request cannot be encoded.
-fn encode_call(
-    id: u64,
-    request: Request,
-    trace: Option<TraceContext>,
-) -> Result<Vec<u8>, CallError> {
-    Message::Call { id, request, trace }
-        .encode()
-        .map_err(|error| CallError::Transport(error.to_string()))
+    E::decode_answer(&frame)
+        .map(|(_, answer)| answer)
+        .map_err(CallError::Transport)
 }
 
 /// Hand each answer on `reader` to its call until the connection ends or `stop` fires,
 /// then fail the calls still waiting and refuse new ones.
-async fn read_answers<R: AsyncRead + Send>(
+async fn read_answers<E: Exchange, R: AsyncRead + Send>(
     mut reader: ReadHalf<R>,
-    pending: Pending,
+    pending: Pending<E::Answer>,
     mut stop: oneshot::Receiver<()>,
 ) {
     loop {
@@ -267,9 +368,8 @@ async fn read_answers<R: AsyncRead + Send>(
             }
         };
 
-        match Message::decode(&frame) {
-            Ok(Message::Answer { id, response }) => deliver(&pending, id, response),
-            Ok(Message::Call { .. }) => tracing::debug!("a call arrived on the calling side"),
+        match E::decode_answer(&frame) {
+            Ok((id, answer)) => deliver(&pending, id, answer),
             Err(error) => {
                 tracing::debug!(%error, "an answer did not decode");
                 break;
@@ -282,11 +382,11 @@ async fn read_answers<R: AsyncRead + Send>(
     waiting.calls.clear();
 }
 
-/// Hand `response` to the call `id`, if it still waits.
-fn deliver(pending: &Pending, id: u64, response: Response) {
+/// Hand `answer` to the call `id`, if it still waits.
+fn deliver<A>(pending: &Pending<A>, id: u64, answer: A) {
     let waiting = lock(pending).calls.remove(&id);
     if let Some(waiting) = waiting
-        && waiting.send(response).is_err()
+        && waiting.send(answer).is_err()
     {
         tracing::trace!(id, "the caller gave up before its answer arrived");
     }
@@ -296,6 +396,10 @@ fn deliver(pending: &Pending, id: u64, response: Response) {
 /// context, to the answer.
 pub type Handler =
     Arc<dyn Fn(Request, Option<TraceContext>) -> BoxFuture<'static, Response> + Send + Sync>;
+
+/// What the receiving side of an [`Exchange`] runs for each call, to its answer.
+pub type Serves<E> =
+    Arc<dyn Fn(<E as Exchange>::Call) -> BoxFuture<'static, <E as Exchange>::Answer> + Send + Sync>;
 
 /// Serve the calls arriving on `stream` with `handler`, each on its own task of `runtime`,
 /// so a slow call does not hold up the ones behind it, and at most [`MAX_IN_FLIGHT`] at
@@ -309,26 +413,35 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
     handler: Handler,
     runtime: &dyn Runtime,
 ) -> io::Result<()> {
+    let serves: Serves<Members> = Arc::new(move |(request, trace)| handler(request, trace));
+    serve_exchange::<Members, S>(stream, serves, runtime, MAX_IN_FLIGHT).await
+}
+
+/// Serve the calls of exchange `E` arriving on `stream` with `serves`, as [`serve`] does,
+/// at most `in_flight` at once.
+///
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_exchange<E: Exchange, S: AsyncRead + AsyncWrite + Send + 'static>(
+    stream: S,
+    serves: Serves<E>,
+    runtime: &dyn Runtime,
+    in_flight: usize,
+) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let slots = Arc::new(Semaphore::new(in_flight));
     while let Some(frame) = read_frame(&mut reader).await? {
-        let message = Message::decode(&frame)
+        let (id, call) = E::decode_call(&frame)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let Message::Call { id, request, trace } = message else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "an answer arrived as a call",
-            ));
-        };
-
         let slot = slots
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| io::Error::other("the call slots closed"))?;
-        let response = handler(request, trace);
-        runtime.spawn(Box::pin(answer(id, response, writer.clone(), slot)));
+        let answered = serves(call);
+        runtime.spawn(Box::pin(answer::<E, S>(id, answered, writer.clone(), slot)));
     }
 
     Ok(())
@@ -358,15 +471,14 @@ pub async fn serve_streams(
     Ok(())
 }
 
-/// Wait for `response` and write it as the answer to call `id`, then free `slot`.
-async fn answer<S: AsyncWrite>(
+/// Wait for `answered` and write it as the answer to call `id`, then free `slot`.
+async fn answer<E: Exchange, S: AsyncWrite>(
     id: u64,
-    response: BoxFuture<'static, Response>,
+    answered: BoxFuture<'static, E::Answer>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     slot: OwnedSemaphorePermit,
 ) {
-    let response = response.await;
-    let bytes = match (Message::Answer { id, response }).encode() {
+    let bytes = match E::encode_answer(id, answered.await) {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(%error, "an answer did not encode");
@@ -378,4 +490,48 @@ async fn answer<S: AsyncWrite>(
         tracing::debug!(%error, "writing an answer failed");
     }
     drop(slot);
+}
+
+#[cfg(test)]
+mod tests {
+    //! The bookkeeping of calls in flight.
+
+    use std::time::Duration;
+
+    use raftor_domain::GrainId;
+    use raftor_domain::GrainKey;
+    use raftor_domain::GrainTypeId;
+    use raftor_domain::InterfaceId;
+    use raftor_domain::MethodId;
+    use raftor_rt::TokioRuntime;
+
+    use super::*;
+    use crate::gateway::ClientCall;
+    use crate::gateway::Gateway;
+
+    /// A call whose caller stops waiting leaves no entry behind, though no answer came.
+    #[tokio::test]
+    async fn a_call_given_up_leaves_nothing() {
+        let runtime = TokioRuntime::new();
+        let (ours, _silent) = tokio::io::duplex(1 << 16);
+        let client = Client::<Gateway>::new(ours, &runtime);
+        let Inner::Pipelined(shared) = &client.inner else {
+            unreachable!("a client of one stream pipelines");
+        };
+
+        let call = ClientCall {
+            grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
+            interface: InterfaceId(1),
+            version: 1,
+            method: MethodId(1),
+            args: Vec::new(),
+            timeout: Duration::from_secs(1),
+        };
+        tokio::select! {
+            _ = client.exchange(call) => unreachable!("nobody answers"),
+            () = runtime.sleep(Duration::from_millis(20)) => {}
+        }
+
+        assert!(lock(&shared.pending).calls.is_empty());
+    }
 }

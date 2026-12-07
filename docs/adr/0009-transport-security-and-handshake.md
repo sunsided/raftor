@@ -246,3 +246,29 @@ reject mismatches.
   less than the shortest election timeout. DataFusion, which issue #126 named, was
   not used: it pulls in three crates that `cargo deny` flags as unmaintained
   (`chrono`, `chrono-tz`, `humantime`).
+- 2026-12-07: Gateways (issue #125). A client that is not a member calls grains through
+  a gateway: a member that serves clients on an address of its own,
+  `RAFTOR_GATEWAY_LISTEN`, and serves none when that is unset. Clients never share the
+  grain or cluster port. Their connection opens with a hello of its own (magic `RFGW`,
+  `GATEWAY_PROTOCOL`), which the members' accept refuses, and the gateway refuses a
+  member's hello. So a client cannot reach member traffic, even in a plaintext mode.
+  - The frames have their own version. A client call carries only the grain, the
+    method, its arguments and the time the client waits. The gateway runs it through
+    the node's outbound path, as a call made on the node, with a fresh call chain and
+    a deadline of the client's time or the node's call timeout, whichever is shorter.
+    A client never sends a member request, a granted placement or a migration.
+  - Under `tls` the client verifies the gateway against the cluster CA. The gateway
+    requires a client certificate signed by a separate client CA,
+    `RAFTOR_TLS_CLIENT_CA`. A node refuses to start when that CA also signs its own
+    certificate, so a client certificate never passes as a member's. Under
+    `insecure_dev` the gateway is plaintext. Under `mesh` it is refused: Raftor cannot
+    tell a client from a member there, so it does not serve one.
+  - Bounds: 256 connections per gateway, 64 calls in flight per connection, frames of
+    at most 16 MiB, and 10 s for the TLS handshake and the hello.
+  - A client keeps one connection to one gateway. It moves to the next only when it
+    cannot open a connection: dial, TLS or hello, each attempt bounded by 10 s. A
+    gateway that hangs is passed over by the next call. A call that was written is
+    never sent again; if its connection fails, the call fails with `Unavailable`, so it runs at
+    most once. Stopping a gateway closes its client connections. A one-way message
+    fails at once on a client, since a gateway answers only calls, and a local grain
+    type cannot be registered on a client.

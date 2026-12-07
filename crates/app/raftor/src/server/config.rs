@@ -43,6 +43,10 @@ pub struct ServerConfig {
     /// Where the admin endpoint listens (`host:port`, plaintext, no authentication: bind it
     /// to loopback or a pod-local address); `None` serves none (issue #126).
     pub admin_listen: Option<String>,
+    /// Where the gateway listens for clients that are not members (`host:port`, issue
+    /// #125); `None` serves none. Under `tls` it needs the client CA,
+    /// [`security::Settings::client_ca`]; under `mesh` it is refused.
+    pub gateway_listen: Option<String>,
 }
 
 /// Why the environment holds no valid [`ServerConfig`].
@@ -86,6 +90,8 @@ impl ServerConfig {
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
     /// | `RAFTOR_TLS_CA`, `RAFTOR_TLS_CERT`, `RAFTOR_TLS_KEY` | PEM files for `tls` | none |
     /// | `RAFTOR_ADMIN_LISTEN` | [`ServerConfig::admin_listen`] | no admin endpoint |
+    /// | `RAFTOR_GATEWAY_LISTEN` | [`ServerConfig::gateway_listen`] | no gateway |
+    /// | `RAFTOR_TLS_CLIENT_CA` | the CA of clients' certificates, for the gateway | none |
     ///
     /// Every node address may also be a multiaddr, such as `/dns/node-1/tcp/9000`
     /// ([`raftor_domain::multiaddr`]).
@@ -135,6 +141,7 @@ impl ServerConfig {
             bootstrap: bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?,
             security: security_settings(&var)?,
             admin_listen: var("RAFTOR_ADMIN_LISTEN"),
+            gateway_listen: var("RAFTOR_GATEWAY_LISTEN"),
         })
     }
 
@@ -267,7 +274,12 @@ fn security_settings(
         [.., None] => return Err(ConfigError::Missing("RAFTOR_TLS_KEY")),
     };
 
-    Ok(security::Settings { mode, tls })
+    let client_ca = var("RAFTOR_TLS_CLIENT_CA").map(PathBuf::from);
+    Ok(security::Settings {
+        mode,
+        tls,
+        client_ca,
+    })
 }
 
 #[cfg(test)]

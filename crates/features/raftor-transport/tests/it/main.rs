@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod frame;
 #[cfg(test)]
+mod gateway;
+#[cfg(test)]
 mod handshake;
 #[cfg(test)]
 mod message;
