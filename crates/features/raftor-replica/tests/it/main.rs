@@ -1,5 +1,7 @@
 //! Integration tests of the replica group's state machine.
 
+mod cluster;
+mod groups;
 mod records;
 mod suite;
 
