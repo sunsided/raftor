@@ -206,6 +206,40 @@ async fn a_hung_gateway_is_passed_over() {
     assert_eq!(account.deposit(1).await, Ok(1));
 }
 
+/// A connection whose call got no answer in time is not used again: a gateway that
+/// admits clients and then never answers sees a new connection for each call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_connection_is_dropped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                raftor_transport::gateway::admit(&mut stream, raftor::Uuid::from_bytes([1; 16]))
+                    .await
+                    .unwrap();
+                while let Ok(Some(_)) = raftor_transport::read_frame(&mut stream).await {}
+            });
+        }
+    });
+
+    let client = Client::builder(vec![address], ClientSecurity::Plain)
+        .config(Config {
+            call_timeout: Duration::from_millis(200),
+            ..Config::default()
+        })
+        .grain::<Account>()
+        .build();
+    let account: AccountRef = client.get(5);
+    assert_eq!(account.balance().await, Err(CallError::Timeout));
+    assert_eq!(account.balance().await, Err(CallError::Timeout));
+    assert_eq!(accepted.load(Ordering::Relaxed), 2);
+}
+
 /// A one-way message fails at once on a client, and a call runs at most for the gateway
 /// node's call timeout, however long the client waits.
 #[tokio::test(flavor = "multi_thread")]
