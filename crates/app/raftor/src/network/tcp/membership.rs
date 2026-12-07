@@ -32,7 +32,7 @@ impl Shared {
         Resp: DeserializeOwned,
     {
         let rpc = async {
-            let mut stream = self.dial(to, peer, TrafficKind::Cluster).await?;
+            let mut stream = self.dial(to, peer, TrafficKind::Cluster).await?.stream;
             exchange(&mut stream, kind, req).await
         };
 
