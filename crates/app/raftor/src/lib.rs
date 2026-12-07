@@ -294,9 +294,20 @@ impl NodeBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if two registered grain types share a type id or an interface id.
+    /// Panics if two registered grain types share a type id or an interface id, or if the
+    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
+    /// view already names more than one member (ADR 0007).
     #[must_use]
     pub fn build(self) -> Node {
+        if let Some(cluster) = &self.cluster {
+            let members = cluster.view.current().members().count();
+            assert!(
+                members <= 1 || !self.single_node_only(),
+                "storage that keeps state on one node runs in a cluster of {members} nodes \
+                 (ADR 0007)"
+            );
+        }
+
         let runtime = self
             .runtime
             .unwrap_or_else(|| Arc::new(TokioRuntime::new()));

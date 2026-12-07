@@ -15,8 +15,10 @@
 //! refuses to dial until it is attached. [`Server::stop`] leaves the cluster: the node
 //! hands off its Shards while it still serves.
 //!
-//! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)): a
-//! Shard that moves to another node starts its grains anew there.
+//! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)) unless
+//! `register` sets other storage: a Shard that moves to another node starts its grains anew
+//! there. [`FjallStorage`](crate::FjallStorage) keeps state on disk, on one node only, so
+//! [`Server::start`] refuses it when the configuration names a larger cluster (ADR 0007).
 
 mod config;
 
@@ -183,6 +185,8 @@ impl Server {
         let builder = register(builder);
         let cluster_size = config.cluster_size();
         if cluster_size > 1 && builder.single_node_only() {
+            // Nothing serves yet; stop Raft so that its log closes before the error returns.
+            let _stopped = control.raft().shutdown().await;
             return Err(ServerError::SingleNodeStorage { cluster_size });
         }
 

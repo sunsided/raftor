@@ -5,13 +5,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use raftor::ControlView;
 use raftor::FjallStorage;
+use raftor::MemoryNetwork;
+use raftor::Node;
+use raftor::NodeId;
 use raftor::Server;
 use raftor::ServerConfig;
 use raftor::ServerError;
 
 use crate::account::Account;
 use crate::account::AccountRef;
+use crate::cluster::state;
+use crate::cluster::view;
 
 /// A configuration for a node with its data in `dir`, on any free port, under `security`,
 /// founding a cluster of `voters`.
@@ -65,4 +71,21 @@ async fn a_single_node_runs_fjall_storage() {
     let stop = tokio::time::timeout(Duration::from_secs(10), server.stop());
     let left = stop.await.expect("a lone node stops without waiting");
     assert!(!left.unwrap(), "a lone node hands off nothing");
+}
+
+/// A node built directly over a control view that names three members refuses fjall
+/// storage (ADR 0007), as `Server::start` does.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "keeps state on one node")]
+async fn a_node_builder_refuses_fjall_in_a_cluster() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+    let view: Arc<dyn ControlView> = view(state(&[]));
+    let network = MemoryNetwork::new();
+
+    let _node = Node::builder()
+        .storage(storage)
+        .cluster(NodeId(1), view, &network)
+        .grain::<Account>()
+        .build();
 }

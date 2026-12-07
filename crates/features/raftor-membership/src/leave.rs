@@ -26,7 +26,8 @@ pub const LEAVE_TICK: Duration = Duration::from_millis(250);
 ///
 /// Fails when the local Raft node fails or the leader rejects the drain. A node declared dead
 /// meanwhile returns `false` at once: dead is final, and the crash path takes its shards.
-/// So does a node with no other active member to hand its shards to.
+/// So does an active node with no other active member: no peer can take its shards, which
+/// stay on it, so the result is `false`.
 pub async fn leave(
     node: NodeId,
     peers: &dyn PeerClient,
@@ -34,12 +35,14 @@ pub async fn leave(
     runtime: &dyn Runtime,
     limit: Duration,
 ) -> io::Result<bool> {
-    // A lone node has nowhere to hand its shards; waiting would only delay the exit.
-    let others = local
-        .current()
+    // A lone member has no peer to take its shards. A wait cannot change that, so it
+    // returns at once. A node that is not a member yet keeps the wait below.
+    let state = local.current();
+    let member = state.status(node) == Some(Status::Active);
+    let others = state
         .members()
         .any(|(id, status)| id != node && status == Status::Active);
-    if !others {
+    if member && !others {
         return Ok(false);
     }
 

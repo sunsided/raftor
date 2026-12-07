@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The fjall version this crate uses, for a caller that passes its own
+/// [`Database`](fjall::Database) to [`FjallStorage::new`].
+pub use fjall;
+
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -36,7 +40,8 @@ const ETAG_LEN: usize = 16;
 ///
 /// A record's key is the grain type id (big-endian) followed by the key's canonical bytes.
 /// Its value is the [`Etag`] (16 bytes), then the data. Every write and clear is synced to
-/// disk before it returns, so a committed turn survives a crash.
+/// disk before it returns, so a committed turn survives a crash. The sync blocks the
+/// calling thread, as the Raft log's does.
 pub struct FjallStorage {
     /// The database, to sync its journal.
     db: Database,
@@ -106,27 +111,34 @@ impl FjallStorage {
         expected: Option<Etag>,
         epoch: Epoch,
     ) -> Result<Etag, StorageError> {
-        let _writing = self.lock();
-        let stored = self.get(id)?.map(|record| record.etag);
-        let etag = check_write(stored, expected, epoch)?;
+        let etag = {
+            let _writing = self.lock();
+            let stored = self.get(id)?.map(|record| record.etag);
+            let etag = check_write(stored, expected, epoch)?;
+            self.grains
+                .insert(key(id), encode(etag, data))
+                .map_err(unavailable)?;
+            etag
+        };
 
-        self.grains
-            .insert(key(id), encode(etag, data))
-            .map_err(unavailable)?;
+        // Outside the lock, so other grains need not wait for this fsync. A later writer
+        // that read this record syncs it with its own write, since the journal is one.
         self.sync()?;
-
         Ok(etag)
     }
 
     /// Delete the record of `id` if its version is `expected`.
     fn remove(&self, id: &GrainId, expected: Etag) -> Result<(), StorageError> {
-        let _writing = self.lock();
-        let stored = self.get(id)?.map(|record| record.etag);
-        if stored != Some(expected) {
-            return Err(StorageError::Conflict { stored });
+        {
+            let _writing = self.lock();
+            let stored = self.get(id)?.map(|record| record.etag);
+            if stored != Some(expected) {
+                return Err(StorageError::Conflict { stored });
+            }
+
+            self.grains.remove(key(id)).map_err(unavailable)?;
         }
 
-        self.grains.remove(key(id)).map_err(unavailable)?;
         self.sync()
     }
 }
