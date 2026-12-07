@@ -543,6 +543,7 @@ fn least_loaded(
     }
     let count = |node: NodeId| counts.get(&node).copied().unwrap_or(0);
 
+    // `members` iterates by ascending id, so on a tie the lowest id stays.
     state
         .members()
         .map(|(node, _)| node)
