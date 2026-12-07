@@ -107,6 +107,10 @@ impl<G: Grain> TurnEnv<G> {
 /// outside the cluster, which keeps the highest token it has seen and refuses lower ones.
 /// A deposed owner that still computes then cannot overwrite what the new owner wrote.
 ///
+/// The token is fixed when the activation loads and stays the same for its lifetime:
+/// committing or persisting state does not change it, and a stale activation keeps its
+/// stale token. It does not reflect the node's current table.
+///
 /// It fences only targets that check it. Moving a grain of a non-owner placement to another
 /// node within one Epoch keeps the token, so it does not fence the old node of such a
 /// grain; only the Lease does.
