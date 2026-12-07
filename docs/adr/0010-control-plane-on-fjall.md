@@ -193,3 +193,12 @@ runs out are reassigned through the crash path.
     (ADRs 0008 and 0009 unchanged).
   - **Left out here:** removing dead ephemeral members (issue #170) and migrating placed
     grains off a draining host (issue #171).
+- 2026-12-08: Dead ephemeral members are removed (issue #170). This amends "a dead node
+  stays dead and stays a learner" of 2026-12-06 for ephemeral members only; a dead
+  stable member still stays, so it is replicated to if it comes back. A short-lived node
+  gets a new id at most starts, so each crash would otherwise leave a member and a
+  learner behind for good. The leader removes a dead ephemeral member that holds no
+  shard and no vote as it removes a leaving one: it commits `Leave`, then removes the
+  node from Raft. It also removes any learner the control state no longer lists, whose
+  removal failed after its `Leave` committed. Placement is unaffected: an owner waits
+  as long for a host that was removed as for one that is dead, since neither is active.
