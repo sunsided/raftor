@@ -6,6 +6,7 @@
 //! leader. A node outside the cluster may ask for the Cluster Id, but not for a vote. A
 //! `cfg(test)` module, so helpers may unwrap.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -23,6 +24,7 @@ use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
 use raftor::ControlView;
+use raftor::GrainId;
 use raftor::Listener;
 use raftor::Node;
 use raftor::NodeId;
@@ -37,6 +39,7 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_domain::control::ShardLoads as _;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::PeerClient as _;
@@ -279,6 +282,42 @@ async fn the_control_plane_runs_over_tcp() {
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+}
+
+/// A node asks the members for the load on their shards (issue #122): the calls each
+/// grain took, summed per shard, read from the owner over TCP; asking again starts over.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_report_the_load_on_their_shards() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let [first, second, third] = &members;
+
+    for key in 1..=5_u64 {
+        let account: AccountRef = third.node.get(key);
+        for _ in 0..key {
+            assert_eq!(account.deposit(1).await.map(|_| ()), Ok(()));
+        }
+    }
+
+    // Node 2 owns nothing: every load is node 1's, read over the network.
+    let loads = second.network.shard_loads().await;
+    let calls: u64 = loads.values().map(|load| load.calls).sum();
+    let hottest = loads.values().map(|load| load.hottest).max();
+    assert_eq!((calls, hottest), (15, Some(5)), "{loads:?}");
+    let state = first.control.current();
+    let fifth = state
+        .shard_of(&GrainId::new(Account::TYPE_ID, 5_u64))
+        .unwrap();
+    let load = loads[&fifth.first];
+    assert_eq!(load.hottest, 5, "grain 5 took 5 calls: {load:?}");
+    assert!(load.calls >= 5, "{load:?}");
+    assert!(
+        loads
+            .keys()
+            .all(|&shard| state.shard(shard).is_some_and(|s| s.owner == NodeId(1)))
+    );
+
+    assert_eq!(second.network.shard_loads().await, BTreeMap::new());
 }
 
 /// Three nodes on Unix sockets form a cluster and call grains, with no TCP port (issue

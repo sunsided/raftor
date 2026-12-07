@@ -53,6 +53,41 @@ pub trait ControlView: Send + Sync {
     fn applied_past(&self, index: u64) -> BoxFuture<'_, Arc<ControlState>>;
 }
 
+/// The load on each shard, which the leader balances by (issue #122).
+pub trait ShardLoads: Send + Sync {
+    /// The load on each shard since the last time this was asked, by the shard's first
+    /// hash, summed over the members that answered. A member that does not answer counts
+    /// as no load; a shard without calls may be left out.
+    ///
+    /// Asking resets what the members counted. The counts are not replicated, so the
+    /// counts a leader asked for just before it lost the lead are gone.
+    fn shard_loads(&self) -> BoxFuture<'_, BTreeMap<u64, Load>>;
+}
+
+/// The load on one shard over a period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Load {
+    /// The calls queued for its activations, whether or not their turns ran to the end.
+    pub calls: u64,
+    /// The calls of its busiest grain. Splitting cannot spread those: one grain stays in
+    /// one half.
+    pub hottest: u64,
+}
+
+impl Load {
+    /// The load of `self` and `other` together, as two members report one shard around a
+    /// Handoff: calls summed, saturating, and the busier hottest grain. A grain whose
+    /// activation moved within the period counts on each side apart, so its share may be
+    /// underestimated for that one period.
+    #[must_use]
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            calls: self.calls.saturating_add(other.calls),
+            hottest: self.hottest.max(other.hottest),
+        }
+    }
+}
+
 /// The identity of a node, generated on its first start and kept in its data directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
@@ -192,6 +227,28 @@ impl ControlState {
             .next_back()
             .map(|(_, shard)| shard)
             .filter(|shard| shard.contains(hash))
+    }
+
+    /// The load per shard, by the shard's first hash, of `calls`: pairs of a grain's shard
+    /// hash and the calls it took, one pair per grain. Before bootstrap there are no shards
+    /// and the result is empty.
+    #[must_use]
+    pub fn load_per_shard(
+        &self,
+        calls: impl IntoIterator<Item = (u64, u64)>,
+    ) -> BTreeMap<u64, Load> {
+        let mut per_shard = BTreeMap::<u64, Load>::new();
+        for (hash, calls) in calls {
+            if let Some(shard) = self.shard_of_hash(hash) {
+                let load = per_shard.entry(shard.first).or_default();
+                *load = load.plus(Load {
+                    calls,
+                    hottest: calls,
+                });
+            }
+        }
+
+        per_shard
     }
 
     /// The shard grain `id` belongs to; `None` only before bootstrap.

@@ -22,6 +22,7 @@ use raftor_control::RaftLease;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
+use raftor_domain::control::ShardLoads;
 use raftor_domain::lease::Lease as _;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
@@ -378,7 +379,9 @@ impl HostStart {
             );
             if let Some(pace) = shared.balance {
                 let (node, runtime) = (node.clone(), runtime.clone());
-                tokio::spawn(async move { raftor_balancing::run(&*node, &*runtime, pace).await });
+                tokio::spawn(async move {
+                    raftor_balancing::run(&*node, &Idle, &*runtime, pace).await;
+                });
             }
         }
 
@@ -417,5 +420,17 @@ async fn serve(listener: TcpListener, node: Arc<ControlNode>) {
                 tracing::debug!("rpc connection closed: {error}");
             }
         });
+    }
+}
+
+/// No load on any shard: the simulated cluster balances shard counts.
+struct Idle;
+
+impl ShardLoads for Idle {
+    fn shard_loads(
+        &self,
+    ) -> raftor_domain::BoxFuture<'_, std::collections::BTreeMap<u64, raftor_domain::control::Load>>
+    {
+        Box::pin(std::future::ready(std::collections::BTreeMap::new()))
     }
 }

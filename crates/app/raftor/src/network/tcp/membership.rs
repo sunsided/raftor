@@ -1,17 +1,22 @@
 //! Membership RPCs to peers known only by address: the calling side of `ClusterId`,
 //! `Join` and `Drain` ([`PeerClient`]), each on a connection of its own.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use raftor_domain::BoxFuture;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
+use raftor_domain::control::Load;
 use raftor_domain::control::NodeId;
+use raftor_domain::control::ShardLoads;
+use raftor_domain::control::Status;
 use raftor_membership::PeerClient;
 use raftor_transport::TrafficKind;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::Local;
 use super::Shared;
 use super::TcpNetwork;
 use crate::network::raft::RpcType;
@@ -51,6 +56,61 @@ impl Shared {
                 None
             }
         }
+    }
+}
+
+impl Shared {
+    /// The load on node `node`'s shards since it was last asked: read here for this node,
+    /// asked over its cluster address for any other. A node that cannot be asked counts as
+    /// no load.
+    async fn load_of(&self, local: &Local, node: NodeId) -> BTreeMap<u64, Load> {
+        if node == local.id {
+            let calls = local.host.upgrade().map(|host| host.take_calls());
+            return local
+                .view
+                .current()
+                .load_per_shard(calls.unwrap_or_default());
+        }
+
+        let Some(address) = (self.addresses)(node) else {
+            return BTreeMap::new();
+        };
+        match self
+            .membership(Some(node), &address, RpcType::Load, &())
+            .await
+        {
+            Ok(load) => load,
+            Err(error) => {
+                tracing::debug!(node = node.0, %error, "asking for the load failed");
+                BTreeMap::new()
+            }
+        }
+    }
+}
+
+impl ShardLoads for TcpNetwork {
+    /// Asks the active members one after another, each within the setup timeout.
+    fn shard_loads(&self) -> BoxFuture<'_, BTreeMap<u64, Load>> {
+        Box::pin(async move {
+            let Some(local) = self.shared.local.get() else {
+                return BTreeMap::new();
+            };
+            let state = local.view.current();
+            let active = state
+                .members()
+                .filter(|(_, status)| *status == Status::Active)
+                .map(|(node, _)| node);
+
+            let mut total = BTreeMap::<u64, Load>::new();
+            for node in active {
+                for (shard, load) in self.shared.load_of(local, node).await {
+                    let sum = total.entry(shard).or_default();
+                    *sum = sum.plus(load);
+                }
+            }
+
+            total
+        })
     }
 }
 

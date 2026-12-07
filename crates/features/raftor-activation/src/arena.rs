@@ -127,6 +127,8 @@ struct Entry<G: Grain> {
     body: Option<Arc<Body<G>>>,
     /// When the last call arrived; timers do not count.
     last_call: Instant,
+    /// Calls queued since [`Arena::take_calls`] last read them; the grain's load.
+    calls: u64,
     /// Wakes a task in a shared phase when a new turn arrives.
     wake: Arc<Notify>,
     /// Names of the registered timers.
@@ -276,6 +278,7 @@ impl<G: Grain> Arena<G> {
         }
 
         entry.last_call = now;
+        entry.calls = entry.calls.saturating_add(1);
         self.enqueue(
             entry,
             id,
@@ -300,6 +303,7 @@ impl<G: Grain> Arena<G> {
             scheduled: false,
             body: None,
             last_call: now,
+            calls: 0,
             wake: Arc::new(Notify::new()),
             timers: HashSet::new(),
             retiring: false,
@@ -496,6 +500,18 @@ impl<G: Grain> Arena<G> {
     /// How many activations exist, parked or running.
     pub(crate) fn activation_count(&self) -> usize {
         lock(&self.inner).entries.len()
+    }
+
+    /// The calls queued for each activation since the last time this ran, by the grain's
+    /// shard hash, and reset them; activations without calls are left out. Calls to an
+    /// activation that has gone since are not counted.
+    pub(crate) fn take_calls(&self) -> Vec<(u64, u64)> {
+        lock(&self.inner)
+            .entries
+            .iter_mut()
+            .filter(|(_, entry)| entry.calls > 0)
+            .map(|(id, entry)| (id.shard_hash(), std::mem::take(&mut entry.calls)))
+            .collect()
     }
 
     /// Deactivate idle activations every quarter of the idle timeout, for as long as the

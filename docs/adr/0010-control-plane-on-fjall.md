@@ -156,3 +156,17 @@ runs out are reassigned through the crash path.
   `raftor_balancing::run` with a 5-second pace, which acts only while the node leads. A
   node that joins a running cluster now receives Shards. Before this, only the crash
   path and graceful leaves moved Shards outside tests.
+- 2026-12-07: Balancing by load (issue #122). Each activation counts the calls queued
+  for it. Every pace the leader asks each active member for them (cluster RPC `Load`,
+  members only), summed per Shard with the calls of its busiest grain, and the asking
+  resets them. It then makes at most one move: split the busiest Shard whose calls,
+  apart from its busiest grain's, exceed 25 000 per pace (one hot grain stays in one
+  half, so it never splits a Shard alone); else, when the most and least loaded nodes
+  differ by more than a fifth of the mean node load, hand off the busiest Shard of the
+  former whose calls are below the difference; else, below 100 calls in the cluster,
+  even out Shard counts as before. Node capacity is not weighed yet: every node counts
+  as equal. A Shard whose calls are mostly one grain's never splits, and no move can
+  spread that grain: only grain placement could (#127). The busiest grain is taken per
+  member and merged by maximum, so around a Handoff its share may read low for one
+  pace. Load is not replicated: a new leader starts from
+  whatever the members counted since they were last asked.

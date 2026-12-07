@@ -27,6 +27,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::time::Duration;
 
 use openraft::BasicNode;
@@ -51,11 +52,13 @@ use openraft::type_config::alias::LogIdOf;
 use openraft::type_config::alias::SnapshotMetaOf;
 use openraft::type_config::alias::SnapshotOf;
 use openraft::type_config::alias::VoteOf;
+use raftor_activation::Host;
 use raftor_control::ControlConfig;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
 use raftor_domain::control::ControlNode;
+use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_transport::read_frame;
 use raftor_transport::security::PeerIdentity;
@@ -90,6 +93,9 @@ pub(crate) enum RpcType {
     /// Ask the node where it serves grain calls, when not on the port asked (membership,
     /// for split ports; members only).
     GrainAddress,
+    /// Ask the node for the load on its shards since it was last asked (balancing, issue
+    /// #122; members only).
+    Load,
 }
 
 impl RpcType {
@@ -103,6 +109,7 @@ impl RpcType {
             Self::Join => 5,
             Self::Drain => 6,
             Self::GrainAddress => 7,
+            Self::Load => 8,
         }
     }
 
@@ -116,6 +123,7 @@ impl RpcType {
             5 => Some(Self::Join),
             6 => Some(Self::Drain),
             7 => Some(Self::GrainAddress),
+            8 => Some(Self::Load),
             _ => None,
         }
     }
@@ -412,6 +420,7 @@ pub(crate) async fn serve_control<C, S>(
     control: Arc<RaftControlNode<C>>,
     peer: ClusterPeer,
     grain_address: Option<String>,
+    host: Option<Weak<Host>>,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -441,6 +450,14 @@ where
                 answer_raft(control.raft(), kind, payload).await?
             }
             RpcType::GrainAddress => postcard::to_allocvec(&grain_address).map_err(invalid_data)?,
+            RpcType::Load => {
+                let calls = host
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map_or_else(Vec::new, |host| host.take_calls());
+                let load = control.current().load_per_shard(calls);
+                postcard::to_allocvec(&load).map_err(invalid_data)?
+            }
         };
         write_frame(&mut stream, &reply).await?;
     }
@@ -580,7 +597,11 @@ where
                 .map_err(io::Error::other)?;
             postcard::to_allocvec(&response)
         }
-        RpcType::ClusterId | RpcType::Join | RpcType::Drain | RpcType::GrainAddress => {
+        RpcType::ClusterId
+        | RpcType::Join
+        | RpcType::Drain
+        | RpcType::GrainAddress
+        | RpcType::Load => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no Raft RPC"),
@@ -611,7 +632,8 @@ async fn answer_membership(
         RpcType::AppendEntries
         | RpcType::Vote
         | RpcType::InstallSnapshot
-        | RpcType::GrainAddress => {
+        | RpcType::GrainAddress
+        | RpcType::Load => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no membership RPC"),
