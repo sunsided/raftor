@@ -270,6 +270,8 @@ fn an_identity_covers_the_hosts_its_certificate_names() {
     assert_eq!(host_of("[::1]:7000"), "::1");
     assert_eq!(host_of("node:7000"), "node");
     assert_eq!(host_of("svc.ns@10.0.0.1:7000"), "svc.ns");
+    assert_eq!(host_of("quic:node:7000"), "node");
+    assert_eq!(host_of("quic:[::1]:7000"), "::1");
     assert_eq!(socket_of("svc.ns@10.0.0.1:7000"), "10.0.0.1:7000");
     assert_eq!(socket_of("node:7000"), "node:7000");
 }

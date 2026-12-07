@@ -13,10 +13,11 @@ use raftor_transport::security::TlsFiles;
 pub struct ServerConfig {
     /// Holds the node id and the Raft log; kept across restarts.
     pub data_dir: PathBuf,
-    /// Where the node listens (`host:port`, or `unix:<path>` for a Unix domain socket on
-    /// Unix), for grain and cluster traffic alike.
+    /// Where the node listens (`host:port`; `unix:<path>` for a Unix domain socket on
+    /// Unix; `quic:host:port` for QUIC with the `quic` feature, under TLS only), for grain
+    /// and cluster traffic alike.
     pub listen: String,
-    /// Where the other nodes reach it (`host:port` or `unix:<path>`). The host part is the
+    /// Where the other nodes reach it (`host:port`, `unix:<path>` or `quic:host:port`). The host part is the
     /// name its TLS certificate must carry (`localhost` for a Unix socket), and the address
     /// lands in the Raft membership.
     pub advertise: String,

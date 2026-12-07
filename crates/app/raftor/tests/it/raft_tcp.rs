@@ -514,3 +514,119 @@ fn membership_entry(control: &Control, node: u64) -> Option<String> {
     let membership = metrics.membership_config.membership();
     membership.get_node(&node).map(|entry| entry.addr.clone())
 }
+
+/// Three nodes on QUIC form a cluster and call grains (issue #103, AC-1). QUIC's own TLS
+/// carries the nodes' certificates, as TCP's does.
+#[cfg(feature = "quic")]
+#[tokio::test(flavor = "multi_thread")]
+async fn three_nodes_run_over_quic() {
+    let (_files, security) = tls();
+    let forming = tokio::time::timeout(Duration::from_secs(60), quic_cluster(&security));
+    let members = forming.await.expect("the cluster formed within a minute");
+
+    let account: AccountRef = members[2].node.get(9);
+    assert_eq!(account.deposit(5).await, Ok(5));
+    let account: AccountRef = members[1].node.get(9);
+    assert_eq!(account.balance().await, Ok(5));
+}
+
+/// Over QUIC too, a peer whose certificate names another host gets no member-only answer
+/// under a member's id (issue #97): the check reads the certificate from QUIC's TLS.
+#[cfg(feature = "quic")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impostor_cannot_speak_for_a_member_over_quic() {
+    let (_files, security, impostor) = tls_with_impostor();
+    let members = quic_cluster(&security).await;
+    let address = &members[0].address;
+    let cluster_id = members[0].control.current().cluster_id().unwrap();
+
+    let mut real = raw_quic(address, &security, 2, cluster_id).await;
+    assert!(answers(&mut real, 7, &()).await, "node 2 got no answer");
+    let mut fake = raw_quic(address, &impostor, 2, cluster_id).await;
+    assert!(
+        !answers(&mut fake, 7, &()).await,
+        "an impostor spoke for node 2"
+    );
+}
+
+/// Nodes 1 to 3 on QUIC ports, formed into one cluster as [`cluster`] does.
+#[cfg(feature = "quic")]
+async fn quic_cluster(security: &Security) -> [Member; 3] {
+    let mut started = Vec::new();
+    for id in 1..=3 {
+        let listener = Listener::bind(&format!("quic:{NAME}:0")).await.unwrap();
+        let port = listener.port().unwrap().unwrap();
+        let address = format!("quic:{NAME}:{port}");
+        started.push(start_at(id, security, listener, address).await);
+    }
+    let Ok(members) = <[Member; 3]>::try_from(started) else {
+        unreachable!("three nodes started")
+    };
+
+    form(members).await
+}
+
+/// A QUIC connection to `address`, `quic:host:port`, protected by `security`, past a
+/// handshake for cluster traffic that claims to be `node` of `cluster`, as [`raw`] opens
+/// one over TCP.
+#[cfg(feature = "quic")]
+async fn raw_quic(address: &str, security: &Security, node: u64, cluster: Uuid) -> Box<dyn Stream> {
+    use raftor_rt::net::quinn;
+
+    let socket = address.strip_prefix("quic:").unwrap();
+    let (host, port) = socket.rsplit_once(':').unwrap();
+    let ip = raftor_rt::resolve(host.to_owned()).await.unwrap()[0];
+    let any: std::net::SocketAddr = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
+        .parse()
+        .unwrap();
+    let (client, _) = security.quic().unwrap();
+    let client = quinn::crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+    let endpoint = quinn::Endpoint::client(any).unwrap();
+    let connection = endpoint
+        .connect_with(
+            quinn::ClientConfig::new(Arc::new(client)),
+            (ip, port.parse().unwrap()).into(),
+            NAME,
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    let (send, receive) = connection.open_bi().await.unwrap();
+    let mut stream: Box<dyn Stream> = Box::new(tokio::io::join(receive, send));
+    let hello = Hello {
+        protocol: PROTOCOL,
+        cluster,
+        node: NodeId(node),
+        kind: TrafficKind::Cluster,
+        grain_types: [Account::TYPE_ID].into(),
+    };
+    raftor_transport::initiate(&mut stream, &hello)
+        .await
+        .unwrap();
+    stream
+}
+
+/// A server refuses a QUIC address under `mesh`, before it binds: QUIC has no plaintext,
+/// and the mode gives the node no certificate for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quic_address_needs_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let vars = std::collections::HashMap::from([
+        ("RAFTOR_DATA_DIR", dir.path().display().to_string()),
+        ("RAFTOR_LISTEN", "quic:127.0.0.1:0".to_owned()),
+        ("RAFTOR_SECURITY", "mesh".to_owned()),
+        ("RAFTOR_BOOTSTRAP_VOTERS", "1".to_owned()),
+    ]);
+    let config = raftor::ServerConfig::from_vars(|name| vars.get(name).cloned()).unwrap();
+
+    let started = raftor::Server::start(&config, raftor::NodeBuilder::grain::<Account>).await;
+    assert!(
+        matches!(
+            started,
+            Err(raftor::ServerError::Security(
+                raftor_transport::security::SecurityError::QuicNeedsTls
+            ))
+        ),
+        "a QUIC address ran under mesh"
+    );
+}

@@ -3,6 +3,10 @@
 //!
 //! Simulations do not use it: turmoil brings its own sockets.
 
+/// QUIC, with quinn's own UDP sockets and timers on tokio. Only app crates use it, which
+/// `tests/tiers.rs` checks; simulations cannot drive it (ADR 0012).
+#[cfg(feature = "quic")]
+pub use quinn;
 /// A listening TCP socket. Only app crates use it, which `tests/tiers.rs` checks.
 pub use tokio::net::TcpListener;
 /// A connected TCP socket. Only app crates use it, which `tests/tiers.rs` checks.
