@@ -3,10 +3,11 @@
 //! While its node leads, [`run`] asks for the load on each shard every `pace` and makes
 //! at most one move ([`next_move`]):
 //!
-//! 1. **Split** the busiest shard whose calls exceed [`Thresholds::split_above`] and that
-//!    more than one grain called, in place (ADR 0003); a later move takes one half away.
+//! 1. **Split** the busiest shard whose calls exceed [`Thresholds::split_above`] even
+//!    without its busiest grain, in place (ADR 0003); a later move takes one half away. One
+//!    hot grain stays in one half, so the calls of the busiest grain alone never split.
 //! 2. **Move by load**: when the most and the least loaded active nodes differ by more
-//!    than [`Thresholds::tolerance_percent`] of the cluster's calls, hand the busiest
+//!    than [`Thresholds::tolerance_percent`] of the mean node load, hand the busiest
 //!    shard whose calls are below that difference from the one to the other, which
 //!    narrows the gap.
 //! 3. **Move by count** while the cluster is idle, below [`Thresholds::idle_below`] calls:
@@ -50,19 +51,19 @@ pub enum Move {
 /// When [`next_move`] acts; loads are calls over one `pace` of [`run`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
-    /// A shard with more calls than this is split.
+    /// A shard with more calls than this, apart from its busiest grain's, is split.
     pub split_above: u64,
     /// Below this many calls in the whole cluster, shard counts are balanced instead of
     /// loads.
     pub idle_below: u64,
-    /// The difference between the most and the least loaded node, in percent of the
-    /// cluster's calls, above which a shard moves.
+    /// The difference between the most and the least loaded node, in percent of the mean
+    /// node load, above which a shard moves.
     pub tolerance_percent: u64,
 }
 
 impl Default for Thresholds {
     /// For a pace of 5 s: split above 5 000 calls per second, idle below 20, move when
-    /// the loads differ by more than a fifth of the cluster's.
+    /// the loads differ by more than a fifth of the mean.
     fn default() -> Self {
         Self {
             split_above: 25_000,
@@ -160,12 +161,12 @@ fn owned(state: &ControlState) -> Option<BTreeMap<NodeId, Vec<u64>>> {
     Some(owned)
 }
 
-/// The busiest shard with more calls than `split_above`, more than one grain called and a
-/// range that can split.
+/// The busiest shard with more calls than `split_above` apart from its busiest grain's,
+/// and a range that can split.
 fn busy_shard(state: &ControlState, loads: &BTreeMap<u64, Load>, split_above: u64) -> Option<u64> {
     loads
         .iter()
-        .filter(|(_, load)| load.calls > split_above && load.grains > 1)
+        .filter(|(_, load)| load.calls.saturating_sub(load.hottest) > split_above)
         .filter(|&(&first, _)| {
             state
                 .shard(first)
@@ -196,8 +197,8 @@ fn by_count(owned: &BTreeMap<NodeId, Vec<u64>>) -> Option<Move> {
 }
 
 /// A move from the most to the least loaded node, when their calls differ by more than
-/// `tolerance_percent` of `total`: of the busiest shard whose calls are below the
-/// difference, so that the move narrows it.
+/// `tolerance_percent` of the mean node load, `total` over the nodes: of the busiest shard
+/// whose calls are below the difference, so that the move narrows it.
 fn by_load(
     owned: &BTreeMap<NodeId, Vec<u64>>,
     calls: impl Fn(u64) -> u64,
@@ -216,7 +217,8 @@ fn by_load(
         .iter()
         .min_by_key(|&(node, shards)| (load_of(shards), *node))?;
     let gap = load_of(busiest).saturating_sub(load_of(idle));
-    if gap.saturating_mul(100) <= total.saturating_mul(tolerance_percent) {
+    let nodes = u64::try_from(owned.len()).unwrap_or(u64::MAX);
+    if gap.saturating_mul(nodes).saturating_mul(100) <= total.saturating_mul(tolerance_percent) {
         return None;
     }
 
@@ -370,11 +372,11 @@ mod tests {
             .collect()
     }
 
-    /// `calls` calls on each of `shards`, from several grains.
+    /// `calls` calls on each of `shards`, spread over many grains.
     fn busy(shards: &[u64], calls: u64) -> BTreeMap<u64, Load> {
         shards
             .iter()
-            .map(|&shard| (shard, Load { calls, grains: 2 }))
+            .map(|&shard| (shard, Load { calls, hottest: 1 }))
             .collect()
     }
 
@@ -391,14 +393,16 @@ mod tests {
         let upper = log.state.shard(hot).unwrap().last.wrapping_add(1);
 
         let halves = busy(&[hot, upper], 900);
-        let step = log.next(&halves).unwrap();
-        assert!(
-            matches!(step, Move::Handoff { shard, to } if [hot, upper].contains(&shard) && to != NodeId(1)),
-            "{step:?}"
-        );
+        while let Some(step) = log.next(&halves) {
+            assert!(matches!(step, Move::Handoff { .. }), "{step:?}");
+            log.step(step);
+        }
+        let owner = |first| log.state.shard(first).unwrap().owner;
+        assert_ne!(owner(hot), owner(upper), "the halves share a node");
     }
 
-    /// A shard whose calls all go to one grain does not split.
+    /// A shard whose calls nearly all go to one grain does not split, even with a second
+    /// grain called.
     #[test]
     fn one_hot_grain_does_not_split() {
         let mut log = founded(&[2]);
@@ -407,12 +411,29 @@ mod tests {
         let loads = BTreeMap::from([(
             hot,
             Load {
-                calls: 5_000,
-                grains: 1,
+                calls: 5_001,
+                hottest: 5_000,
             },
         )]);
 
         assert!(!matches!(log.next(&loads), Some(Move::Split { .. })));
+    }
+
+    /// A node that joins a large cluster under even load receives shards: the tolerance
+    /// follows the mean node load, not the cluster's.
+    #[test]
+    fn a_new_node_gets_load_in_a_large_cluster() {
+        let mut log = founded(&[2, 3, 4, 5]);
+        log.settle();
+        log.apply(Command::Join { node: NodeId(6) });
+        let all: Vec<u64> = log.state.shards().map(|shard| shard.first).collect();
+        let loads = busy(&all, 10);
+
+        assert!(
+            matches!(log.next(&loads), Some(Move::Handoff { to: NodeId(6), .. })),
+            "{:?}",
+            log.next(&loads)
+        );
     }
 
     /// With balanced counts but skewed load, shards move from the busy node until the
@@ -438,7 +459,7 @@ mod tests {
         }
 
         let total = load_of(&log, 1) + load_of(&log, 2);
-        assert!(gap * 100 <= total * 20, "{gap} of {total}");
+        assert!(gap * 2 * 100 <= total * 20, "{gap} of {total}");
         assert!(load_of(&log, 2) > 0);
     }
 

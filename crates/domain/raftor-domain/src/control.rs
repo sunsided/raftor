@@ -66,18 +66,19 @@ pub trait ShardLoads: Send + Sync {
 pub struct Load {
     /// The calls its activations admitted.
     pub calls: u64,
-    /// How many of its grains were called; a shard whose calls all go to one grain gains
-    /// nothing from a split.
-    pub grains: u64,
+    /// The calls of its busiest grain. Splitting cannot spread those: one grain stays in
+    /// one half.
+    pub hottest: u64,
 }
 
 impl Load {
-    /// The sum of `self` and `other`, saturating.
+    /// The load of `self` and `other` together, as two members report one shard during a
+    /// Handoff: calls summed, saturating, and the busier hottest grain.
     #[must_use]
     pub fn plus(self, other: Self) -> Self {
         Self {
             calls: self.calls.saturating_add(other.calls),
-            grains: self.grains.saturating_add(other.grains),
+            hottest: self.hottest.max(other.hottest),
         }
     }
 }
@@ -235,7 +236,10 @@ impl ControlState {
         for (hash, calls) in calls {
             if let Some(shard) = self.shard_of_hash(hash) {
                 let load = per_shard.entry(shard.first).or_default();
-                *load = load.plus(Load { calls, grains: 1 });
+                *load = load.plus(Load {
+                    calls,
+                    hottest: calls,
+                });
             }
         }
 

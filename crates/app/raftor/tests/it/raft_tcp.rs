@@ -301,8 +301,8 @@ async fn members_report_the_load_on_their_shards() {
     // Node 2 owns nothing: every load is node 1's, read over the network.
     let loads = second.network.shard_loads().await;
     let calls: u64 = loads.values().map(|load| load.calls).sum();
-    let grains: u64 = loads.values().map(|load| load.grains).sum();
-    assert_eq!((calls, grains), (15, 5), "{loads:?}");
+    let hottest = loads.values().map(|load| load.hottest).max();
+    assert_eq!((calls, hottest), (15, Some(5)), "{loads:?}");
     let state = first.control.current();
     assert!(
         loads

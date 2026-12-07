@@ -158,10 +158,12 @@ runs out are reassigned through the crash path.
   path and graceful leaves moved Shards outside tests.
 - 2026-12-07: Balancing by load (issue #122). Each activation counts the calls it
   admits. Every pace the leader asks each active member for them (cluster RPC `Load`,
-  members only), summed per Shard as calls and grains called, and the asking resets
-  them. It then makes at most one move: split the busiest Shard above 25 000 calls per
-  pace if more than one grain was called; else, when the most and least loaded nodes
-  differ by more than a fifth of the cluster's calls, hand off the busiest Shard of the
+  members only), summed per Shard with the calls of its busiest grain, and the asking
+  resets them. It then makes at most one move: split the busiest Shard whose calls,
+  apart from its busiest grain's, exceed 25 000 per pace (one hot grain stays in one
+  half, so it never splits a Shard alone); else, when the most and least loaded nodes
+  differ by more than a fifth of the mean node load, hand off the busiest Shard of the
   former whose calls are below the difference; else, below 100 calls in the cluster,
-  even out Shard counts as before. Load is not replicated: a new leader starts from
+  even out Shard counts as before. Node capacity is not weighed yet: every node counts
+  as equal. Load is not replicated: a new leader starts from
   whatever the members counted since they were last asked.
