@@ -59,8 +59,7 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     after a crash. Every event that loses it gives the shard a new Epoch, which voids
     every grant made under the old one: a Handoff, a crash reassignment, and a restart
     of the owner. At every start the owner commits `Command::Renew` with a random
-    incarnation, which gives each of its shards a new Epoch, except shards being handed
-    off: no grant holds while a shard moves, and its Handoff ends with a new Epoch. It places nothing until
+    incarnation, which gives each of its shards a new Epoch. It places nothing until
     the control state lists that incarnation.
   - **Wait.** A node that has not yet applied a new Epoch may still run the grain under
     its old grant. So the owner places a grain only once the lease plus its drift
@@ -80,3 +79,6 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     host the grain takes two hops: to the owner, then to the host.
   - **Split.** Unlike activations on their owner (2026-12-04), a split retires placed
     activations: their grants carry the parent's Epoch. The next call places them again.
+- 2026-12-07: Correction to the placement amendment above. `Command::Renew` skips a shard
+  that is being handed off. No grant holds for a shard while it moves, and its Handoff
+  ends with a new Epoch, so it needs no renewal.

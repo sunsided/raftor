@@ -19,7 +19,8 @@
 //! table change), not at the next call.
 //!
 //! Grants and directory entries that a new Epoch voided are dropped at the next table
-//! change. shortcut: valid ones stay for as long as their Epoch, also after the activation
+//! change, and so are the sightings of shards this node no longer owns. shortcut: valid
+//! ones stay for as long as their Epoch, also after the activation
 //! deactivated, so both grow with the grains placed per shard Epoch. Removing them on
 //! deactivation needs the host to tell the owner (issue #141).
 //!
@@ -274,6 +275,11 @@ impl Placements {
             }
         }
 
+        book.seen.retain(|first, _| {
+            state
+                .shard(*first)
+                .is_some_and(|shard| shard.owner == local)
+        });
         // A host active again starts a fresh wait when it next goes.
         book.gone
             .retain(|node, _| state.status(*node) != Some(Status::Active));
