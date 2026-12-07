@@ -84,3 +84,13 @@ impl Metrics {
             .record(elapsed.as_secs_f64() * 1_000.0, &self.attributes);
     }
 }
+
+/// The node's histogram of how late its runtime ran a periodic tick, in milliseconds: the
+/// largest is the longest the node was paused (issue #162).
+pub(crate) fn tick_delays() -> Histogram<f64> {
+    global::meter(METER)
+        .f64_histogram("raftor.runtime.tick_delay")
+        .with_unit("ms")
+        .with_description("How late the runtime ran a periodic tick")
+        .build()
+}

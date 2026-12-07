@@ -190,3 +190,24 @@ fn a_lone_node_keeps_its_lease() {
         assert!(!lost, "seed {seed}: the lone node lost its lease");
     }
 }
+
+/// A node told it was paused drops its lease at once, though its last contact is recent,
+/// and holds it again with the leader's next heartbeat (issue #162).
+#[test]
+fn an_interrupted_node_waits_for_the_next_contact() {
+    for seed in SEEDS {
+        let mut formation = formed(seed);
+        let leader = leader(&formation.shared.lock().unwrap())
+            .unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        let victim = HOSTS.into_iter().find(|host| *host != leader).unwrap();
+        let pause = formation.shared.lock().unwrap().pauses[victim].clone();
+
+        pause.send_modify(|count| *count += 1);
+        let dropped =
+            formation.run_until(Duration::from_millis(50), |members| !holds(members, victim));
+        assert!(dropped, "seed {seed}: the host did not see the loss");
+
+        let back = formation.run_until(Duration::from_secs(1), |members| holds(members, victim));
+        assert!(back, "seed {seed}: {victim} did not regain its lease");
+    }
+}

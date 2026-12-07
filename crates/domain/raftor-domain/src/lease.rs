@@ -13,4 +13,10 @@ pub trait Lease: Send + Sync {
 
     /// Wait until [`Lease::held`] returns `held`; returns at once if it already does.
     fn until(&self, held: bool) -> BoxFuture<'_, ()>;
+
+    /// Note that this node was paused: its clock ran on while it did not run, so the
+    /// contacts it saw before may be older than they look (issue #162). The lease is lost
+    /// until a contact after this call, and [`Lease::until`] wakes for it. Does nothing by
+    /// default.
+    fn interrupted(&self) {}
 }

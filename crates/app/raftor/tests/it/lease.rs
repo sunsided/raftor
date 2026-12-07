@@ -36,6 +36,11 @@ impl Lease for Switch {
                 .expect("the switch outlives its waiters");
         })
     }
+
+    /// Lost until the test holds it again, as `RaftLease` is until the next contact.
+    fn interrupted(&self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// A node with the account grain under a lease that starts `held`.
@@ -137,4 +142,23 @@ async fn timers_survive_a_short_loss() {
     let before = ticker.ticks().await.unwrap();
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     assert!(ticker.ticks().await.unwrap() > before, "the timer stopped");
+}
+
+/// A node frozen for longer than the watchdog allows finds out when it runs again, drops its
+/// lease and refuses calls; a shorter delay costs nothing (issue #162). Jumping the paused
+/// clock stands in for the freeze: no task runs while it jumps.
+#[tokio::test(start_paused = true)]
+async fn a_paused_node_drops_its_lease() {
+    let (node, lease) = leased(true);
+    let account: AccountRef = node.get(1);
+    assert_eq!(account.deposit(5).await, Ok(5));
+
+    tokio::time::advance(Duration::from_millis(800)).await;
+    settle().await;
+    assert!(*lease.0.borrow(), "a short delay kept the lease");
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    settle().await;
+    assert!(!*lease.0.borrow(), "the pause dropped the lease");
+    assert_eq!(account.balance().await, Err(CallError::Unavailable));
 }

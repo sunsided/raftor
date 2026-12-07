@@ -87,3 +87,20 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   never records a quorum acknowledgement for it. Before this, a single-node server lost
   its Lease `L` after it was elected and fenced every grain. Its contacts still count only
   once it has applied their commit index.
+- 2026-12-07: A node that finds itself paused drops its Lease (issue #162). `D` is
+  assumed, not measured; a frozen VM, a stalled runtime or a clock jump longer than it
+  would let a node serve after the cluster moved its shards. The Host ticks every 100 ms
+  on its runtime. When a tick runs more than 1 s late, half of `D`, it calls
+  `Lease::interrupted`. `RaftLease` then forgets every contact up to that moment and is
+  lost until a contact after it, which the next heartbeat brings. Each tick's delay is
+  recorded in the histogram `raftor.runtime.tick_delay`; its maximum is the longest
+  pause seen. `DEAD_AFTER` and reassignment are unchanged.
+  - This narrows the window; it does not close it. Turns that run between the resume and
+    the watchdog's first late tick escape it, and so does a send between a Lease check and
+    the pause.
+  - A heartbeat the node received before the pause but handles after the trip counts as a
+    contact after it.
+  - A pause that also stops the monotonic clock is not seen. Comparing the monotonic clock
+    with the wall clock would catch it, and is left for later.
+  - A loaded runtime that runs a tick more than 1 s late also drops the Lease, until the
+    next heartbeat.
