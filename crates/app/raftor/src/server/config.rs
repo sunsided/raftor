@@ -162,8 +162,8 @@ impl ServerConfig {
             bootstrap,
             ephemeral,
             security: security_settings(&var)?,
-            admin_listen: var("RAFTOR_ADMIN_LISTEN"),
-            gateway_listen: var("RAFTOR_GATEWAY_LISTEN"),
+            admin_listen: tcp_address(&var, "RAFTOR_ADMIN_LISTEN")?,
+            gateway_listen: tcp_address(&var, "RAFTOR_GATEWAY_LISTEN")?,
         })
     }
 
@@ -232,6 +232,26 @@ fn node_address(name: &'static str, value: &str) -> Result<String, ConfigError> 
         name,
         reason: error.to_string(),
     })
+}
+
+/// The TCP address in the variable `name`, `host:port` or a multiaddr, if set; the admin
+/// endpoint and the gateway listen on TCP only (issue #196).
+fn tcp_address(
+    var: impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(value) = var(name) else {
+        return Ok(None);
+    };
+    let address = node_address(name, &value)?;
+    if address.starts_with("unix:") || address.starts_with("quic:") || address.contains('@') {
+        return Err(ConfigError::Invalid {
+            name,
+            reason: format!("{value} is no TCP address"),
+        });
+    }
+
+    Ok(Some(address))
 }
 
 /// The name and port in `discovery`, `name:port`, if set.
@@ -467,6 +487,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The admin endpoint and the gateway take a TCP multiaddr, and nothing else.
+    #[test]
+    fn listeners_take_tcp_multiaddrs() {
+        let vars = [
+            BASE[0],
+            BASE[1],
+            ("RAFTOR_ADMIN_LISTEN", "/ip4/127.0.0.1/tcp/9100"),
+            ("RAFTOR_GATEWAY_LISTEN", "0.0.0.0:9200"),
+        ];
+        let c = config(&vars).unwrap();
+        assert_eq!(c.admin_listen.as_deref(), Some("127.0.0.1:9100"));
+        assert_eq!(c.gateway_listen.as_deref(), Some("0.0.0.0:9200"));
+
+        for bad in [
+            "/ip4/127.0.0.1/udp/9100/quic-v1",
+            "/unix/%2Frun%2Fa.sock",
+            "/ip4/127.0.0.1/tcp/9100/tls/sni/a",
+            "/dns/a",
+        ] {
+            let vars = [BASE[0], BASE[1], ("RAFTOR_GATEWAY_LISTEN", bad)];
+            assert!(
+                matches!(
+                    config(&vars),
+                    Err(ConfigError::Invalid {
+                        name: "RAFTOR_GATEWAY_LISTEN",
+                        ..
+                    })
+                ),
+                "{bad} was accepted"
+            );
+        }
     }
 
     /// Node addresses may be multiaddrs, and read as the plain addresses they name.

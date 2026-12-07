@@ -323,7 +323,9 @@ async fn a_server_serves_its_gateway() {
         .unwrap();
     let gateway = server.gateway_address().expect("a gateway listens");
 
-    let client = Client::builder(vec![gateway.to_string()], ClientSecurity::Plain)
+    // As a multiaddr (issue #196).
+    let multiaddr = format!("/ip4/{}/tcp/{}", gateway.ip(), gateway.port());
+    let client = Client::builder(vec![multiaddr], ClientSecurity::Plain)
         .grain::<Account>()
         .build();
     let account: AccountRef = client.get("alice");
