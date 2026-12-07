@@ -36,6 +36,8 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
+use raftor_membership::Discovery;
+use raftor_membership::DnsDiscovery;
 use raftor_membership::Startup;
 use raftor_membership::StaticDiscovery;
 use raftor_raft_store::FjallLogStore;
@@ -269,10 +271,13 @@ impl Server {
             addr: config.membership_address().to_owned(),
             bootstrap: config.bootstrap,
         };
-        let discovery = StaticDiscovery::new(config.seeds.clone());
+        let discovery: Box<dyn Discovery> = match &config.discovery_dns {
+            Some((host, port)) => Box::new(DnsDiscovery::new(host.clone(), *port).named()),
+            None => Box::new(StaticDiscovery::new(config.seeds.clone())),
+        };
         raftor_membership::join_or_bootstrap(
             &startup,
-            &discovery,
+            &*discovery,
             &self.network,
             &*self.control,
             &*self.runtime,

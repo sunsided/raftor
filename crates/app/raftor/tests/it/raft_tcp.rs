@@ -7,6 +7,8 @@
 //! `cfg(test)` module, so helpers may unwrap.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
@@ -35,7 +37,10 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_membership::Discovery;
+use raftor_membership::DnsDiscovery;
 use raftor_membership::PeerClient as _;
+use raftor_membership::Resolver;
 use raftor_membership::Startup;
 use raftor_membership::StaticDiscovery;
 use raftor_membership::join_or_bootstrap;
@@ -163,17 +168,21 @@ async fn start_at(id: u64, security: &Security, listener: Listener, address: Str
 
 /// Make `member` a member: node 1 founds the cluster, the others join through `seed`.
 async fn join(member: &Member, seed: &str) {
+    join_with(member, &StaticDiscovery::new(vec![seed.to_owned()])).await;
+}
+
+/// Make `member` a member, as [`join`] does, through the peers `discovery` finds.
+async fn join_with(member: &Member, discovery: &dyn Discovery) {
     let bootstrap = (member.control.id() == NodeId(1)).then_some(Settings { voters: 3 });
     let startup = Startup {
         node: member.control.id(),
         addr: member.address.clone(),
         bootstrap,
     };
-    let discovery = StaticDiscovery::new(vec![seed.to_owned()]);
     let runtime = TokioRuntime::new();
     let joining = join_or_bootstrap(
         &startup,
-        &discovery,
+        discovery,
         &member.network,
         &*member.control,
         &runtime,
@@ -302,6 +311,32 @@ async fn three_nodes_run_over_unix_sockets() {
         [1, 0, 0],
         "node 1 owns every shard after the bootstrap"
     );
+}
+
+/// Nodes find each other through DNS discovery that resolves the cluster's name to an
+/// IP, as a headless service does (issue #104, ADR 0009). The founder finds only itself,
+/// which reports no cluster yet, and founds one. The next node dials the IP, checks the
+/// peer's certificate against the name, and joins; its membership entry keeps its own
+/// name, not an IP.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_find_each_other_through_named_dns_discovery() {
+    let (_files, security) = tls();
+    let first = start(1, &security).await;
+    let second = start(2, &security).await;
+    let port = first.address.rsplit_once(':').unwrap().1.parse().unwrap();
+    let resolver: Resolver =
+        Arc::new(|_name| Box::pin(async { Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) }));
+    let discovery = DnsDiscovery::with_resolver(NAME, port, resolver).named();
+
+    let founding = tokio::time::timeout(Duration::from_secs(30), join_with(&first, &discovery));
+    founding
+        .await
+        .expect("the founder found only itself and founded");
+    let joining = tokio::time::timeout(Duration::from_secs(30), join_with(&second, &discovery));
+    joining.await.expect("the node joined through the IP");
+
+    let entry = membership_entry(&first.control, 2);
+    assert_eq!(entry.as_deref(), Some(second.address.as_str()));
 }
 
 /// A node outside the cluster learns the Cluster Id, but its vote request is refused: a

@@ -17,6 +17,7 @@ use raftor_transport::TrafficKind;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
 use raftor_transport::security::host_of;
+use raftor_transport::security::socket_of;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
@@ -57,7 +58,7 @@ impl Shared {
             .get()
             .ok_or_else(|| refused("this node is not built"))?;
 
-        let stream = super::socket::connect(address).await?;
+        let stream = super::socket::connect(socket_of(address)).await?;
         let mut stream = self.security.connect(stream, host_of(address)).await?;
         let theirs = raftor_transport::initiate(&mut stream, &local.hello(kind))
             .await

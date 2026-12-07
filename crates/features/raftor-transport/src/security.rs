@@ -242,12 +242,25 @@ impl PeerIdentity {
 /// host (ADR 0009).
 pub const UNIX_SOCKET_HOST: &str = "localhost";
 
+/// Where to connect for `address`: `host:port` itself, or the part after `name@`.
+#[must_use]
+pub fn socket_of(address: &str) -> &str {
+    address
+        .split_once('@')
+        .map_or(address, |(_, socket)| socket)
+}
+
 /// The host part of `address`, `host:port` or `[v6]:port`; [`UNIX_SOCKET_HOST`] for a
-/// Unix socket address, `unix:<path>`.
+/// Unix socket address, `unix:<path>`; `name` for `name@host:port`, a peer reached at
+/// `host:port` whose certificate must name `name` (ADR 0009).
 #[must_use]
 pub fn host_of(address: &str) -> &str {
     if address.starts_with("unix:") {
         return UNIX_SOCKET_HOST;
+    }
+
+    if let Some((name, _)) = address.split_once('@') {
+        return name;
     }
 
     let host = address

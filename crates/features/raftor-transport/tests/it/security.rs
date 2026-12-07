@@ -27,6 +27,7 @@ use raftor_transport::security::Settings;
 use raftor_transport::security::TlsFiles;
 use raftor_transport::security::host_of;
 use raftor_transport::security::resolve;
+use raftor_transport::security::socket_of;
 use raftor_transport::serve;
 use rcgen::BasicConstraints;
 use rcgen::CertificateParams;
@@ -268,4 +269,7 @@ fn an_identity_covers_the_hosts_its_certificate_names() {
     assert!(PeerIdentity::Unproven.covers("anything:1"));
     assert_eq!(host_of("[::1]:7000"), "::1");
     assert_eq!(host_of("node:7000"), "node");
+    assert_eq!(host_of("svc.ns@10.0.0.1:7000"), "svc.ns");
+    assert_eq!(socket_of("svc.ns@10.0.0.1:7000"), "10.0.0.1:7000");
+    assert_eq!(socket_of("node:7000"), "node:7000");
 }

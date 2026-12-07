@@ -185,3 +185,16 @@ reject mismatches.
     gone (a connect is refused); it refuses a live socket, a socket it may not connect to,
     and a path that is not a socket. Dropping the listener removes the file, unless the
     process exits first; the next bind replaces a file that a gone listener left.
+- 2026-12-07: TLS names for discovered peers (issue #104).
+  - DNS discovery resolves a name, such as a Kubernetes headless service, to IPs. A bare
+    IP names no certificate a node would get, so the server's discovery lists each peer
+    as `<name>@<ip>:<port>`: the node connects to the IP and checks the certificate
+    against the name it resolved. Every node's certificate must then carry that service
+    name as an extra SAN, beside its own name.
+  - Only discovered seeds use this form. Membership entries and advertised addresses
+    stay each node's own DNS name, so the #97 check after the join is unchanged. The
+    form is accepted wherever an address is dialed, so a static seed may use it too.
+  - The trade-off: during the join, any holder of a certificate with the service name may
+    answer for any discovered IP, and could point the node at a cluster of its choosing.
+    Only the cluster's CA issues such certificates, so this widens trust among its
+    holders, not beyond the CA. The joined node's own entry is still its advertised name.
