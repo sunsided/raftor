@@ -66,7 +66,8 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
   node's shards earlier than that. The simulation checks that a partitioned follower and
   a partitioned leader keep the lease for at least `L / 2` and lose it within `L` more.
 - 2026-12-07: `Server` installs the Lease (issue #135). Before this, only the simulation
-  built a `RaftLease`, and a server node kept serving while it was cut off. The period
-  `L` is 3 s, above the longest election timeout (2 s), with 2 s left for drift and
-  pauses before `DEAD_AFTER` (5 s). Compile-time assertions keep the constants in that
-  order.
+  built a `RaftLease`, and a server node kept serving while it was cut off. The server
+  replaces the defaults above (`L` = 2 s, `D` = 3 s): its longest election timeout is
+  2 s, so its `L` is 3 s, which leaves `D` = 2 s. `L + D` equals `DEAD_AFTER` (5 s)
+  exactly, with no slack beyond `D`. Compile-time assertions keep `L` above the
+  election timeout and `L + D` at most `DEAD_AFTER`.

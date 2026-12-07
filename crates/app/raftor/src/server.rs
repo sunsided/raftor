@@ -78,9 +78,9 @@ const ELECTION_MAX_MS: u64 = 2_000;
 
 /// The node Lease period `L` (ADR 0004): a node that has not heard from the leader for this
 /// long, or a leader without a quorum's acknowledgement, stops serving. Above the longest
-/// election timeout, so a leader change does not expire leases, and with
-/// [`LEASE_DRIFT`] at most `raftor_membership::DEAD_AFTER`, so a node is declared dead,
-/// and its Shards reassigned, only once it has stopped serving.
+/// election timeout, so a leader change does not expire leases. Its sum with
+/// [`LEASE_DRIFT`] is at most `raftor_membership::DEAD_AFTER` (now exactly equal), so a
+/// node is declared dead, and its Shards reassigned, only once it has stopped serving.
 const LEASE: Duration = Duration::from_secs(3);
 
 /// The clock drift and process pause that [`LEASE`] leaves room for before the leader
