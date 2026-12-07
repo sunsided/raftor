@@ -37,7 +37,7 @@ impl Epoch {
 /// The version of a stored record: the epoch that wrote it and a counter.
 ///
 /// `version` increases by one with every write to the record, regardless of epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Etag {
     /// The epoch of the writer that produced this version.
     pub epoch: Epoch,
