@@ -85,6 +85,9 @@ pub struct Settings {
     pub mode: Option<Mode>,
     /// The files for [`Mode::Tls`].
     pub tls: Option<TlsFiles>,
+    /// The CA that signs the certificates of clients, which call through a gateway
+    /// (issue #125); needed for a gateway under [`Mode::Tls`].
+    pub client_ca: Option<PathBuf>,
 }
 
 /// Why the settings cannot run.
@@ -104,6 +107,10 @@ pub enum SecurityError {
     /// A QUIC address under `mesh` or `insecure_dev`: QUIC has no plaintext, and Raftor
     /// does not run it with keys it was not given (issue #103).
     QuicNeedsTls,
+    /// A gateway under [`Mode::Tls`] without the client CA.
+    ClientCaMissing,
+    /// A gateway under [`Mode::Mesh`], whose clients nothing would tell from members.
+    GatewayUnderMesh,
 }
 
 impl fmt::Display for SecurityError {
@@ -127,6 +134,13 @@ impl fmt::Display for SecurityError {
             Self::QuicNeedsTls => f.write_str(
                 "QUIC addresses need security mode tls: QUIC always encrypts, with the \
                  node's certificate",
+            ),
+            Self::ClientCaMissing => {
+                f.write_str("a gateway under security mode tls needs the client CA")
+            }
+            Self::GatewayUnderMesh => f.write_str(
+                "a gateway cannot run under security mode mesh: nothing would tell its \
+                 clients from members",
             ),
         }
     }
@@ -152,6 +166,31 @@ pub fn resolve(settings: &Settings, nodes: usize) -> Result<Security, SecurityEr
         }
         Mode::InsecureDev if nodes > 1 => Err(SecurityError::InsecureCluster { nodes }),
         Mode::Mesh | Mode::InsecureDev => Ok(Security::Plain),
+    }
+}
+
+/// Check `settings` for a gateway and load what it needs (issue #125).
+///
+/// # Errors
+///
+/// [`SecurityError::TlsFilesMissing`] or [`SecurityError::ClientCaMissing`] when TLS, the
+/// default, lacks a file; [`SecurityError::GatewayUnderMesh`] under `mesh`;
+/// [`SecurityError::Tls`] when the files cannot be loaded or the client CA signs members.
+pub fn resolve_gateway(settings: &Settings) -> Result<GatewaySecurity, SecurityError> {
+    match settings.mode.unwrap_or_default() {
+        Mode::Tls => {
+            let files = settings
+                .tls
+                .as_ref()
+                .ok_or(SecurityError::TlsFilesMissing)?;
+            let client_ca = settings
+                .client_ca
+                .as_ref()
+                .ok_or(SecurityError::ClientCaMissing)?;
+            GatewaySecurity::load(files, client_ca)
+        }
+        Mode::Mesh => Err(SecurityError::GatewayUnderMesh),
+        Mode::InsecureDev => Ok(GatewaySecurity::Plain),
     }
 }
 
@@ -347,6 +386,118 @@ impl Tls {
             quic_client: Arc::new(quic_client),
             quic_server: Arc::new(quic_server),
         })
+    }
+}
+
+/// How a gateway protects the connections of clients (issue #125): mutual TLS that trusts
+/// only the client CA, so a member's certificate cannot open a client connection; or
+/// nothing, under `insecure_dev`.
+#[derive(Clone)]
+pub enum GatewaySecurity {
+    /// Mutual TLS with clients.
+    Tls(TlsAcceptor),
+    /// No protection by Raftor.
+    Plain,
+}
+
+impl GatewaySecurity {
+    /// The gateway side for a node with `files`, which presents its own certificate and
+    /// accepts clients whose certificate the CA in `client_ca` signed. The client CA must
+    /// not be the members' CA: the node's own certificate must fail the client check, or
+    /// any member could call as a client, and any client be taken for a member.
+    ///
+    /// # Errors
+    ///
+    /// [`SecurityError::Tls`] when a file cannot be read or parsed, rustls refuses it, or
+    /// the client CA accepts the node's own certificate.
+    pub fn load(files: &TlsFiles, client_ca: &Path) -> Result<Self, SecurityError> {
+        let provider = Arc::new(ring_provider());
+        let clients = Arc::new(roots(client_ca)?);
+        let chain = certificates(&files.cert)?;
+        let key =
+            PrivateKeyDer::from_pem_file(&files.key).map_err(|error| tls(&files.key, error))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(clients, provider.clone())
+            .build()
+            .map_err(|error| SecurityError::Tls(error.to_string()))?;
+        if signed_by_ca(verifier.as_ref(), &chain, files).is_ok() {
+            return Err(SecurityError::Tls(format!(
+                "{} also signs member certificates: clients need a CA of their own",
+                client_ca.display()
+            )));
+        }
+
+        let server = server_config(&provider, verifier, chain, key)?;
+        Ok(Self::Tls(TlsAcceptor::from(Arc::new(server))))
+    }
+
+    /// Protect an incoming client `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the TLS handshake fails, such as when the client presents no certificate
+    /// or one the client CA did not sign.
+    pub async fn accept<S: Stream + 'static>(&self, stream: S) -> io::Result<Box<dyn Stream>> {
+        match self {
+            Self::Plain => Ok(Box::new(stream)),
+            Self::Tls(acceptor) => Ok(Box::new(acceptor.accept(stream).await?)),
+        }
+    }
+}
+
+/// How a client protects its connections to gateways (issue #125): mutual TLS, trusting
+/// the cluster's CA for the gateways and presenting a certificate of the client CA; or
+/// nothing, for a gateway under `insecure_dev`.
+#[derive(Clone)]
+pub enum ClientSecurity {
+    /// Mutual TLS with gateways.
+    Tls(TlsConnector),
+    /// No protection by Raftor.
+    Plain,
+}
+
+impl ClientSecurity {
+    /// The client side with `files`: `ca` is the cluster's CA, which signed the gateways'
+    /// certificates, and `cert` and `key` the client's own, which the client CA signed.
+    ///
+    /// # Errors
+    ///
+    /// [`SecurityError::Tls`] when a file cannot be read or parsed, or rustls refuses it.
+    pub fn load(files: &TlsFiles) -> Result<Self, SecurityError> {
+        let provider = Arc::new(ring_provider());
+        let roots = Arc::new(roots(&files.ca)?);
+        let chain = certificates(&files.cert)?;
+        let key =
+            PrivateKeyDer::from_pem_file(&files.key).map_err(|error| tls(&files.key, error))?;
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| SecurityError::Tls(error.to_string()))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .map_err(|error| SecurityError::Tls(error.to_string()))?;
+
+        Ok(Self::Tls(TlsConnector::from(Arc::new(client))))
+    }
+
+    /// Protect an outgoing `stream` to the gateway named `server`, which its certificate
+    /// must name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `server` is no valid name or the TLS handshake fails, such as when the
+    /// gateway's certificate is not signed by the cluster's CA.
+    pub async fn connect<S: Stream + 'static>(
+        &self,
+        stream: S,
+        server: &str,
+    ) -> io::Result<Box<dyn Stream>> {
+        match self {
+            Self::Plain => Ok(Box::new(stream)),
+            Self::Tls(connector) => {
+                let name = ServerName::try_from(server.to_owned())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                Ok(Box::new(connector.connect(name, stream).await?))
+            }
+        }
     }
 }
 

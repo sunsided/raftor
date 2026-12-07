@@ -97,7 +97,11 @@ fn cluster_files() -> Cluster {
 
 /// Settings for `mode` with `files`.
 fn settings(mode: Option<Mode>, files: Option<TlsFiles>) -> Settings {
-    Settings { mode, tls: files }
+    Settings {
+        mode,
+        tls: files,
+        client_ca: None,
+    }
 }
 
 /// A one-byte request.
