@@ -132,3 +132,18 @@ reject mismatches.
     So `insecure_dev` runs only a node that founds a one-voter cluster alone.
   - On SIGTERM the node leaves (`raftor_membership::leave`) and exits once its Shards
     moved. Grain state lives in each node's memory, so a moved Shard starts anew.
+- 2026-12-07: Split ports (issue #51, E6 AC-8).
+  - `TcpNetwork::serve_only` serves one traffic kind on a listener. It refuses a
+    connection that asks for the other kind, right after the handshake. `serve` keeps one
+    port for both.
+  - The Raft membership keeps one address per node: the cluster port's. Raft, seeds,
+    `Join` and leader hints all go there.
+  - A node that serves grain calls apart says so with `advertise_grain`. A caller that
+    opens a grain connection first asks the node's cluster port where it serves grain
+    calls (RPC code 7, members only). It then dials that address and checks the node id
+    on both connections. Without an answer, the call goes to the membership address.
+  - The grain address is not replicated. Replicating it would change the Raft log, the
+    node type and every control test, for an address that only its node needs to know.
+    The question costs one extra connection per new grain connection.
+  - The binary takes `RAFTOR_CLUSTER_LISTEN` and `RAFTOR_CLUSTER_ADVERTISE`. Unset means
+    one port.

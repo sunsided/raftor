@@ -290,7 +290,12 @@ async fn a_fresh_node_may_ask_but_not_vote() {
 
 /// A raw cluster connection to `address` from node `node`, stating `cluster`, past the
 /// handshake; it bypasses the node's own rules, as a peer that ignores them would.
-async fn raw(address: &str, security: &Security, node: u64, cluster: Uuid) -> Box<dyn Stream> {
+pub(crate) async fn raw(
+    address: &str,
+    security: &Security,
+    node: u64,
+    cluster: Uuid,
+) -> Box<dyn Stream> {
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
     let mut stream = security.connect(stream, NAME).await.unwrap();
     let hello = Hello {
@@ -307,10 +312,15 @@ async fn raw(address: &str, security: &Security, node: u64, cluster: Uuid) -> Bo
 }
 
 /// Whether the node answers RPC `code` with `payload` on `stream`, rather than closing it.
-async fn answers(stream: &mut Box<dyn Stream>, code: u8, payload: &impl serde::Serialize) -> bool {
+pub(crate) async fn answers(
+    stream: &mut Box<dyn Stream>,
+    code: u8,
+    payload: &impl serde::Serialize,
+) -> bool {
     let frame = postcard::to_extend(payload, vec![code]).unwrap();
-    raftor_transport::write_frame(stream, &frame).await.unwrap();
-    matches!(raftor_transport::read_frame(stream).await, Ok(Some(_)))
+    // A refused connection may close before the frame is out.
+    raftor_transport::write_frame(stream, &frame).await.is_ok()
+        && matches!(raftor_transport::read_frame(stream).await, Ok(Some(_)))
 }
 
 /// A peer that states the real Cluster Id but is not in the membership cannot vote, and no

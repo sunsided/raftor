@@ -2,7 +2,8 @@
 //!
 //! Configured by environment variables ([`ServerConfig::from_vars`]); `RAFTOR_LOG` filters
 //! the log on stderr, `info` by default. Once the node is a
-//! member it prints `joined <id>`. With `RAFTOR_DEPOSIT=<account>:<cents>` it then
+//! member it prints `joined <id> at <membership address> grain <grain address>`, with the
+//! ports its listeners got where the configuration asked for port 0. With `RAFTOR_DEPOSIT=<account>:<cents>` it then
 //! deposits into that account, wherever its owner runs, and prints the result. On SIGTERM
 //! or Ctrl-C it leaves the cluster, handing off its Shards, and exits.
 //!
@@ -45,7 +46,8 @@ async fn main() -> ExitCode {
 /// Start the node, make the configured deposit, and leave on a stop signal.
 async fn run(config: &ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::start(config, raftor::NodeBuilder::grain::<Account>).await?;
-    println!("joined {}", server.id().0);
+    let (address, grain) = (server.address(), server.grain_address());
+    println!("joined {} at {address} grain {grain}", server.id().0);
 
     if let Ok(deposit) = std::env::var("RAFTOR_DEPOSIT") {
         let (key, cents) = deposit

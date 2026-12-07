@@ -87,9 +87,10 @@ impl Shared {
         self: Arc<Self>,
         stream: TcpStream,
         mut closed: watch::Receiver<()>,
+        only: Option<TrafficKind>,
     ) {
         let served: BoxFuture<'_, io::Result<()>> =
-            match self.within_setup(self.accept(stream)).await {
+            match self.within_setup(self.accept(stream, only)).await {
                 Ok(Accepted::Grain(stream, handler)) => {
                     Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
                 }
@@ -111,13 +112,14 @@ impl Shared {
     }
 
     /// Protect `stream` and run the handshake as acceptor; the stream and what serves the
-    /// traffic it asked for.
+    /// traffic it asked for, which must be `only`, if given.
     ///
     /// # Errors
     ///
     /// Fails when this node is not built yet, TLS fails, the handshake refuses the peer,
-    /// or the peer asks for cluster traffic while the control plane is not served here.
-    async fn accept(&self, stream: TcpStream) -> io::Result<Accepted> {
+    /// the peer asks for a kind this port does not serve, or for cluster traffic while the
+    /// control plane is not served here.
+    async fn accept(&self, stream: TcpStream, only: Option<TrafficKind>) -> io::Result<Accepted> {
         let local = self
             .local
             .get()
@@ -128,6 +130,10 @@ impl Shared {
         let theirs = raftor_transport::accept(&mut stream, &local.hello(TrafficKind::Grain))
             .await
             .map_err(io::Error::other)?;
+        if only.is_some_and(|only| only != theirs.kind) {
+            return Err(refused("this port does not serve that kind of traffic"));
+        }
+
         match theirs.kind {
             TrafficKind::Grain => Ok(Accepted::Grain(stream, handler(local))),
             TrafficKind::Cluster => {

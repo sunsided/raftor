@@ -104,6 +104,8 @@ struct Shared {
     /// Serves connections for cluster traffic, once the control plane runs; without it
     /// they are refused.
     cluster_traffic: OnceLock<ClusterTraffic>,
+    /// Where this node serves grain calls, once it serves them on a port of their own.
+    grain_address: OnceLock<String>,
     /// Runs the tasks of connections.
     runtime: TokioRuntime,
 }
@@ -150,6 +152,7 @@ impl TcpNetwork {
             clients: Mutex::default(),
             local: OnceLock::new(),
             cluster_traffic: OnceLock::new(),
+            grain_address: OnceLock::new(),
             runtime: TokioRuntime::new(),
         };
 
@@ -172,6 +175,27 @@ impl TcpNetwork {
     /// built is refused. After a failed accept, such as when the process is out of file
     /// descriptors, the next one waits, from 10 ms doubling up to one second.
     pub async fn serve(&self, listener: TcpListener) {
+        self.listen(listener, None).await;
+    }
+
+    /// Serve only `kind` traffic arriving on `listener`, as [`TcpNetwork::serve`] does
+    /// both: for cluster and grain traffic on separate ports (ADR 0009). A connection that
+    /// asks for the other kind is refused after its handshake. A node that serves grain
+    /// calls apart says where with [`TcpNetwork::advertise_grain`].
+    pub async fn serve_only(&self, listener: TcpListener, kind: TrafficKind) {
+        self.listen(listener, Some(kind)).await;
+    }
+
+    /// Tell the other nodes that this node serves grain calls at `address`, when that is
+    /// not the address in its membership entry. Set once, before the node joins.
+    pub fn advertise_grain(&self, address: String) {
+        if self.shared.grain_address.set(address).is_err() {
+            tracing::warn!("a TCP network advertises one grain address; ignored another");
+        }
+    }
+
+    /// Accept connections on `listener`, for `only` that kind of traffic if given.
+    async fn listen(&self, listener: TcpListener, only: Option<TrafficKind>) {
         // Dropping `open` with this future ends every connection task, which watch it.
         let (_open, closed) = watch::channel(());
         let mut pause = ACCEPT_PAUSE_MIN;
@@ -179,7 +203,8 @@ impl TcpNetwork {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     pause = ACCEPT_PAUSE_MIN;
-                    let connection = Arc::clone(&self.shared).connection(stream, closed.clone());
+                    let shared = Arc::clone(&self.shared);
+                    let connection = shared.connection(stream, closed.clone(), only);
                     self.shared.runtime.spawn(Box::pin(connection));
                 }
                 Err(error) => {
@@ -194,8 +219,18 @@ impl TcpNetwork {
     /// Answer cluster traffic with `control`: Raft's RPCs and membership's. Set once;
     /// until then such connections are refused.
     pub fn serve_control<C: ControlConfig>(&self, control: Arc<RaftControlNode<C>>) {
+        // Weak: the closure lives in `shared`, which must not keep itself alive.
+        let shared = Arc::downgrade(&self.shared);
         let traffic: ClusterTraffic = Arc::new(move |stream, peer| {
-            Box::pin(serve_control(stream, Arc::clone(&control), peer))
+            let grain_address = shared
+                .upgrade()
+                .and_then(|shared| shared.grain_address.get().cloned());
+            Box::pin(serve_control(
+                stream,
+                Arc::clone(&control),
+                peer,
+                grain_address,
+            ))
         });
         if self.shared.cluster_traffic.set(traffic).is_err() {
             tracing::warn!("a TCP network serves one control plane; ignored another");
@@ -301,13 +336,15 @@ impl Shared {
         Ok(client)
     }
 
-    /// Open a connection for grain calls to node `to`, at its address in the book.
+    /// Open a connection for grain calls to node `to`: at the grain address the node gives,
+    /// when it serves grain calls on a port of their own, else at its address in the book.
     ///
     /// # Errors
     ///
     /// As [`Shared::dial`]; also fails when the book has no address for `to`.
     async fn open(&self, to: NodeId) -> io::Result<Client> {
         let address = (self.addresses)(to).ok_or_else(|| setup::refused("the node is unknown"))?;
+        let address = self.grain_address_of(to, &address).await.unwrap_or(address);
         let stream = self.dial(Some(to), &address, TrafficKind::Grain).await?;
 
         Ok(Client::new(stream, &self.runtime))
