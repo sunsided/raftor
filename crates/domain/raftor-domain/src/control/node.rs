@@ -85,6 +85,8 @@ pub trait ControlNode: ControlView {
     ///
     /// Fails when Raft fails or rejects the command, such as for a node that is not a
     /// member.
+    ///
+    /// [`Command::Renew`]: crate::control::Command::Renew
     fn renew(&self, node: NodeId, incarnation: u64) -> BoxFuture<'_, io::Result<Admission>>;
 
     /// Remove `node`, a leaving node that holds no shard and no vote: commit that it left,
