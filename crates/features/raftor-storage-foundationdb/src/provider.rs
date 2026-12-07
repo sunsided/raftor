@@ -137,9 +137,13 @@ impl FoundationDbStorage {
                         trx.clear(key);
                         return Ok(Ok(()));
                     }
-                    // A retry after a commit that may have succeeded finds the record gone.
+                    // A retry after a commit that may have succeeded finds the record gone,
+                    // but a newer owner's write and clear in between look the same: the
+                    // outcome is unknown, so it is not reported as this clear's success.
                     if stored.is_none() && bool::from(maybe_committed) {
-                        return Ok(Ok(()));
+                        return Ok(Err(StorageError::Unavailable(
+                            "the clear may or may not have committed".to_owned(),
+                        )));
                     }
 
                     Ok(Err(StorageError::Conflict { stored }))
