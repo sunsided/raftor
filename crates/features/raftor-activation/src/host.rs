@@ -515,7 +515,7 @@ impl Host {
             .map_or(Some(Epoch::ZERO), |remote| remote.epoch(grain))
     }
 
-    /// The calls each activation admitted since the last time this ran, as pairs of the
+    /// The calls queued for each activation since the last time this ran, as pairs of the
     /// grain's shard hash and its call count, and reset them; the node's load, which the
     /// leader balances by (issue #122). Grains without calls are left out, and so are
     /// calls to activations that have gone since.

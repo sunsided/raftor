@@ -90,8 +90,9 @@ impl ServerConfig {
     ///
     /// [`ConfigError::Missing`] for a required variable, one TLS file without the others,
     /// or a cluster address to advertise without a cluster port to listen on.
-    /// [`ConfigError::Invalid`] for a multiaddr that names no node, a voter count or mode that does not parse, a DNS
-    /// discovery name without a port, or DNS discovery beside static seeds.
+    /// [`ConfigError::Invalid`] for a multiaddr that names no node, a voter count or mode
+    /// that does not parse, a DNS discovery name without a port, or DNS discovery beside
+    /// static seeds.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let required = |name: &'static str| var(name).ok_or(ConfigError::Missing(name));
         let address = |name: &'static str| var(name).map(|a| node_address(name, &a)).transpose();

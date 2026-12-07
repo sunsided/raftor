@@ -127,7 +127,7 @@ struct Entry<G: Grain> {
     body: Option<Arc<Body<G>>>,
     /// When the last call arrived; timers do not count.
     last_call: Instant,
-    /// Calls admitted since [`Arena::take_calls`] last read them; the grain's load.
+    /// Calls queued since [`Arena::take_calls`] last read them; the grain's load.
     calls: u64,
     /// Wakes a task in a shared phase when a new turn arrives.
     wake: Arc<Notify>,
@@ -502,7 +502,7 @@ impl<G: Grain> Arena<G> {
         lock(&self.inner).entries.len()
     }
 
-    /// The calls each activation admitted since the last time this ran, by the grain's
+    /// The calls queued for each activation since the last time this ran, by the grain's
     /// shard hash, and reset them; activations without calls are left out. Calls to an
     /// activation that has gone since are not counted.
     pub(crate) fn take_calls(&self) -> Vec<(u64, u64)> {

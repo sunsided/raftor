@@ -58,13 +58,16 @@ pub trait ShardLoads: Send + Sync {
     /// The load on each shard since the last time this was asked, by the shard's first
     /// hash, summed over the members that answered. A member that does not answer counts
     /// as no load; a shard without calls may be left out.
+    ///
+    /// Asking resets what the members counted. The counts are not replicated, so the
+    /// counts a leader asked for just before it lost the lead are gone.
     fn shard_loads(&self) -> BoxFuture<'_, BTreeMap<u64, Load>>;
 }
 
 /// The load on one shard over a period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Load {
-    /// The calls its activations admitted.
+    /// The calls queued for its activations, whether or not their turns ran to the end.
     pub calls: u64,
     /// The calls of its busiest grain. Splitting cannot spread those: one grain stays in
     /// one half.
@@ -72,8 +75,10 @@ pub struct Load {
 }
 
 impl Load {
-    /// The load of `self` and `other` together, as two members report one shard during a
-    /// Handoff: calls summed, saturating, and the busier hottest grain.
+    /// The load of `self` and `other` together, as two members report one shard around a
+    /// Handoff: calls summed, saturating, and the busier hottest grain. A grain whose
+    /// activation moved within the period counts on each side apart, so its share may be
+    /// underestimated for that one period.
     #[must_use]
     pub fn plus(self, other: Self) -> Self {
         Self {
