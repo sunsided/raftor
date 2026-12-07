@@ -50,7 +50,8 @@
 //! `type_id` is required; `interface` defaults to `type_id`, `version` to 1, `min_version`
 //! to `version` and `state` to `()`. The type accepts calls of versions
 //! `min_version..=version`, so a new build that keeps an old version's methods serves its
-//! callers during a rolling upgrade (ADR 0008).
+//! callers during a rolling upgrade (ADR 0008). The type id and interface id
+//! [`session::SESSION_TYPE_ID`] are reserved for the built-in [`session::Session`].
 //!
 //! Every function below may be `fn` or `async fn`; a turn that awaits nothing need not be
 //! `async`.

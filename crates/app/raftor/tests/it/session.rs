@@ -132,3 +132,11 @@ async fn a_client_receives_pushes_through_a_gateway() {
 
     server.stop().await.unwrap();
 }
+
+/// The reserved id the docs name is the one the grain registers.
+#[test]
+fn the_reserved_id_is_the_sessions() {
+    use raftor::__private::Grain;
+
+    assert_eq!(Session::TYPE_ID.0, raftor::session::SESSION_TYPE_ID);
+}

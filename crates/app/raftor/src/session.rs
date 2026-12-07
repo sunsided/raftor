@@ -21,7 +21,12 @@
 //!   counted from a poll's start, and its queue goes with it. Keep the idle timeout well
 //!   above [`POLL_WAIT`]; the default (15 minutes) is.
 //!
+//! - **Keys:** any caller that knows a session's key can push to it or poll it, so use a
+//!   key no one can guess, such as a random one the client draws.
+//!
 //! Every node of a cluster, and every client, registers it with `.grain::<Session>()`.
+//! It takes the grain type id and interface id `0xFFFF_FF00` ([`SESSION_TYPE_ID`]); an
+//! application grain type must not use them, or registering both panics.
 
 use std::collections::VecDeque;
 use std::pin::pin;
@@ -34,6 +39,9 @@ use raftor_rt::Instant;
 use tokio::sync::Notify;
 
 use crate::SharedContext;
+
+/// The grain type id, and interface id, that [`Session`] reserves.
+pub const SESSION_TYPE_ID: u32 = 0xFFFF_FF00;
 
 /// How long a poll waits for a message before it returns an empty batch. Under the
 /// default call timeout (30 s), so a waiting poll never times out.
