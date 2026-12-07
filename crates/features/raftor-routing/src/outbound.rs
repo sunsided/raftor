@@ -284,7 +284,9 @@ async fn try_hint(
     let Some(hint) = router.placements.hint(&call.grain, &route, &state, local) else {
         return Ok(None);
     };
-    if !router.accepts(hint.node, call.interface, call.version) {
+    // The owner's check too, so a call it would refuse fails with VersionMismatch as before.
+    let accepts = |node| router.accepts(node, call.interface, call.version);
+    if !accepts(route.owner) || !accepts(hint.node) {
         return Ok(None);
     }
 
