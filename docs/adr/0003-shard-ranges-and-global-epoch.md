@@ -137,4 +137,8 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   itself within the wait, as for an Epoch change. With the drain period at least the wait,
   as for `raftor::Server` (both 5 s), the new owner places at once after a graceful
   Handoff. A shorter drain leaves the rest of the wait. A shard taken without a Handoff,
-  or one this node first saw only after it completed, waits in full.
+  or one this node first saw only after it completed, waits in full. A move seen under
+  another Epoch than the last one is a new move: this node may have missed the tables in
+  between. The margin after a Handoff shrinks from the drain plus the wait to the drain
+  alone, so this leans harder on a node with its Lease applying the log promptly, which
+  nothing checks yet (issue #158).
