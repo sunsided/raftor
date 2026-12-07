@@ -66,8 +66,13 @@ pub(crate) enum Envelope<G: Grain> {
         /// The call's deadline and cancellation.
         control: CallControl,
         /// The span the call was made in, the parent of its turn's span, so the turn joins
-        /// the caller's trace; [`tracing::Span::none`] when the caller was in no span.
+        /// the caller's trace; [`tracing::Span::none`] when the caller was in no span, and
+        /// for a one-way message, whose sender does not wait: holding its span would keep
+        /// the sender's span open until this turn ends (issue #200).
         caller: tracing::Span,
+        /// For a one-way message, the exported span it was sent in, which its turn links
+        /// to instead of joining that trace.
+        cause: Option<raftor_telemetry::W3cContext>,
     },
     /// A timer firing; always an exclusive turn.
     Timer(&'static str),
@@ -297,14 +302,21 @@ impl<G: Grain> Arena<G> {
 
         entry.last_call = now;
         entry.calls = entry.calls.saturating_add(1);
+        // A call without a deadline is a one-way message: nobody waits for its turn.
+        let (caller, cause) = if control.deadline.is_some() {
+            (tracing::Span::current(), None)
+        } else {
+            (tracing::Span::none(), raftor_telemetry::current_context())
+        };
         self.enqueue(
             entry,
             id,
             Envelope::Call {
                 request,
                 chain,
+                caller,
+                cause,
                 control,
-                caller: tracing::Span::current(),
             },
         );
 

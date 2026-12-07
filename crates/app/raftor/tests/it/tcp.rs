@@ -318,11 +318,9 @@ async fn an_impostor_cannot_claim_a_members_id() {
 async fn a_call_carries_its_trace_across_nodes() {
     use std::time::Duration;
 
-    use opentelemetry_sdk::trace::InMemorySpanExporter;
     use tracing::Instrument as _;
 
-    let exporter = InMemorySpanExporter::default();
-    let _telemetry = raftor_telemetry::init_with_exporter(exporter.clone()).unwrap();
+    let exporter = crate::support::spans();
     let (_files, security) = tls();
     let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
     let nodes = cluster(&view, &security).await;

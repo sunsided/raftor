@@ -189,3 +189,73 @@ async fn one_way_from_outside_is_sent_at_once() {
 
     assert_eq!(log.events(), ["hello"]);
 }
+
+/// Tells [`Slow`] and returns at once.
+#[derive(Default)]
+pub struct Teller;
+
+#[raftor::grain(type_id = 74, local)]
+impl Teller {
+    /// Tell [`Slow`] 1 to work.
+    #[method(id = 1)]
+    fn tell(&mut self, ctx: &mut ExclusiveContext<'_, Self>) {
+        let slow: SlowRef = ctx.get(1);
+        slow.work().expect("the message is queued");
+    }
+}
+
+/// Takes its time over a one-way message.
+#[derive(Default)]
+pub struct Slow;
+
+#[raftor::grain(type_id = 75, local)]
+impl Slow {
+    /// Work for a second.
+    #[method(id = 1, one_way)]
+    async fn work(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A one-way message's turn starts a trace of its own, linked to the sender's turn, so
+/// the sender's turn ends when it returns rather than when the message's turn does
+/// (issue #200).
+#[cfg(feature = "otlp")]
+#[tokio::test(start_paused = true)]
+async fn a_one_way_turn_links_to_its_sender() {
+    let exporter = crate::support::spans();
+    let node = node().grain::<Teller>().grain::<Slow>().build();
+    let teller: TellerRef = node.get(1);
+    assert_eq!(teller.tell().await, Ok(()));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let turn = |grain_type: &str| {
+        spans
+            .iter()
+            .find(|span| {
+                span.name == "turn"
+                    && span.attributes.iter().any(|kv| {
+                        kv.key.as_str() == "grain_type" && kv.value.as_str() == grain_type
+                    })
+            })
+            .unwrap_or_else(|| panic!("no turn of grain type {grain_type}"))
+    };
+    let (sender, receiver) = (turn("74"), turn("75"));
+    assert_ne!(
+        sender.span_context.trace_id(),
+        receiver.span_context.trace_id(),
+        "the message's turn joined the sender's trace"
+    );
+    assert!(
+        receiver
+            .links
+            .iter()
+            .any(|link| link.span_context.span_id() == sender.span_context.span_id()),
+        "the message's turn has no link to its sender"
+    );
+    assert!(
+        sender.end_time <= receiver.start_time,
+        "the sender's turn stayed open for the message's"
+    );
+}
