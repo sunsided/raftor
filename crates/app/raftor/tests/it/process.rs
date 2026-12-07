@@ -34,7 +34,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 struct Process {
     /// The child.
     child: Child,
-    /// Its stdout, line by line.
+    /// Its stdout and its log on stderr, line by line.
     lines: mpsc::Receiver<String>,
     /// Its data directory.
     _data: Scratch,
@@ -52,18 +52,12 @@ impl Process {
             .env("RAFTOR_LOG", "info,openraft=warn")
             .envs(vars.iter().map(|(k, v)| (k, v)))
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
 
-        let stdout = child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
-                    return;
-                }
-            }
-        });
+        forward(child.stdout.take().unwrap(), send.clone());
+        forward(child.stderr.take().unwrap(), send);
 
         Self {
             child,
@@ -81,6 +75,20 @@ impl Process {
                 Ok(line) if line.starts_with(prefix) => return line,
                 Ok(_) => {}
                 Err(error) => panic!("no line {prefix:?} from the node: {error}"),
+            }
+        }
+    }
+
+    /// The first line the node prints or logs that contains `text`; panics after
+    /// [`PATIENCE`].
+    fn expect_containing(&self, text: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let left = PATIENCE.saturating_sub(start.elapsed());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(text) => return line,
+                Ok(_) => {}
+                Err(error) => panic!("no line with {text:?} from the node: {error}"),
             }
         }
     }
@@ -103,6 +111,17 @@ impl Process {
         }
         panic!("the node did not exit");
     }
+}
+
+/// Send each line `output` gives to `send`, on a thread of its own, until either ends.
+fn forward(output: impl std::io::Read + Send + 'static, send: mpsc::Sender<String>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 impl Drop for Process {
@@ -227,6 +246,29 @@ fn accounts_run_on_split_ports() {
             "the grain port answered a cluster RPC"
         );
     });
+}
+
+/// A node cut off from the other two stops serving once its Lease runs out (issue #135,
+/// ADR 0004): the founder leads and owns every Shard, and when both other nodes die it
+/// has no quorum to renew against.
+#[test]
+fn a_cut_off_node_stops_serving() {
+    let (pem, _security) = tls();
+
+    let mut founder = node(false, &pem, None);
+    founder.push(("RAFTOR_BOOTSTRAP_VOTERS", "3".to_owned()));
+    let first = Process::start(&founder);
+    let joined = Joined::of(&first);
+    let seed = Some(joined.address.as_str());
+    let mut vars = node(false, &pem, seed);
+    vars.push(("RAFTOR_DEPOSIT", "alice:3".to_owned()));
+    let second = Process::start(&vars);
+    assert_eq!(second.expect("deposit"), "deposit alice 3 -> Ok(3)");
+    let third = Process::start(&node(false, &pem, seed));
+    Joined::of(&third);
+
+    drop((second, third));
+    first.expect_containing("lease lost, fenced");
 }
 
 /// `insecure_dev` with a seed other than the node itself is a cluster of several nodes,
