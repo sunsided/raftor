@@ -53,3 +53,27 @@ with no reload from external storage. That makes failover warm.
   3, 2 and 1 still load.
 - A replicated shard can stay out of balance when its replicas are few or busy, because
   it can move only among them.
+
+## Amendments
+
+- 2026-12-07: Group behaviour under openraft 0.10.2, from a spike. The spike ran three
+  nodes in the turmoil simulation with `enable_elect` and `enable_heartbeat` off. Its
+  results:
+  - `Raft::initialize` campaigns by itself, so the node that initializes leads at once.
+    Only the owner initializes a group. In the spike only node 1 called `initialize`:
+    nodes 2 and 3 started empty, accepted its appends (the writes needed their votes for
+    a quorum), and node 2 later led with every committed write.
+  - A node that led before a restart campaigns again at start unless
+    `enable_leader_restore` is `Some(false)`. Groups set it, so a returning old owner
+    stays a follower.
+  - Failover works. With the owner cut off, a replica named owner won the first
+    `trigger().elect(false)`, with two of three votes, and its read barrier passed. It
+    needed no wait, since an idle group's followers hold no lease from the old leader.
+  - The cut-off old owner, still leader in its own term, could neither write nor pass a
+    read barrier: a write fails with `LeaseExpired`, and both `ReadIndex` and
+    `LeaseRead` fail without a quorum.
+  - An idle group sent no Raft RPCs in 10 s.
+  - A write is accepted only under a valid leader lease. With heartbeats off, the lease
+    runs out while the group idles, and the next write fails with `LeaseExpired`. The
+    group host therefore passes a `ReadIndex` barrier before writing after an idle
+    spell. The barrier refreshes the lease, and the read rule above needs it anyway.
