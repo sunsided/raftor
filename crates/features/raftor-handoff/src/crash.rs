@@ -36,7 +36,11 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
             (true, Some(_)) if !target_alive => Some(shard.owner)
                 .filter(|owner| load.contains_key(owner))
                 .or_else(|| least_loaded_from(state, &load, shard)),
-            (false, Some(to)) if target_alive => Some(to),
+            // A replicated shard's target is a replica (ControlState::begin_handoff); the
+            // check keeps the crash path from ever proposing an assignment that is refused.
+            (false, Some(to)) if target_alive => Some(to)
+                .filter(|to| state.may_own(shard.first, *to))
+                .or_else(|| least_loaded_from(state, &load, shard)),
             (false, _) => least_loaded_from(state, &load, shard),
             (true, _) => None,
         };
