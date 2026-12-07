@@ -10,6 +10,7 @@
 //! | `/api/shards` | the shard table: range, owner, Epoch, Handoff target |
 //! | `/api/handoffs` | the shards being handed off |
 //! | `/api/activations` | the activations of each grain type, on this node only |
+//! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables ([`sql`]) |
 //!
 //! Members, shards and Handoffs are this node's view of the control state, so every node
 //! answers the same once it has applied the same log. Node ids and shard hashes are JSON
@@ -30,6 +31,7 @@ use hyper::Method;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
+use hyper::Uri;
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::server::conn::http1;
@@ -45,6 +47,18 @@ use raftor_rt::RuntimeRef;
 use raftor_rt::net::TcpListener;
 use serde::Serialize;
 use tokio::sync::Semaphore;
+
+#[cfg(feature = "sql")]
+mod sql;
+
+/// How long a SQL query may run. It blocks a runtime worker meanwhile, so it stays well
+/// under the shortest Raft election timeout (1 s).
+#[cfg(feature = "sql")]
+const SQL_TIME: Duration = Duration::from_millis(200);
+
+/// Held while a SQL query runs, so that at most one runtime worker is ever blocked by one.
+#[cfg(feature = "sql")]
+static SQL_RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// How long a client may take to send a request's header before the connection closes.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,10 +156,10 @@ pub(crate) async fn serve(
             }
         };
 
-        let (control, host) = (Arc::clone(&control), host.clone());
+        let (control, host, clock) = (Arc::clone(&control), host.clone(), Arc::clone(&runtime));
         runtime.spawn(Box::pin(async move {
             let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                let response = respond(request.method(), request.uri().path(), &*control, &host);
+                let response = respond(request.method(), request.uri(), &*control, &host, &clock);
                 async move { Ok::<_, Infallible>(response) }
             });
             let served = http1::Builder::new()
@@ -163,26 +177,85 @@ pub(crate) async fn serve(
     }
 }
 
-/// The response to `method` on `path`.
+/// The response to `method` on `uri`.
 fn respond(
     method: &Method,
-    path: &str,
+    uri: &Uri,
     control: &dyn ControlView,
     host: &Weak<Host>,
+    #[cfg_attr(
+        not(feature = "sql"),
+        expect(unused_variables, reason = "only SQL has a deadline")
+    )]
+    runtime: &RuntimeRef,
 ) -> Response<Full<Bytes>> {
     if method != Method::GET {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
     }
 
     let state = control.current();
-    match path {
+    match uri.path() {
         "/" => content(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD.into()),
         "/api/members" => json(&members(&state)),
         "/api/shards" => json(&shards(&state)),
         "/api/handoffs" => json(&handoffs(&state)),
         "/api/activations" => json(&activations(host)),
+        #[cfg(feature = "sql")]
+        "/api/sql" => sql_response(uri.query(), &state, host, runtime),
         _ => plain(StatusCode::NOT_FOUND, "no such page"),
     }
+}
+
+/// The result of the query in `query`'s `q` parameter over every table, as JSON, given
+/// [`SQL_TIME`] on `runtime`'s clock; 400 when it is missing, refused or fails, 503 while
+/// another query runs, 500 when the tables cannot be built.
+#[cfg(feature = "sql")]
+fn sql_response(
+    query: Option<&str>,
+    state: &ControlState,
+    host: &Weak<Host>,
+    runtime: &RuntimeRef,
+) -> Response<Full<Bytes>> {
+    let text = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .find_map(|(key, value)| (key == "q").then_some(value));
+    let Some(text) = text else {
+        return plain(StatusCode::BAD_REQUEST, "the query goes in the q parameter");
+    };
+
+    let tables = match sql_tables(state, host) {
+        Ok(tables) => tables,
+        Err(error) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+    let Ok(_running) = SQL_RUNNING.try_lock() else {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "another query is running");
+    };
+
+    let clock = Arc::clone(runtime);
+    let deadline = clock.read().checked_add(SQL_TIME);
+    let expired = move || deadline.is_none_or(|deadline| clock.read() >= deadline);
+    match sql::query(&text, &tables, expired) {
+        Ok(rows) => json(&rows),
+        Err(sql::Failure::Query(error)) => plain(StatusCode::BAD_REQUEST, &error),
+        Err(sql::Failure::Server(error)) => plain(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
+/// The tables SQL sees, named as in [`sql::TABLES`], with the rows the JSON routes serve.
+///
+/// # Errors
+///
+/// When a row does not serialise.
+#[cfg(feature = "sql")]
+fn sql_tables(
+    state: &ControlState,
+    host: &Weak<Host>,
+) -> Result<[(&'static str, serde_json::Value); 4], serde_json::Error> {
+    Ok([
+        ("members", serde_json::to_value(members(state))?),
+        ("shards", serde_json::to_value(shards(state))?),
+        ("handoffs", serde_json::to_value(handoffs(state))?),
+        ("activations", serde_json::to_value(activations(host))?),
+    ])
 }
 
 /// Every member of `state`.
@@ -299,6 +372,11 @@ mod tests {
         }
     }
 
+    /// A runtime for the endpoint's clock.
+    fn runtime() -> RuntimeRef {
+        Arc::new(raftor_rt::TokioRuntime::new())
+    }
+
     /// A cluster founded by node 1, with one shard moving to node 2.
     fn view() -> Fixed {
         let mut state = ControlState::default();
@@ -329,7 +407,13 @@ mod tests {
 
     /// The body of the response to `GET path`, as JSON.
     async fn get(path: &str) -> serde_json::Value {
-        let response = respond(&Method::GET, path, &view(), &Weak::new());
+        let response = respond(
+            &Method::GET,
+            &path.parse().unwrap(),
+            &view(),
+            &Weak::new(),
+            &runtime(),
+        );
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
 
@@ -364,14 +448,58 @@ mod tests {
         assert_eq!(get("/api/activations").await, serde_json::json!([]));
     }
 
+    /// The columns SQL creates are the fields the JSON routes write, so neither side can
+    /// gain one alone.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sql_columns_match_the_rows() {
+        let view = view();
+        let state = view.current();
+        let [members, shards, handoffs, _] = sql_tables(&state, &Weak::new()).unwrap();
+        let activations = serde_json::to_value([ActivationRow {
+            grain_type: 1,
+            activations: 1,
+        }])
+        .unwrap();
+        for (name, rows) in [members, shards, handoffs, ("activations", activations)] {
+            let mut keys: Vec<&str> = rows[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let (_, columns) = sql::TABLES
+                .iter()
+                .find(|(table, _)| *table == name)
+                .unwrap();
+            let mut columns = columns.to_vec();
+            columns.sort_unstable();
+            assert_eq!(keys, columns, "{name}");
+        }
+    }
+
     /// Only `GET` on a known path is served.
     #[test]
     fn refuses_other_methods_and_paths() {
-        let refused = respond(&Method::POST, "/api/members", &view(), &Weak::new());
+        let uri = |path: &'static str| Uri::from_static(path);
+        let refused = respond(
+            &Method::POST,
+            &uri("/api/members"),
+            &view(),
+            &Weak::new(),
+            &runtime(),
+        );
         assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let missing = respond(&Method::GET, "/api/nothing", &view(), &Weak::new());
+        let missing = respond(
+            &Method::GET,
+            &uri("/api/nothing"),
+            &view(),
+            &Weak::new(),
+            &runtime(),
+        );
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-        let page = respond(&Method::GET, "/", &view(), &Weak::new());
+        let page = respond(&Method::GET, &uri("/"), &view(), &Weak::new(), &runtime());
         assert_eq!(page.status(), StatusCode::OK);
     }
 }
