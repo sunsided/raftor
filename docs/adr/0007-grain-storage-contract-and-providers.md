@@ -48,3 +48,18 @@ refuses to start a cluster of more than one node when a grain type uses it.
     tests and examples.
   - The check runs at startup only. A node that later gets joined by others is not
     refused.
+- 2026-12-07: Reminder storage as built (`raftor_domain::reminder`, issue #57).
+  - `ReminderStorage` is a trait of its own beside `GrainStorage`, implemented by the
+    same providers: `save` (insert or replace), `remove`, `advance` and `scan` of a
+    shard-hash range. A conformance suite checks every provider.
+  - A reminder is its grain, name, period and next due time, in milliseconds of wall
+    time since the Unix epoch, so it survives a restart.
+  - `advance` is a compare-and-set: it moves a reminder only from the due time that
+    fired. A stale owner that fires late therefore cannot bring back a reminder that was
+    removed or registered anew meanwhile.
+  - `reminder::fire` holds the catch-up rule: one firing at `now` covers every tick due
+    up to `now`, reports how many of them did not fire (`missed`, 0 when on time), and
+    moves the next tick to the first one after `now`, on the original phase.
+  - In fjall, the `reminders` keyspace keys a reminder by shard hash, type id, key length,
+    key bytes and name, so a hash range is one key range. The Postgres provider does not
+    store reminders yet.

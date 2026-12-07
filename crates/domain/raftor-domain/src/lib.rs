@@ -15,6 +15,7 @@ pub mod error;
 pub mod id;
 pub mod lease;
 pub mod quarantine;
+pub mod reminder;
 pub mod remote;
 pub mod storage;
 pub mod turn;
