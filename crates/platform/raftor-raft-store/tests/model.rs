@@ -128,7 +128,12 @@ mod store_model {
         for _ in 0..100 {
             match FjallLogStore::open(dir.path()) {
                 Ok(store) => return store,
-                Err(error) if format!("{error:?}").contains("Locked") => {
+                Err(error)
+                    if error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<fjall::Error>())
+                        .is_some_and(|inner| matches!(inner, fjall::Error::Locked)) =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(error) => panic!("open store: {error:?}"),
