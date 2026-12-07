@@ -255,3 +255,17 @@ impl GrainStorage for Elsewhere {
         Box::pin(async { Ok(()) })
     }
 }
+
+#[tokio::test]
+async fn a_silent_replica_does_not_hold_up_an_empty_owner() {
+    let cluster = Cluster::new(3);
+    cluster.silence(3, true);
+
+    let write = soon(
+        cluster
+            .node(1)
+            .write(&grain(), b"a".to_vec(), None, Epoch(1)),
+    )
+    .await;
+    assert!(write.is_ok(), "{write:?}");
+}

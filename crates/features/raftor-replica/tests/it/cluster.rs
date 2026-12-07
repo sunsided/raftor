@@ -51,6 +51,8 @@ pub struct Net {
     nodes: Mutex<BTreeMap<u64, Arc<Groups<Replica>>>>,
     /// The nodes cut off from all others.
     cut: Mutex<BTreeSet<u64>>,
+    /// The nodes that take requests and never answer them.
+    silent: Mutex<BTreeSet<u64>>,
 }
 
 /// One node's side of the in-memory transport.
@@ -76,6 +78,9 @@ impl Transport for Link {
             };
             if cut {
                 return Err(io::Error::from(io::ErrorKind::NotConnected));
+            }
+            if net.silent.lock().expect("the lock").contains(&to) {
+                return std::future::pending().await;
             }
             let target = net.nodes.lock().expect("the lock").get(&to).cloned();
             let target = target.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -186,6 +191,16 @@ impl Cluster {
     pub fn cut(&self, node: u64, cut: bool) {
         let mut set = self.net.cut.lock().expect("the lock");
         if cut {
+            set.insert(node);
+        } else {
+            set.remove(&node);
+        }
+    }
+
+    /// Make `node` take every request and never answer, or answer again.
+    pub fn silence(&self, node: u64, silent: bool) {
+        let mut set = self.net.silent.lock().expect("the lock");
+        if silent {
             set.insert(node);
         } else {
             set.remove(&node);
