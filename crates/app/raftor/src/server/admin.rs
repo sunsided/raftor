@@ -10,6 +10,7 @@
 //! | `/api/shards` | the shard table: range, owner, Epoch, Handoff target |
 //! | `/api/handoffs` | the shards being handed off |
 //! | `/api/activations` | the activations of each grain type, on this node only |
+//! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables ([`sql`]) |
 //!
 //! Members, shards and Handoffs are this node's view of the control state, so every node
 //! answers the same once it has applied the same log. Node ids, shard hashes and Epochs are
@@ -29,6 +30,7 @@ use hyper::Method;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
+use hyper::Uri;
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::server::conn::http1;
@@ -44,6 +46,9 @@ use raftor_rt::RuntimeRef;
 use raftor_rt::net::TcpListener;
 use serde::Serialize;
 use tokio::sync::Semaphore;
+
+#[cfg(feature = "sql")]
+mod sql;
 
 /// How long a client may take to send a request's header before the connection closes.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,7 +148,7 @@ pub(crate) async fn serve(
         let (control, host) = (Arc::clone(&control), host.clone());
         runtime.spawn(Box::pin(async move {
             let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                let response = respond(request.method(), request.uri().path(), &*control, &host);
+                let response = respond(request.method(), request.uri(), &*control, &host);
                 async move { Ok::<_, Infallible>(response) }
             });
             let served = http1::Builder::new()
@@ -161,10 +166,10 @@ pub(crate) async fn serve(
     }
 }
 
-/// The response to `method` on `path`.
+/// The response to `method` on `uri`.
 fn respond(
     method: &Method,
-    path: &str,
+    uri: &Uri,
     control: &dyn ControlView,
     host: &Weak<Host>,
 ) -> Response<Full<Bytes>> {
@@ -173,13 +178,45 @@ fn respond(
     }
 
     let state = control.current();
-    match path {
+    match uri.path() {
         "/" => content(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD.into()),
         "/api/members" => json(&members(&state)),
         "/api/shards" => json(&shards(&state)),
         "/api/handoffs" => json(&handoffs(&state)),
         "/api/activations" => json(&activations(host)),
+        #[cfg(feature = "sql")]
+        "/api/sql" => sql_response(uri.query(), &state, host),
         _ => plain(StatusCode::NOT_FOUND, "no such page"),
+    }
+}
+
+/// The result of the query in `query`'s `q` parameter over every table, as JSON; 400 when
+/// it is missing or fails.
+#[cfg(feature = "sql")]
+fn sql_response(
+    query: Option<&str>,
+    state: &ControlState,
+    host: &Weak<Host>,
+) -> Response<Full<Bytes>> {
+    let text = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .find_map(|(key, value)| (key == "q").then_some(value));
+    let Some(text) = text else {
+        return plain(StatusCode::BAD_REQUEST, "the query goes in the q parameter");
+    };
+
+    let table = |rows: Result<serde_json::Value, serde_json::Error>| rows.unwrap_or_default();
+    let tables = [
+        ("members", table(serde_json::to_value(members(state)))),
+        ("shards", table(serde_json::to_value(shards(state)))),
+        ("handoffs", table(serde_json::to_value(handoffs(state)))),
+        (
+            "activations",
+            table(serde_json::to_value(activations(host))),
+        ),
+    ];
+    match sql::query(&text, &tables) {
+        Ok(rows) => json(&rows),
+        Err(error) => plain(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -327,7 +364,7 @@ mod tests {
 
     /// The body of the response to `GET path`, as JSON.
     async fn get(path: &str) -> serde_json::Value {
-        let response = respond(&Method::GET, path, &view(), &Weak::new());
+        let response = respond(&Method::GET, &path.parse().unwrap(), &view(), &Weak::new());
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
 
@@ -365,11 +402,12 @@ mod tests {
     /// Only `GET` on a known path is served.
     #[test]
     fn refuses_other_methods_and_paths() {
-        let refused = respond(&Method::POST, "/api/members", &view(), &Weak::new());
+        let uri = |path: &'static str| Uri::from_static(path);
+        let refused = respond(&Method::POST, &uri("/api/members"), &view(), &Weak::new());
         assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let missing = respond(&Method::GET, "/api/nothing", &view(), &Weak::new());
+        let missing = respond(&Method::GET, &uri("/api/nothing"), &view(), &Weak::new());
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-        let page = respond(&Method::GET, "/", &view(), &Weak::new());
+        let page = respond(&Method::GET, &uri("/"), &view(), &Weak::new());
         assert_eq!(page.status(), StatusCode::OK);
     }
 }

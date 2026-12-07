@@ -235,4 +235,9 @@ reject mismatches.
   cluster port, and it has no `TrafficKind`, so nothing in it can reach either
   protocol. It answers `GET` only and changes nothing, but it shows the cluster's
   membership and shard table to anyone who can connect. It has no TLS and no
-  authentication. Bind it to loopback or to a pod-local address.
+  authentication. Bind it to loopback or to a pod-local address. With the `sql`
+  feature, `/api/sql?q=` runs a query on a fresh in-memory SQLite database that holds
+  the same tables. An authorizer allows only reading. `ATTACH`, `PRAGMA`, DDL and
+  writes fail. Steps, value size, query length and result rows are capped. DataFusion,
+  which issue #126 named, was not used: it pulls in three crates that `cargo deny`
+  flags as unmaintained (`chrono`, `chrono-tz`, `humantime`).

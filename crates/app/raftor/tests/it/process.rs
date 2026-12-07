@@ -281,6 +281,19 @@ fn the_admin_endpoint_shows_the_cluster() {
         next = hash(&shard["last"]).checked_add(1);
     }
     assert_eq!(next, None, "the shards stop short of the last hash");
+
+    #[cfg(feature = "sql")]
+    {
+        let selected = http_get(&admin, "/api/sql?q=SELECT+*+FROM+shards+ORDER+BY+first");
+        assert_eq!(
+            selected.as_array().unwrap(),
+            shards,
+            "SQL sees the shard table"
+        );
+        let counted = http_get(&admin, "/api/sql?q=SELECT+count(*)+AS+n+FROM+members");
+        assert_eq!(counted, serde_json::json!([{"n": 3}]));
+    }
+
     drop((first, others));
 }
 
