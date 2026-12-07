@@ -7,8 +7,8 @@ use crate::varint;
 
 /// A type that encodes as one value of one wire type.
 ///
-/// Implemented for `bool`, the unsigned and signed integers up to 64 bits, [`String`], and
-/// every [`Message`] (as a nested, length-delimited message).
+/// Implemented for `bool`, the unsigned and signed integers up to 64 bits, [`String`],
+/// [`Bytes`], and every [`Message`] (as a nested, length-delimited message).
 pub trait Value: Sized {
     /// The wire type every value of this type uses.
     const WIRE: Wire;
@@ -125,6 +125,27 @@ impl Value for String {
 
     fn is_default(&self) -> bool {
         self.is_empty()
+    }
+}
+
+/// Raw bytes as one length-delimited value, as protobuf's `bytes`. A plain `Vec<u8>` field
+/// is a repeated `u8` instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+impl Value for Bytes {
+    const WIRE: Wire = Wire::Len;
+
+    fn encode_value(&self, buf: &mut Vec<u8>) {
+        write_len_prefixed(&self.0, buf);
+    }
+
+    fn decode_value(input: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self(varint::read_len(input)?.to_vec()))
+    }
+
+    fn is_default(&self) -> bool {
+        self.0.is_empty()
     }
 }
 

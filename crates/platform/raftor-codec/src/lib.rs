@@ -29,6 +29,7 @@ mod varint;
 
 use std::fmt;
 
+pub use crate::value::Bytes;
 pub use crate::value::Value;
 pub use crate::variant::decode_variant;
 pub use crate::variant::encode_variant;
