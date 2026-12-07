@@ -130,3 +130,11 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     has no time bound.
   - An owner that does not know the two ops fails to decode them; the report is lost and
     the entry stays, as before.
+- 2026-12-07: The wait after a Handoff (issue #141). A node handed a shard starts the
+  placement wait when it first saw the shard moving to it, not when it took the new
+  Epoch. From the moment `BeginHandoff` applies, every node refuses the shard's grants
+  (a grant needs a shard that is not moving), and a node that has not applied it fences
+  itself within the wait, as for an Epoch change. With the drain period at least the wait,
+  as for `raftor::Server` (both 5 s), the new owner places at once after a graceful
+  Handoff. A shorter drain leaves the rest of the wait. A shard taken without a Handoff,
+  or one this node first saw only after it completed, waits in full.
