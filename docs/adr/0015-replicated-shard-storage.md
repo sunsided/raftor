@@ -106,3 +106,20 @@ with no reload from external storage. That makes failover warm.
     committed. A Replica whose log was purged behind a snapshot still holds its last log
     id, so it answers that it holds a log. Otherwise the owner asks for a Helper as above.
     Initializing next to an existing log would start a second history at index 0.
+- 2026-12-07: Wiring into a server (issue #130).
+  - `NodeBuilder::replicate::<G>()` marks a grain type as replicated. `Server::start` then
+    opens the node's groups in a fjall database of their own, `replicas/` under the data
+    directory. A composite storage sends the replicated types' records to the groups and
+    every other type's to the storage set. A replicated type never falls back to the
+    other storage: on a shard without a replica set its calls fail as unavailable.
+  - `Server::replicate` proposes `Command::Replicate` on the control plane's leader.
+  - Groups talk over cluster traffic with RPC code 11, on connections of their own, so a
+    group's snapshot never holds up the control plane's appends. The sender is the node
+    the handshake proved, never a field of the request.
+  - Every read, write and clear fails as unavailable after a limit, 10 s by default:
+    nothing in the activation layer bounds a storage call.
+  - The read barrier is openraft's `ReadIndex`, not one "under its Epoch". The Epoch
+    fences each record through the conditional write rule, as with every provider.
+  - A group's snapshot holds every record of its shard and travels in one frame, so a
+    replicated shard's records must fit in 16 MiB. A larger shard fails to catch up a
+    replica that needs a snapshot.

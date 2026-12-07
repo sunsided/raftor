@@ -62,6 +62,8 @@ use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Versions;
+use raftor_replica::GroupReply;
+use raftor_replica::GroupRequest;
 use raftor_transport::read_frame;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
@@ -104,6 +106,9 @@ pub(crate) enum RpcType {
     /// Ask the node to commit that another one restarted (placement, issue #127; members
     /// only, each for itself).
     Renew,
+    /// A request between the replicas of a replicated shard's group (issue #130; members
+    /// only). The sender is the peer the handshake proved, never a field of the payload.
+    Replica,
 }
 
 impl RpcType {
@@ -120,6 +125,7 @@ impl RpcType {
             Self::Load => 8,
             Self::Serve => 9,
             Self::Renew => 10,
+            Self::Replica => 11,
         }
     }
 
@@ -136,6 +142,7 @@ impl RpcType {
             8 => Some(Self::Load),
             9 => Some(Self::Serve),
             10 => Some(Self::Renew),
+            11 => Some(Self::Replica),
             _ => None,
         }
     }
@@ -407,6 +414,19 @@ where
     postcard::from_bytes(&reply).map_err(invalid_data)
 }
 
+/// Answers a replica group's request from another member: the sender's node id, the group
+/// and the request. Set once the node runs its groups.
+pub(crate) type ReplicaService =
+    Arc<dyn Fn(u64, u64, GroupRequest) -> BoxFuture<'static, io::Result<GroupReply>> + Send + Sync>;
+
+/// The payload of [`RpcType::Replica`]: the group, named by its shard's first hash, and the
+/// request.
+pub(crate) type ReplicaPayload = (u64, GroupRequest);
+
+/// The reply to [`RpcType::Replica`]: the group's reply, or why the node refused or failed.
+/// A refusal is an answer, so the connection stays open.
+pub(crate) type ReplicaAnswer = Result<GroupReply, String>;
+
 /// The payload of [`RpcType::Serve`]: the node, an interface and the versions it accepts.
 pub(crate) type ServePayload = (u64, InterfaceId, Versions);
 
@@ -436,6 +456,7 @@ pub(crate) async fn serve_control<C, S>(
     peer: ClusterPeer,
     grain_address: Option<String>,
     host: Option<Weak<Host>>,
+    replicas: Option<ReplicaService>,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -477,11 +498,35 @@ where
                 let load = control.current().load_per_shard(calls);
                 postcard::to_allocvec(&load).map_err(invalid_data)?
             }
+            RpcType::Replica => {
+                let answer = answer_replica(replicas.as_ref(), &peer, payload).await?;
+                postcard::to_allocvec(&answer).map_err(invalid_data)?
+            }
         };
         write_frame(&mut stream, &reply).await?;
     }
 
     Ok(())
+}
+
+/// The answer to a replica group's request from `peer` with `payload`.
+///
+/// # Errors
+///
+/// Fails only when the payload does not decode; a refusal is an answer.
+async fn answer_replica(
+    replicas: Option<&ReplicaService>,
+    peer: &ClusterPeer,
+    payload: &[u8],
+) -> io::Result<ReplicaAnswer> {
+    let (group, request): ReplicaPayload = postcard::from_bytes(payload).map_err(invalid_data)?;
+    let Some(replicas) = replicas else {
+        return Ok(Err("this node runs no replica groups".to_string()));
+    };
+
+    Ok(replicas(peer.node.0, group, request)
+        .await
+        .map_err(|error| error.to_string()))
 }
 
 /// Whether `peer` may send `kind`, an RPC that only members may send.
@@ -630,7 +675,8 @@ where
         | RpcType::GrainAddress
         | RpcType::Load
         | RpcType::Serve
-        | RpcType::Renew => {
+        | RpcType::Renew
+        | RpcType::Replica => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no Raft RPC"),
@@ -672,7 +718,8 @@ async fn answer_membership(
         | RpcType::Vote
         | RpcType::InstallSnapshot
         | RpcType::GrainAddress
-        | RpcType::Load => {
+        | RpcType::Load
+        | RpcType::Replica => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no membership RPC"),

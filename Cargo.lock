@@ -2066,6 +2066,7 @@ name = "raftor"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "fjall",
  "form_urlencoded",
  "http-body-util",
  "hyper",
@@ -2083,6 +2084,7 @@ dependencies = [
  "raftor-macros",
  "raftor-membership",
  "raftor-raft-store",
+ "raftor-replica",
  "raftor-routing",
  "raftor-rt",
  "raftor-storage",
