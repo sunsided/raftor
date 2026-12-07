@@ -162,8 +162,14 @@ pub struct ControlState {
     /// with two empty maps appended.
     incarnations: BTreeMap<NodeId, u64>,
     /// The replicas of each replicated shard, by its first hash ([`Command::Replicate`]).
-    /// Last, so that a snapshot without it decodes with an empty map appended.
+    /// Last but one, so that a snapshot without it and [`ControlState::assigned`] decodes
+    /// with two empty maps appended.
     replicas: BTreeMap<u64, BTreeSet<NodeId>>,
+    /// For each shard a split made, by its first hash, the Epoch it was last assigned
+    /// under and the Epoch the split gave it; see [`ControlState::assigned`]. An entry whose
+    /// second Epoch is no longer the shard's is void: the shard was assigned anew since.
+    /// Last, so that a snapshot without it decodes with an empty map appended.
+    assigned: BTreeMap<u64, (Epoch, Epoch)>,
 }
 
 impl ControlState {
@@ -254,6 +260,17 @@ impl ControlState {
     #[must_use]
     pub fn shard(&self, first: u64) -> Option<&Shard> {
         self.shards.get(&first)
+    }
+
+    /// The Epoch of the command that last gave `shard` an owner: [`Shard::epoch`], unless
+    /// splits raised that since, which keep the owner (issue #160). Grants of placed
+    /// grains hold under it, so a split does not void them.
+    #[must_use]
+    pub fn assigned(&self, shard: &Shard) -> Epoch {
+        match self.assigned.get(&shard.first) {
+            Some(&(assigned, split)) if split == shard.epoch => assigned,
+            _ => shard.epoch,
+        }
     }
 
     /// The shard covering `hash`; `None` only before bootstrap.
@@ -476,9 +493,17 @@ impl ControlState {
             return Err(Rejection::HandoffInProgress(first));
         }
 
+        let parent = shard.clone();
         let upper = shard.split(epoch).ok_or(Rejection::TooSmall(first))?;
+        let assigned = self.assigned(&parent);
+        self.assigned.insert(first, (assigned, epoch));
+        self.assigned.insert(upper.first, (assigned, epoch));
         let replaced = self.shards.insert(upper.first, upper);
         debug_assert!(replaced.is_none(), "split halves overlap another shard");
+        let shards = &self.shards;
+        self.assigned.retain(|first, (_, split)| {
+            shards.get(first).is_some_and(|shard| shard.epoch == *split)
+        });
 
         Ok(())
     }

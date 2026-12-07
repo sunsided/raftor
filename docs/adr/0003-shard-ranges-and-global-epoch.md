@@ -156,3 +156,26 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
 - 2026-12-07: The "Wait" amendment assumes that a node holding its Lease applies the log
   promptly. This is now checked: a node renews its Lease only by contacts whose commit
   index it has applied (ADR 0004, amendment of the same day, issue #158).
+- 2026-12-08: A split keeps placed grains (issue #160). This supersedes the "Split" bullet
+  of the placement amendment of 2026-12-07. A split keeps the shard's owner, so the
+  owner's directory is not lost, and voiding grants for it only cost a re-placement and
+  a 5 s wait.
+  - **Assignment Epoch.** The control state records, for each shard a split made, the
+    Epoch the shard was last given an owner under (`ControlState::assigned`). Every
+    command that assigns a shard (`Bootstrap`, `Assign`, `CompleteHandoff`, `Renew`)
+    sets it to the shard's new Epoch; a split keeps the parent's. A split still gives
+    both halves a new Epoch, as the body of this ADR requires, so requests under the
+    parent's route are still refused as stale.
+  - **Grants, directory, floors, hints and the wait** compare the assignment Epoch
+    instead of the shard's Epoch, and ignore the shard's first hash. A grain's shard
+    after a split descends from its shard before, and any reassignment of it on the way
+    gives a higher assignment Epoch, so an equal assignment Epoch means the same owner
+    without a lost directory. The wait is keyed by the assignment Epoch, so the halves
+    keep the rest of their parent's wait.
+  - **Writes.** A kept activation goes on writing under the Epoch it loaded under, the
+    parent's. That passes the storage rule, since only the activation writes its state
+    and reminders.
+  - **Snapshot format 5** adds the map. Older snapshots decode with it empty, so a node
+    restored from one sees the halves' own Epochs as their assignment Epochs. It then
+    voids grants that other nodes keep, which costs a re-placement, never a second
+    activation.

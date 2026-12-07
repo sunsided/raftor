@@ -103,6 +103,7 @@ mod routing {
                 owner: NodeId(1),
                 shard,
                 epoch: Epoch(1),
+                assigned: Epoch(1),
                 table_version: 2,
                 moving_to: None,
             })

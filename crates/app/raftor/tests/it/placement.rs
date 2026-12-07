@@ -12,6 +12,7 @@ use raftor::Node;
 use raftor::NodeId;
 use raftor::SharedContext;
 use raftor_domain::control::Command;
+use raftor_domain::control::ControlState;
 use raftor_domain::control::ControlView as _;
 
 use crate::cluster::View;
@@ -279,7 +280,6 @@ fn epoch_changes(case: u32, shard: u64) -> (usize, Vec<Command>) {
                 Command::CompleteHandoff { shard },
             ],
         ),
-        2 => (0, vec![Command::Split { shard }]),
         _ => (
             0,
             vec![Command::Renew {
@@ -291,11 +291,12 @@ fn epoch_changes(case: u32, shard: u64) -> (usize, Vec<Command>) {
 }
 
 /// A new Epoch of the shard retires the placed activation, and the next call places the
-/// grain anew: after a crash reassignment, a completed Handoff, a split, and a renewal by
-/// the owner (a restart is [`a_restarted_owner_waits_for_its_renewal`]).
+/// grain anew: after a crash reassignment, a completed Handoff, and a renewal by the owner
+/// (a restart is [`a_restarted_owner_waits_for_its_renewal`]; a split keeps the grant,
+/// [`a_split_keeps_the_placed_grain`]).
 #[tokio::test(start_paused = true)]
 async fn a_new_epoch_retires_the_placed_grain() {
-    for case in 0..4 {
+    for case in 0..3 {
         let (routes, nodes) = trio();
         assert_eq!(hit(&nodes[1]).await, 1);
         let shard = routes
@@ -334,6 +335,73 @@ async fn a_new_epoch_retires_the_placed_grain() {
         expected[owner] = 1;
         assert_eq!(activations(&nodes), expected, "case {case}");
     }
+}
+
+/// The key of a [`Near`] grain in the upper half of the upper half of its shard in
+/// `state`, so that two splits move it to a shard with another first hash.
+fn upper_key(state: &ControlState) -> u64 {
+    (1..1_000)
+        .find(|&key| {
+            let hash = id::<Near>(key).shard_hash();
+            let shard = state.shard_of_hash(hash).expect("bootstrapped");
+            let mid = shard.split_point();
+            hash > mid && hash > mid.midpoint(shard.last)
+        })
+        .expect("some key hashes there")
+}
+
+/// A split keeps the grain placed on another node running, with its state, and its next
+/// call does not wait, through a second split too; assigning the shard anew still
+/// retires it (issue #160).
+#[tokio::test(start_paused = true)]
+async fn a_split_keeps_the_placed_grain() {
+    let (routes, nodes) = trio();
+    let key = upper_key(&routes.current());
+    let near = |node: &Node| -> NearRef { node.get(key) };
+    assert_eq!(near(&nodes[1]).hit().await.expect("the call runs"), 1);
+    let first = |routes: &View| {
+        routes
+            .current()
+            .shard_of(&id::<Near>(key))
+            .expect("bootstrapped")
+            .first
+    };
+
+    let before = routes.current().shard_of(&id::<Near>(key)).cloned();
+    for _ in 0..2 {
+        commit(
+            &routes,
+            Command::Split {
+                shard: first(&routes),
+            },
+        )
+        .await;
+    }
+    let after = routes.current().shard_of(&id::<Near>(key)).cloned();
+    assert_ne!(
+        before.map(|s| (s.first, s.epoch)),
+        after.map(|s| (s.first, s.epoch))
+    );
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        near(&nodes[2]).hit().await.expect("the call runs"),
+        2,
+        "its state"
+    );
+    assert!(started.elapsed() < WAIT, "no placement wait");
+    assert_eq!(activations(&nodes), [0, 1, 0], "the same activation");
+
+    let shard = first(&routes);
+    commit(
+        &routes,
+        Command::Assign {
+            shard,
+            owner: NodeId(1),
+        },
+    )
+    .await;
+    assert_eq!(activations(&nodes), [0, 0, 0], "assigned anew");
 }
 
 /// A host that leaves stops its placed grains; one declared dead is replaced on the next

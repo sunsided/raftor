@@ -218,6 +218,8 @@ mod control {
                         prop_assert_eq!(upper_first, upper.first);
                         prop_assert_eq!((lower.owner, upper.owner), (parent.owner, parent.owner));
                         prop_assert_eq!((lower.epoch, upper.epoch), (Epoch(index), Epoch(index)));
+                        prop_assert_eq!(state.assigned(lower), Epoch(1), "splits keep the assignment");
+                        prop_assert_eq!(state.assigned(upper), Epoch(1), "splits keep the assignment");
                     }
                     Err(rejection) => prop_assert_eq!(rejection, Rejection::TooSmall(first)),
                 }
@@ -297,6 +299,34 @@ mod control {
             None,
             "no shards before bootstrap"
         );
+    }
+
+    /// A split keeps the Epoch the shard was assigned under, through a second split of the
+    /// upper half, and assigning a half gives it its own (issue #160).
+    #[test]
+    fn splits_keep_the_assignment_epoch() {
+        let mut state = bootstrapped();
+        state.apply(2, Command::Split { shard: 0 }).unwrap();
+        let upper = state.shard(0).unwrap().last.checked_add(1).unwrap();
+        state.apply(3, Command::Split { shard: upper }).unwrap();
+        let top = state.shard(upper).unwrap().last.checked_add(1).unwrap();
+        for first in [0, upper, top] {
+            let shard = state.shard(first).unwrap();
+            assert_eq!(state.assigned(shard), Epoch(1), "shard {first:#x}");
+        }
+
+        state
+            .apply(
+                4,
+                Command::Assign {
+                    shard: upper,
+                    owner: FOUNDER,
+                },
+            )
+            .unwrap();
+        let assigned = |first| state.assigned(state.shard(first).unwrap());
+        assert_eq!(assigned(upper), Epoch(4), "assigned anew");
+        assert_eq!((assigned(0), assigned(top)), (Epoch(1), Epoch(1)));
     }
 
     /// A Handoff moves ownership only when it completes, under the completing index.
