@@ -143,10 +143,15 @@ async fn a_fresh_node_reaches_a_member_for_cluster_traffic() {
 async fn a_member_reaches_a_fresh_node_for_cluster_traffic() {
     let mut leader = hello(1);
     leader.kind = TrafficKind::Cluster;
-    let (near, far) = shake(leader, fresh(2, TrafficKind::Grain)).await;
+    let (near, far) = shake(leader, fresh(2, TrafficKind::Cluster)).await;
 
-    assert!(near.unwrap().cluster.is_nil());
-    assert_eq!(far.unwrap().cluster, Uuid::from_u128(1));
+    let (near, far) = (near.unwrap(), far.unwrap());
+    assert!(near.cluster.is_nil());
+    assert_eq!(far.cluster, Uuid::from_u128(1));
+    assert_eq!(
+        (near.kind, far.kind),
+        (TrafficKind::Cluster, TrafficKind::Cluster)
+    );
 }
 
 /// Grain traffic needs both sides in one cluster: a fresh node is refused either way.

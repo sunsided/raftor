@@ -54,6 +54,7 @@ use raftor_transport::security::Security;
 use raftor_transport::security::Stream;
 use tokio::sync::watch;
 
+use crate::network::raft::ClusterPeer;
 use crate::network::raft::Dial;
 use crate::network::raft::serve_control;
 
@@ -107,10 +108,9 @@ struct Shared {
     runtime: TokioRuntime,
 }
 
-/// Serves one connection of cluster traffic, past its handshake, until it ends. The flag
-/// says whether the peer is a member of a cluster, which decides the RPCs it may send.
+/// Serves one connection of cluster traffic from a peer, past its handshake, until it ends.
 type ClusterTraffic =
-    Arc<dyn Fn(Box<dyn Stream>, bool) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
+    Arc<dyn Fn(Box<dyn Stream>, ClusterPeer) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
 
 /// The node that serves calls arriving over a [`TcpNetwork`].
 struct Local {
@@ -194,8 +194,8 @@ impl TcpNetwork {
     /// Answer cluster traffic with `control`: Raft's RPCs and membership's. Set once;
     /// until then such connections are refused.
     pub fn serve_control<C: ControlConfig>(&self, control: Arc<RaftControlNode<C>>) {
-        let traffic: ClusterTraffic = Arc::new(move |stream, member| {
-            Box::pin(serve_control(stream, Arc::clone(&control), member))
+        let traffic: ClusterTraffic = Arc::new(move |stream, peer| {
+            Box::pin(serve_control(stream, Arc::clone(&control), peer))
         });
         if self.shared.cluster_traffic.set(traffic).is_err() {
             tracing::warn!("a TCP network serves one control plane; ignored another");

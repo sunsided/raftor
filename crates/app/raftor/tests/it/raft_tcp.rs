@@ -19,12 +19,14 @@ use openraft::network::RPCOption;
 use openraft::network::RaftNetworkFactory as _;
 use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
+use raftor::__private::Grain as _;
 use raftor::AddressBook;
 use raftor::ControlView;
 use raftor::Node;
 use raftor::NodeId;
 use raftor::RaftNetwork;
 use raftor::TcpNetwork;
+use raftor::Uuid;
 use raftor::security::Security;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
@@ -39,6 +41,10 @@ use raftor_membership::StaticDiscovery;
 use raftor_membership::join_or_bootstrap;
 use raftor_raft_store::FjallLogStore;
 use raftor_rt::TokioRuntime;
+use raftor_transport::Hello;
+use raftor_transport::PROTOCOL;
+use raftor_transport::TrafficKind;
+use raftor_transport::security::Stream;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -284,4 +290,65 @@ async fn a_fresh_node_may_ask_but_not_vote() {
         .borrow_watched()
         .current_term;
     assert!(term < 99, "the stranger's term reached the leader: {term}");
+}
+
+/// A raw cluster connection to `address` from node `node`, stating `cluster`, past the
+/// handshake; it bypasses the node's own rules, as a peer that ignores them would.
+async fn raw(address: &str, security: &Security, node: u64, cluster: Uuid) -> Box<dyn Stream> {
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut stream = security.connect(stream, NAME).await.unwrap();
+    let hello = Hello {
+        protocol: PROTOCOL,
+        cluster,
+        node: NodeId(node),
+        kind: TrafficKind::Cluster,
+        grain_types: [Account::TYPE_ID].into(),
+    };
+    raftor_transport::initiate(&mut stream, &hello)
+        .await
+        .unwrap();
+    stream
+}
+
+/// Whether the node answers RPC `code` with `payload` on `stream`, rather than closing it.
+async fn answers(stream: &mut Box<dyn Stream>, code: u8, payload: &impl serde::Serialize) -> bool {
+    let frame = postcard::to_extend(payload, vec![code]).unwrap();
+    raftor_transport::write_frame(stream, &frame).await.unwrap();
+    matches!(raftor_transport::read_frame(stream).await, Ok(Some(_)))
+}
+
+/// A peer that states the real Cluster Id but is not in the membership cannot vote, and no
+/// peer may ask to join for another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stated_cluster_id_admits_no_stranger() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let address = &members[0].address;
+    let cluster_id = members[0].control.current().cluster_id().unwrap();
+
+    let mut stranger = raw(address, &security, 99, cluster_id).await;
+    let vote = VoteRequest::<TypeConfig>::new(openraft::Vote::new(99, 99), None);
+    assert!(
+        !answers(&mut stranger, 2, &vote).await,
+        "a stranger's vote was answered"
+    );
+    let term = members[0]
+        .control
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .current_term;
+    assert!(term < 99, "the stranger's term reached the leader: {term}");
+
+    let mut fresh = raw(address, &security, 98, Uuid::nil()).await;
+    let join = (7_u64, "localhost:1".to_owned());
+    assert!(
+        !answers(&mut fresh, 5, &join).await,
+        "a join for another node was answered"
+    );
+    let mut fresh = raw(address, &security, 98, Uuid::nil()).await;
+    assert!(
+        answers(&mut fresh, 4, &()).await,
+        "the Cluster Id was not answered"
+    );
 }

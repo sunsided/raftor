@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use openraft::BasicNode;
 use openraft::Raft;
+use openraft::async_runtime::WatchReceiver as _;
 use openraft::error::RPCError;
 use openraft::error::ReplicationClosed;
 use openraft::error::StreamingError;
@@ -55,6 +56,7 @@ use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
 use raftor_domain::control::ControlNode;
+use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
 use raftor_transport::read_frame;
 use raftor_transport::security::Stream;
@@ -351,8 +353,7 @@ where
     Req: Serialize + Sync,
     Resp: DeserializeOwned,
 {
-    let mut frame = vec![kind.code()];
-    let frame = postcard::to_extend(req, frame.split_off(0)).map_err(invalid_data)?;
+    let frame = postcard::to_extend(req, vec![kind.code()]).map_err(invalid_data)?;
     write_frame(stream, &frame).await?;
 
     let reply = read_frame(stream)
@@ -361,18 +362,27 @@ where
     postcard::from_bytes(&reply).map_err(invalid_data)
 }
 
-/// Answer the control plane's RPCs arriving on `stream` with `control` until the peer
-/// closes it: Raft's, and membership's. A peer that is no `member` of a cluster yet may
-/// only ask for the Cluster Id and to join.
+/// Who is on the other end of a connection for cluster traffic, as its handshake said.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClusterPeer {
+    /// The node id it stated.
+    pub(crate) node: NodeId,
+    /// Whether it stated a Cluster Id, which it does once it belongs to a cluster.
+    pub(crate) stated_cluster: bool,
+}
+
+/// Answer the control plane's RPCs arriving on `stream` from `peer` with `control` until
+/// the peer closes it: Raft's, and membership's. A peer that is not [`admitted`] may only
+/// ask for the Cluster Id and to join, and only for itself.
 ///
 /// # Errors
 ///
-/// Fails when the stream breaks, a frame does not decode, Raft stops, or a fresh peer
-/// sends an RPC only members may send.
+/// Fails when the stream breaks, a frame does not decode, Raft stops, a peer that is not
+/// admitted sends an RPC only members may send, or a peer asks to join for another node.
 pub(crate) async fn serve_control<C, S>(
     mut stream: S,
     control: Arc<RaftControlNode<C>>,
-    member: bool,
+    peer: ClusterPeer,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -385,16 +395,17 @@ where
         let kind = RpcType::from_code(code).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, format!("unknown RPC {code}"))
         })?;
-        if kind.needs_member() && !member {
+        // Checked on every frame: membership changes while a connection lasts.
+        if kind.needs_member() && !admitted(&control, peer) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("a node outside the cluster sent {kind:?}"),
+                format!("node {} outside the cluster sent {kind:?}", peer.node.0),
             ));
         }
 
         let reply = match kind {
             RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
-                answer_membership(&*control, kind, payload).await?
+                answer_membership(&*control, peer, kind, payload).await?
             }
             RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
                 answer_raft(control.raft(), kind, payload).await?
@@ -404,6 +415,31 @@ where
     }
 
     Ok(())
+}
+
+/// Whether `peer` may send the RPCs only members may send: it states a Cluster Id, and it
+/// is in this node's Raft membership, as voter or learner. A fresh node, which belongs to
+/// no cluster yet, admits any peer that states one, since the leader replicates to it
+/// before it applied the bootstrap; it has no vote to protect.
+///
+/// A stated id alone proves nothing: a node that belongs to no cluster can repeat the id
+/// it learned. A wiped node keeps its id but states none, so it stays out until it joins
+/// again; its vote could otherwise carry a higher term and depose the leader.
+fn admitted<C: ControlConfig>(control: &RaftControlNode<C>, peer: ClusterPeer) -> bool {
+    if !peer.stated_cluster {
+        return false;
+    }
+
+    if control.current().cluster_id().is_none() {
+        return true;
+    }
+
+    let metrics = control.raft().metrics().borrow_watched().clone();
+    metrics
+        .membership_config
+        .membership()
+        .get_node(&peer.node.0)
+        .is_some()
 }
 
 /// The reply frame to the Raft RPC `kind` with `payload`.
@@ -448,9 +484,10 @@ where
     reply.map_err(invalid_data)
 }
 
-/// The reply frame to the membership RPC `kind` with `payload`.
+/// The reply frame to the membership RPC `kind` with `payload`, from `peer`.
 async fn answer_membership(
     control: &dyn ControlNode,
+    peer: ClusterPeer,
     kind: RpcType,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
@@ -459,6 +496,14 @@ async fn answer_membership(
         RpcType::Join => {
             let (node, addr): (u64, String) =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
+            // A node joins only itself: the id must be the one its handshake stated.
+            if NodeId(node) != peer.node {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("node {} asked to join node {node}", peer.node.0),
+                ));
+            }
+
             postcard::to_allocvec(&control.admit(NodeId(node), addr).await?)
         }
         RpcType::Drain => {

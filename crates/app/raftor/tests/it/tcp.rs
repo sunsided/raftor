@@ -165,10 +165,13 @@ async fn a_closed_connection_is_replaced() {
     let _aborted = (&mut owner.serving).await;
     owner.serving = serve(&owner.network, owner.address).await;
 
-    let mut answer = account.deposit(4).await;
-    if answer == Err(CallError::Unavailable) {
-        answer = account.deposit(4).await;
+    // The retry runs on a new connection, so only the first call may meet the old one.
+    match account.deposit(4).await {
+        Ok(7) => {}
+        Err(CallError::Unavailable) => {
+            let retried = account.deposit(4).await;
+            assert_eq!(retried, Ok(7), "the owner kept its activation");
+        }
+        other => panic!("unexpected first answer: {other:?}"),
     }
-
-    assert_eq!(answer, Ok(7), "the owner kept its activation");
 }

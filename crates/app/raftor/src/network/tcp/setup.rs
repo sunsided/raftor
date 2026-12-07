@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use super::ClusterTraffic;
 use super::Local;
 use super::Shared;
+use crate::network::raft::ClusterPeer;
 use crate::network::receive;
 
 /// How long a new connection may take to connect, protect and introduce itself, in either
@@ -30,8 +31,8 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 enum Accepted {
     /// Grain calls, for the handler.
     Grain(Box<dyn Stream>, Handler),
-    /// Control-plane RPCs; the flag says whether the peer is a member of a cluster.
-    Cluster(Box<dyn Stream>, ClusterTraffic, bool),
+    /// Control-plane RPCs from the peer the handshake named.
+    Cluster(Box<dyn Stream>, ClusterTraffic, ClusterPeer),
 }
 
 impl Shared {
@@ -92,7 +93,7 @@ impl Shared {
                 Ok(Accepted::Grain(stream, handler)) => {
                     Box::pin(raftor_transport::serve(stream, handler, &self.runtime))
                 }
-                Ok(Accepted::Cluster(stream, traffic, member)) => traffic(stream, member),
+                Ok(Accepted::Cluster(stream, traffic, peer)) => traffic(stream, peer),
                 Err(error) => {
                     tracing::debug!(%error, "a connection was refused");
                     return;
@@ -134,8 +135,11 @@ impl Shared {
                     .cluster_traffic
                     .get()
                     .ok_or_else(|| refused("the control plane is not served here"))?;
-                let member = !theirs.cluster.is_nil();
-                Ok(Accepted::Cluster(stream, Arc::clone(traffic), member))
+                let peer = ClusterPeer {
+                    node: theirs.node,
+                    stated_cluster: !theirs.cluster.is_nil(),
+                };
+                Ok(Accepted::Cluster(stream, Arc::clone(traffic), peer))
             }
         }
     }
