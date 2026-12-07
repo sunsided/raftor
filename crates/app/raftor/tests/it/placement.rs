@@ -425,7 +425,7 @@ async fn a_host_that_goes_hands_the_grain_on() {
     assert_eq!(hit(&nodes[1]).await, 1, "placed anew on node 3");
     assert!(
         start.elapsed() >= WAIT.saturating_sub(Duration::from_millis(10)),
-        "no wait"
+        "the death skipped the wait"
     );
     assert_eq!(hit(&nodes[0]).await, 2);
     assert_eq!(activations(&nodes), [0, 1]);
@@ -440,8 +440,9 @@ async fn a_host_that_goes_hands_the_grain_on() {
     let start = tokio::time::Instant::now();
     assert_eq!(hit(&nodes[1]).await, 1, "placed anew on node 3");
     assert!(
+        // The wait runs from the death; the removal's commit spends some of it first.
         start.elapsed() >= WAIT.saturating_sub(Duration::from_millis(30)),
-        "no wait after the removal"
+        "the removal skipped the wait"
     );
 }
 
