@@ -168,8 +168,8 @@ impl Formation {
         }
     }
 
-    /// This formation, made [`Formation::with_grains`], with [`Counter`] records in replica
-    /// groups (issue #130): no store is shared, so only the groups carry a counter from one
+    /// [`Formation::with_grains`], with [`Counter`] records in replica groups (issue #130):
+    /// no store is shared, so only the groups carry a counter from one
     /// owner to the next.
     ///
     /// # Panics
@@ -432,6 +432,7 @@ impl HostStart {
             &self.config,
         )
         .await?;
+        // Storage of its own: a shared store would serve the record without the groups.
         Ok(builder
             .storage(Arc::new(MemoryStorage::new()))
             .replicate::<Counter>()

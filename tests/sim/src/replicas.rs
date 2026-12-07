@@ -232,7 +232,7 @@ impl Transport for SimTransport {
             write(&mut stream, &encode(&frame)?).await?;
             let reply: Result<GroupReply, String> = decode(&read(&mut stream).await?)?;
 
-            reply.map_err(|refusal| io::Error::new(io::ErrorKind::PermissionDenied, refusal))
+            reply.map_err(|refusal| io::Error::other(format!("the group refused: {refusal}")))
         })
     }
 }
