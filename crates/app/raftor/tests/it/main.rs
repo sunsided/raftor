@@ -13,6 +13,8 @@ mod gate;
 mod gateway;
 mod idle;
 mod lease;
+#[cfg(test)]
+mod lobby;
 mod migration;
 mod one_way;
 mod placement;
