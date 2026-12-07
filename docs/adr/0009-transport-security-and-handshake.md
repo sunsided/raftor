@@ -230,3 +230,18 @@ reject mismatches.
     Under loss, TCP's tail sits at its 200 ms minimum retransmission timeout. QUIC's
     tail stays under 10 ms. Without loss, QUIC costs about 1 ms more per call. Opening
     a stream per call costs more than writing a frame. TCP stays the default.
+- 2026-12-07: The admin endpoint (issue #126) is plain HTTP on an address of its own,
+  `RAFTOR_ADMIN_LISTEN`, and is off when that is unset. It never shares the grain or
+  cluster port, and it has no `TrafficKind`, so nothing in it can reach either
+  protocol. It answers `GET` only and changes nothing, but it shows the cluster's
+  membership and shard table to anyone who can connect. It has no TLS and no
+  authentication. Bind it to loopback or to a pod-local address. With the `sql`
+  feature, `/api/sql?q=` runs a query on a fresh in-memory SQLite database that holds
+  the same tables. An authorizer allows only reading and an allow-list of aggregate,
+  string and number functions. `ATTACH`, `PRAGMA`, DDL, writes and every other
+  function, `load_extension` among them, fail. Value size (1 KiB), query length and result rows are capped. A query
+  stops after 200 ms on the runtime's clock, and only one runs at a time, so at most
+  one runtime worker is blocked, and for less than the shortest election timeout.
+  DataFusion,
+  which issue #126 named, was not used: it pulls in three crates that `cargo deny`
+  flags as unmaintained (`chrono`, `chrono-tz`, `humantime`).

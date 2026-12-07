@@ -39,6 +39,7 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 rcgen = "0.14.11"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = "1.0.157"
 timebridge = "0.1.0"
 timebridge-clock = "0.1.0"
 proptest = "1.9"

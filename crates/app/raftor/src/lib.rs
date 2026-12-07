@@ -186,6 +186,12 @@ impl Node {
         self.host.interfaces()
     }
 
+    /// The node's activations, without keeping them alive: for the admin endpoint, which
+    /// may outlive the node.
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Host> {
+        Arc::downgrade(&self.host)
+    }
+
     /// Run `call`, which another node encoded ([`__private::wire`]), here, and return its
     /// encoded reply. The transport between nodes calls this.
     ///

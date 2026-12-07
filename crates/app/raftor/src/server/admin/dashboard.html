@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Raftor node</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
+  h2 { margin-top: 2rem; font-size: 1.1rem; }
+  table { border-collapse: collapse; }
+  th, td { padding: 0.25rem 0.75rem; border-bottom: 1px solid #ddd; text-align: left; font-variant-numeric: tabular-nums; }
+  th { font-weight: 600; }
+  .note { color: #666; }
+</style>
+</head>
+<body>
+<h1>Raftor node</h1>
+<p class="note">This node's view of the cluster. It reloads every 5 seconds.</p>
+<h2>Members</h2>
+<table id="members"></table>
+<h2>Handoffs</h2>
+<table id="handoffs"></table>
+<h2>Activations on this node</h2>
+<table id="activations"></table>
+<h2>Shards</h2>
+<table id="shards"></table>
+<script>
+  // Fills the table with id `name` from /api/<name>, as text only.
+  async function fill(name) {
+    const table = document.getElementById(name);
+    const rows = await (await fetch("/api/" + name)).json();
+    table.replaceChildren();
+    if (rows.length === 0) {
+      table.insertRow().insertCell().textContent = "none";
+      return;
+    }
+    const head = table.createTHead().insertRow();
+    for (const key of Object.keys(rows[0])) {
+      const th = document.createElement("th");
+      th.textContent = key;
+      head.appendChild(th);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+      const tr = body.insertRow();
+      for (const value of Object.values(row)) {
+        tr.insertCell().textContent = value === null ? "" : String(value);
+      }
+    }
+  }
+
+  // Reloads every table.
+  function refresh() {
+    for (const name of ["members", "handoffs", "activations", "shards"]) {
+      fill(name).catch((error) => {
+        document.getElementById(name).replaceChildren();
+        document.getElementById(name).insertRow().insertCell().textContent = String(error);
+      });
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 5000);
+</script>
+</body>
+</html>

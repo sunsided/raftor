@@ -20,6 +20,7 @@
 //! there. [`FjallStorage`](crate::FjallStorage) keeps state on disk, on one node only, so
 //! [`Server::start`] refuses it when the configuration names a larger cluster (ADR 0007).
 
+mod admin;
 mod config;
 
 use std::fmt;
@@ -34,7 +35,7 @@ use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_control::RaftLease;
 use raftor_domain::control::Command;
-use raftor_domain::control::ControlView as _;
+use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
 use raftor_domain::multiaddr;
@@ -130,6 +131,8 @@ pub struct Server {
     runtime: RuntimeRef,
     /// Its configuration, with the ports its listeners got.
     config: ServerConfig,
+    /// Where its admin endpoint listens, if it has one.
+    admin: Option<std::net::SocketAddr>,
 }
 
 /// Why a server did not start or stop cleanly.
@@ -187,14 +190,7 @@ impl Server {
         config: &ServerConfig,
         register: impl FnOnce(NodeBuilder) -> NodeBuilder,
     ) -> Result<Self, ServerError> {
-        let security = security::resolve(&config.security, config.cluster_size())
-            .map_err(ServerError::Security)?;
-        let quic = std::iter::once(&config.listen)
-            .chain(&config.cluster_listen)
-            .any(|address| address.starts_with(security::QUIC));
-        if quic && security.quic().is_none() {
-            return Err(ServerError::Security(SecurityError::QuicNeedsTls));
-        }
+        let security = resolve_security(config)?;
         let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
         let listener = Listener::bind(&config.listen).await?;
@@ -206,6 +202,7 @@ impl Server {
             Some(listener) => listener.port()?,
             None => None,
         };
+        let admin = admin::bind(config.admin_listen.as_deref()).await?;
         let config = &config.with_bound_ports(listener.port()?, cluster_port);
 
         let slot = Arc::new(OnceLock::new());
@@ -228,6 +225,12 @@ impl Server {
         let node = builder.build();
         network.serve_control(Arc::clone(&control));
         serve(&network, listener, cluster_listener, config, &*runtime);
+        let admin_address = admin.map(|(admin, address)| {
+            let view: Arc<dyn ControlView> = control.clone();
+            let serve = admin::serve(admin, view, node.downgrade(), Arc::clone(&runtime));
+            runtime.spawn(Box::pin(serve));
+            address
+        });
 
         let server = Self {
             id,
@@ -236,6 +239,7 @@ impl Server {
             node,
             runtime,
             config: config.clone(),
+            admin: admin_address,
         };
         server.join(config).await?;
         server.run_background();
@@ -253,6 +257,12 @@ impl Server {
     #[must_use]
     pub fn address(&self) -> &str {
         self.config.membership_address()
+    }
+
+    /// Where this node's admin endpoint listens, with the port it got; `None` without one.
+    #[must_use]
+    pub fn admin_address(&self) -> Option<std::net::SocketAddr> {
+        self.admin
     }
 
     /// Where this node serves grain calls.
@@ -387,6 +397,25 @@ fn serve(
             .serve_only(cluster_listener, TrafficKind::Cluster)
             .await;
     }));
+}
+
+/// The security that `config` names, checked to serve every address it gives.
+///
+/// # Errors
+///
+/// [`ServerError::Security`] when the settings do not resolve, or a QUIC address runs
+/// without TLS.
+fn resolve_security(config: &ServerConfig) -> Result<security::Security, ServerError> {
+    let security = security::resolve(&config.security, config.cluster_size())
+        .map_err(ServerError::Security)?;
+    let quic = std::iter::once(&config.listen)
+        .chain(&config.cluster_listen)
+        .any(|address| address.starts_with(security::QUIC));
+    if quic && security.quic().is_none() {
+        return Err(ServerError::Security(SecurityError::QuicNeedsTls));
+    }
+
+    Ok(security)
 }
 
 /// A Raft instance for node `id`, its log in the data directory, its RPCs over `network`.
