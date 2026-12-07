@@ -43,17 +43,24 @@ pub(crate) fn batched(exporter: impl SpanExporter + 'static) -> SdkTracerProvide
 pub fn init_with_exporter(
     exporter: impl SpanExporter + 'static,
 ) -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
+    let filters = filters()?;
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter)
         .with_resource(Resource::builder().with_service_name(SERVICE).build())
         .build();
-    install(crate::filter()?, provider)
+    install(filters, provider)
 }
 
-/// Install a global subscriber that prints to stderr what `filter` lets through, and
-/// exports through `provider` what [`TRACE_ENV`] lets through.
+/// The filters of printed and of exported spans, read before any exporter starts, so a bad
+/// value fails before the SDK spawns its threads.
+pub(crate) fn filters() -> Result<(EnvFilter, EnvFilter), Box<dyn Error + Send + Sync>> {
+    Ok((crate::filter()?, trace_filter()?))
+}
+
+/// Install a global subscriber that prints to stderr what the first of `filters` lets
+/// through, and exports through `provider` what the second lets through.
 pub(crate) fn install(
-    filter: EnvFilter,
+    (filter, trace_filter): (EnvFilter, EnvFilter),
     provider: SdkTracerProvider,
 ) -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
     let tracer = provider.tracer(SERVICE);
@@ -62,7 +69,7 @@ pub(crate) fn install(
         .with_filter(filter);
     let export = tracing_opentelemetry::layer()
         .with_tracer(tracer)
-        .with_filter(trace_filter()?);
+        .with_filter(trace_filter);
     tracing_subscriber::registry()
         .with(print)
         .with(export)
@@ -111,6 +118,6 @@ pub(crate) fn follow(span: &tracing::Span, parent: W3cContext) {
         TraceState::default(),
     );
     if let Err(error) = span.set_parent(Context::new().with_remote_span_context(remote)) {
-        tracing::debug!(%error, "joining the caller's trace failed");
+        tracing::debug!(%error, "the span did not join the caller's trace");
     }
 }

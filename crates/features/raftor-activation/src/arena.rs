@@ -61,7 +61,7 @@ pub(crate) enum Envelope<G: Grain> {
         /// The call's deadline and cancellation.
         control: CallControl,
         /// The span the call was made in, the parent of its turn's span, so the turn joins
-        /// the caller's trace; none when the caller was in no span.
+        /// the caller's trace; [`tracing::Span::none`] when the caller was in no span.
         caller: tracing::Span,
     },
     /// A timer firing; always an exclusive turn.

@@ -67,10 +67,11 @@ impl Drop for Telemetry {
 pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
     #[cfg(feature = "otlp")]
     if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some() {
+        let filters = otlp::filters()?;
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
-        return otlp::install(filter()?, otlp::batched(exporter));
+        return otlp::install(filters, otlp::batched(exporter));
     }
 
     tracing_subscriber::registry()

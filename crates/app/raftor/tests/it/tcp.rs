@@ -257,26 +257,33 @@ async fn a_call_carries_its_trace_across_nodes() {
     let deposit = async { account.deposit(3).await }.instrument(client);
     assert_eq!(deposit.await, Ok(3));
 
-    let trace_of = |name: &str| {
-        let spans = exporter.get_finished_spans().unwrap();
-        spans
-            .iter()
-            .find(|span| span.name == name)
-            .map(|span| span.span_context.trace_id())
-    };
+    // The owner ends its spans after it sent the reply, on its own task over a real
+    // socket, so the test waits for them with a bound.
+    let names = ["client", "call", "remote call", "turn"];
     let mut traces = Vec::new();
     for _ in 0..100 {
-        traces = ["client", "call", "remote call", "turn"]
-            .map(trace_of)
-            .to_vec();
-        if traces.iter().all(Option::is_some) {
+        let spans = exporter.get_finished_spans().unwrap();
+        traces = names
+            .iter()
+            .filter_map(|name| spans.iter().find(|span| span.name == *name))
+            .map(|span| span.span_context.trace_id())
+            .collect();
+        if traces.len() == names.len() {
             break;
         }
+
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let client = traces[0].expect("the client span was exported");
-    for (name, trace) in ["call", "remote call", "turn"].iter().zip(&traces[1..]) {
-        assert_eq!(*trace, Some(client), "the {name} span is in another trace");
+    let [client, rest @ ..] = traces.as_slice() else {
+        panic!("no span was exported in time");
+    };
+    assert_eq!(
+        traces.len(),
+        names.len(),
+        "only some spans were exported in time"
+    );
+    for (name, trace) in names.iter().skip(1).zip(rest) {
+        assert_eq!(trace, client, "the {name} span is in another trace");
     }
 }
