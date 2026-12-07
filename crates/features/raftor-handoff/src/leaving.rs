@@ -23,8 +23,9 @@ pub(crate) fn moves(state: &ControlState) -> Vec<(u64, NodeId)> {
             continue;
         }
 
-        let Some(to) = least_loaded_from(state, &load, shard.owner) else {
-            break;
+        // None for a replicated shard none of whose other replicas is active: it waits.
+        let Some(to) = least_loaded_from(state, &load, shard) else {
+            continue;
         };
         if let Some(count) = load.get_mut(&to) {
             *count = count.saturating_add(1);
@@ -71,6 +72,42 @@ mod tests {
         state.apply(3, Command::Join { node: NodeId(3) }).unwrap();
         state.apply(4, Command::Drain { node: NodeId(1) }).unwrap();
         state
+    }
+
+    /// A leaving owner hands its replicated shard to a replica only (ADR 0015).
+    #[test]
+    fn a_replicated_shard_leaves_to_a_replica() {
+        let mut state = ControlState::default();
+        let bootstrap = Command::Bootstrap {
+            cluster_id: Uuid::from_u128(1),
+            node: NodeId(1),
+            settings: Settings { voters: 3 },
+        };
+        state.apply(1, bootstrap).unwrap();
+        for (index, node) in (2..).zip(2..=4) {
+            state
+                .apply(index, Command::Join { node: NodeId(node) })
+                .unwrap();
+        }
+        let shard = state.shards().next().unwrap().first;
+        let replicate = Command::Replicate {
+            shard,
+            replicas: [1, 3, 4].map(NodeId).into(),
+        };
+        state.apply(5, replicate).unwrap();
+        state.apply(6, Command::Drain { node: NodeId(1) }).unwrap();
+
+        let plan = moves(&state);
+        let to = plan
+            .iter()
+            .find(|(first, _)| *first == shard)
+            .map(|(_, to)| *to);
+        assert!(matches!(to, Some(NodeId(3 | 4))), "{to:?}");
+        assert_eq!(
+            plan.len(),
+            state.shards().count(),
+            "every shard still moves"
+        );
     }
 
     /// Nothing moves while no node is leaving.

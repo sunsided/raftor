@@ -177,9 +177,11 @@ fn busy_shard(state: &ControlState, loads: &BTreeMap<u64, Load>, split_above: u6
         .iter()
         .filter(|(_, load)| load.calls.saturating_sub(load.hottest) > split_above)
         .filter(|&(&first, _)| {
-            state
-                .shard(first)
-                .is_some_and(|shard| shard.first < shard.last)
+            // A replicated shard is not split (ADR 0015).
+            state.replicas(first).is_none()
+                && state
+                    .shard(first)
+                    .is_some_and(|shard| shard.first < shard.last)
         })
         .max_by_key(|&(&first, load)| (load.calls, std::cmp::Reverse(first)))
         .map(|(&first, _)| first)
@@ -187,7 +189,8 @@ fn busy_shard(state: &ControlState, loads: &BTreeMap<u64, Load>, split_above: u6
 
 /// Each active node, by `measure` of its shards descending (the lower id first on a tie),
 /// paired with the node least by `measure` among the others at least as new as it
-/// ([`ControlState::at_least_as_new`]); a node without such a peer is left out. Trying a
+/// ([`ControlState::at_least_as_new`]) that may own one of its shards
+/// ([`ControlState::may_own`]); a node without such a peer is left out. Trying a
 /// source after the fullest lets older nodes balance among themselves while the newest
 /// holds the most shards, which may not flow back to them.
 fn pairs<'a>(
@@ -201,9 +204,11 @@ fn pairs<'a>(
     sources
         .into_iter()
         .filter_map(|(&source, shards)| {
+            let may_take = |node: NodeId| shards.iter().any(|&shard| state.may_own(shard, node));
             let (&target, target_shards) = owned
                 .iter()
                 .filter(|&(&node, _)| node != source && state.at_least_as_new(node, source))
+                .filter(|&(&node, _)| may_take(node))
                 .min_by_key(|&(node, shards)| (measure(shards), *node))?;
             let gap = measure(shards).saturating_sub(measure(target_shards));
             Some((shards.as_slice(), target, gap))
@@ -212,18 +217,20 @@ fn pairs<'a>(
 }
 
 /// A move from the node owning the most shards to the one owning the fewest of those at
-/// least as new, while they differ by more than one; the shard moved is its owner's last.
-/// When that pair is balanced, the next fullest node is tried.
+/// least as new, while they differ by more than one; the shard moved is its owner's last
+/// that the target may own ([`ControlState::may_own`]). When that pair is balanced, or has
+/// no such shard, the next fullest node is tried.
 fn by_count(state: &ControlState, owned: &BTreeMap<NodeId, Vec<u64>>) -> Option<Move> {
     let count = |shards: &[u64]| u64::try_from(shards.len()).unwrap_or(u64::MAX);
     pairs(state, owned, count)
         .into_iter()
-        .find(|&(_, _, gap)| gap > 1)
-        .and_then(|(shards, to, _)| {
-            Some(Move::Handoff {
-                shard: *shards.last()?,
-                to,
-            })
+        .filter(|&(_, _, gap)| gap > 1)
+        .find_map(|(shards, to, _)| {
+            let shard = *shards
+                .iter()
+                .rev()
+                .find(|&&shard| state.may_own(shard, to))?;
+            Some(Move::Handoff { shard, to })
         })
 }
 
@@ -253,7 +260,7 @@ fn by_load(
             let shard = shards
                 .iter()
                 .copied()
-                .filter(|&shard| (1..gap).contains(&calls(shard)))
+                .filter(|&shard| (1..gap).contains(&calls(shard)) && state.may_own(shard, to))
                 .max_by_key(|&shard| (calls(shard), std::cmp::Reverse(shard)))?;
             Some(Move::Handoff { shard, to })
         })
@@ -383,6 +390,33 @@ mod tests {
         log.settle();
         let counts = log.counts();
         assert_eq!(counts.get(&NodeId(4)), Some(&64), "{counts:?}");
+    }
+
+    /// Replicated shards move only among their replicas, and do not split (ADR 0015).
+    #[test]
+    fn replicated_shards_balance_among_replicas() {
+        let mut log = founded(&[2, 3, 4]);
+        let firsts = shards_of(&log, 1);
+        for &shard in &firsts {
+            log.apply(Command::Replicate {
+                shard,
+                replicas: [1, 2, 3].map(NodeId).into(),
+            });
+        }
+        let busy_move = log.next(&busy(&firsts[..1], 5_000));
+        assert!(
+            !matches!(busy_move, Some(Move::Split { .. })),
+            "{busy_move:?}"
+        );
+
+        log.settle();
+        let counts = log.counts();
+        assert_eq!(counts.get(&NodeId(4)), None, "{counts:?}");
+        let held: Vec<usize> = [1, 2, 3].map(|node| counts[&NodeId(node)]).into();
+        assert!(
+            held.iter().all(|&count| count.abs_diff(85) <= 1),
+            "{counts:?}"
+        );
     }
 
     /// Nothing moves while a dead node still owns shards; the crash path goes first.

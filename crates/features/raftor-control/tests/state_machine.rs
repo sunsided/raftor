@@ -116,24 +116,31 @@ mod state_machine {
         assert_eq!(restored.current(), machine.current());
     }
 
-    /// A snapshot written before members had incarnations (format 2, issue #127) still
-    /// installs: its bytes are this format's without the last field, an empty map.
+    /// Snapshots written before shards had replicas (format 3, issue #130), before members
+    /// had incarnations (format 2, issue #127) and before they stated versions (format 1,
+    /// issue #123) still install: their bytes are this format's without the last fields,
+    /// each an empty map.
     #[tokio::test]
-    async fn snapshot_before_incarnations_installs() {
+    async fn older_snapshots_install() {
         let mut machine = Machine::default();
         apply(&mut machine, 1, bootstrap()).await;
         let snapshot = machine.build_snapshot().await.unwrap();
-        let mut data = snapshot.snapshot.into_inner();
-        assert_eq!(data.pop(), Some(0), "the empty map of incarnations ends it");
-        *data.first_mut().unwrap() = 2;
+        let current = snapshot.snapshot.into_inner();
 
-        let mut restored = Machine::default();
-        restored
-            .install_snapshot(&snapshot.meta, std::io::Cursor::new(data))
-            .await
-            .unwrap();
+        for (format, missing) in [(3, 1), (2, 2), (1, 3)] {
+            let mut data = current.clone();
+            for _ in 0..missing {
+                assert_eq!(data.pop(), Some(0), "an empty map ends format {format}");
+            }
+            *data.first_mut().unwrap() = format;
 
-        assert_eq!(restored.current(), machine.current());
+            let mut restored = Machine::default();
+            restored
+                .install_snapshot(&snapshot.meta, std::io::Cursor::new(data))
+                .await
+                .unwrap();
+            assert_eq!(restored.current(), machine.current(), "format {format}");
+        }
     }
 
     /// A member's stated versions survive a snapshot, and a later statement replaces them.
