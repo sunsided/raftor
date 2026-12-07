@@ -183,5 +183,5 @@ reject mismatches.
     mode: the process umask and the directory's permissions decide.
   - Binding replaces a socket file that no listener answers on, left by a node that is
     gone (a connect is refused); it refuses a live socket, a socket it may not connect to,
-    and a path that is not a socket. Dropping the listener removes the file. A process
-    that exits without dropping it leaves the file behind, which the next bind replaces.
+    and a path that is not a socket. Dropping the listener removes the file, unless the
+    process exits first; the next bind replaces a file that a gone listener left.
