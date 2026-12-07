@@ -85,10 +85,13 @@ struct Hooks {
     activate: Option<Hook>,
     /// `#[reminder]`.
     reminder: Option<Hook>,
+    /// `#[dehydrate]`.
+    dehydrate: Option<Hook>,
+    /// `#[rehydrate]`.
+    rehydrate: Option<Hook>,
 }
 
-/// Take the `#[method]`, `#[timer]`, `#[reminder]` and `#[activate]` functions out of
-/// `item`'s attributes.
+/// Take the `#[method]` and hook functions out of `item`'s attributes.
 fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Hooks)> {
     let (mut methods, mut hooks) = (Vec::new(), Hooks::default());
     for impl_item in &mut item.items {
@@ -106,6 +109,10 @@ fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Hooks)> {
             set_once(&mut hooks.reminder, hook, function.sig.span(), "reminder")?;
         } else if let Some(hook) = Hook::take(function, "activate")? {
             set_once(&mut hooks.activate, hook, function.sig.span(), "activate")?;
+        } else if let Some(hook) = Hook::take(function, "dehydrate")? {
+            set_once(&mut hooks.dehydrate, hook, function.sig.span(), "dehydrate")?;
+        } else if let Some(hook) = Hook::take(function, "rehydrate")? {
+            set_once(&mut hooks.rehydrate, hook, function.sig.span(), "rehydrate")?;
         }
     }
 
@@ -243,14 +250,13 @@ fn grain_impl(
         unconfirmed,
         local,
         placement,
+        immovable,
     } = args;
     let variants: Vec<_> = methods.iter().map(|m| &m.variant).collect();
     let kinds = methods.iter().map(Method::kind_tokens);
     let ids = methods.iter().map(|m| m.id);
     let dispatch = dispatch_fns(request, methods);
-    let timer = hooks.timer.as_ref().map(Hook::timer_fn);
-    let reminder = hooks.reminder.as_ref().map(Hook::reminder_fn);
-    let activate = hooks.activate.as_ref().map(Hook::activate_fn);
+    let hooks = hook_fns(hooks);
     let wire = (!local).then(|| wire::wire_fns(request, methods));
 
     quote! {
@@ -262,6 +268,7 @@ fn grain_impl(
             const PARALLEL: bool = #parallel;
             const UNCONFIRMED: bool = #unconfirmed;
             const PLACEMENT: #private::Placement = #private::Placement::#placement;
+            const IMMOVABLE: bool = #immovable;
 
             type State = #state;
             type Request = #request;
@@ -289,11 +296,26 @@ fn grain_impl(
 
             #dispatch
 
-            #timer
-            #reminder
-            #activate
+            #hooks
             #wire
         }
+    }
+}
+
+/// The `Grain` functions that call the grain's hooks, for the hooks it has.
+fn hook_fns(hooks: &Hooks) -> TokenStream {
+    let timer = hooks.timer.as_ref().map(Hook::timer_fn);
+    let reminder = hooks.reminder.as_ref().map(Hook::reminder_fn);
+    let activate = hooks.activate.as_ref().map(Hook::activate_fn);
+    let dehydrate = hooks.dehydrate.as_ref().map(Hook::dehydrate_fn);
+    let rehydrate = hooks.rehydrate.as_ref().map(Hook::rehydrate_fn);
+
+    quote! {
+        #timer
+        #reminder
+        #activate
+        #dehydrate
+        #rehydrate
     }
 }
 

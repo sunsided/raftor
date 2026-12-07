@@ -161,6 +161,9 @@ mod server;
 pub struct Node {
     /// The activations.
     host: Arc<Host>,
+    /// Calls to other nodes, and how long a migration waits; `None` for a node without a
+    /// cluster.
+    outbound: Option<(Arc<Outbound>, Duration)>,
 }
 
 impl Node {
@@ -184,6 +187,34 @@ impl Node {
     #[must_use]
     pub fn activation_count(&self) -> usize {
         self.host.activation_count()
+    }
+
+    /// Move the single activation of `grain`, a grain of a non-owner [`Placement`], to
+    /// node `to` (issue #128). Its Shard Owner holds the grain's calls while it moves: the
+    /// node running it runs what is queued, hands over the migration context of its
+    /// `#[dehydrate]` hook, and stops; `to` passes the context to its `#[rehydrate]` hook
+    /// when it activates the grain. Returns whether the grain runs on `to` now; `false`
+    /// when the owner refused, as for a grain of [`Placement::Owner`] or
+    /// `#[grain(immovable)]`, a target not active, or a move of the grain under way.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] on a node without a cluster, or when the grain's owner
+    /// is unknown or its shard is moving; a [`CallError`] of the transport when the owner
+    /// cannot be reached.
+    pub async fn migrate(&self, grain: GrainId, to: NodeId) -> Result<bool, CallError> {
+        let (outbound, timeout) = self.outbound.clone().ok_or(CallError::Unavailable)?;
+        let call = RemoteCall {
+            grain,
+            interface: InterfaceId(0),
+            version: 0,
+            method: MethodId(0),
+            args: Vec::new(),
+            chain: raftor_domain::CallChain::root(),
+            timeout: Some(timeout),
+        };
+
+        outbound.migrate(call, to).await
     }
 
     /// The interfaces of the grain types registered here, with the versions each accepts.
@@ -401,7 +432,7 @@ impl NodeBuilder {
         if let Some(lease) = self.lease {
             builder = builder.lease(lease);
         }
-        let mut inbound = None;
+        let (mut inbound, mut outbound) = (None, None);
         if let Some(cluster) = &self.cluster {
             let placements = Placements::new(
                 self.placements,
@@ -411,9 +442,13 @@ impl NodeBuilder {
             );
             let router = Router::placing(Arc::clone(&cluster.view), placements);
             let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
-            let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());
+            let sending: Arc<dyn raftor_domain::remote::Transport> = transport.clone();
+            let receiver =
+                Inbound::new(router.clone(), cluster.id, runtime.clone()).migrating(&sending);
             inbound = Some((receiver, Arc::clone(&transport), router.clone()));
-            builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
+            let sender = Arc::new(Outbound::new(router, cluster.id, transport));
+            outbound = Some((Arc::clone(&sender), self.config.call_timeout));
+            builder = builder.remote(sender);
         }
 
         let host = self
@@ -435,7 +470,7 @@ impl NodeBuilder {
             runtime.spawn(Box::pin(follow));
         }
 
-        Node { host }
+        Node { host, outbound }
     }
 }
 

@@ -419,6 +419,9 @@ async fn load<G: Grain>(
         grain: G::default(),
         state,
     };
+    if let Some(context) = arena.take_context(id) {
+        body.grain.rehydrate(&context);
+    }
 
     let Body { grain, state } = &mut body;
     let control = CallControl::none();

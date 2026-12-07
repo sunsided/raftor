@@ -42,6 +42,9 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     /// Where the Shard Owner activates grains of this type (`#[grain(prefer_local)]`,
     /// issue #127); [`Placement::Owner`] by default.
     const PLACEMENT: Placement = Placement::Owner;
+    /// Whether a single activation of this type stays where it is (`#[grain(immovable)]`,
+    /// issue #128): its owner refuses to migrate it.
+    const IMMOVABLE: bool = false;
 
     /// The persisted Grain State, `state = …`; `()` for a grain that keeps nothing.
     type State: Message + Send + Sync + 'static;
@@ -77,6 +80,19 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     ) -> BoxFuture<'a, Result<(), String>> {
         let _ = ctx;
         Box::pin(async { Ok(()) })
+    }
+
+    /// The migration context of an activation that moves to another node (issue #128),
+    /// taken once its queued turns ran and before it goes: in-memory data the grain wants
+    /// to keep, beyond its persisted state. `#[dehydrate]`; empty by default.
+    fn dehydrate(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Take the migration context that [`Grain::dehydrate`] made on the node the activation
+    /// moved from, before [`Grain::activate`] runs. `#[rehydrate]`; ignores it by default.
+    fn rehydrate(&mut self, context: &[u8]) {
+        let _ = context;
     }
 
     /// Run when the timer `name` fires, as an exclusive turn.

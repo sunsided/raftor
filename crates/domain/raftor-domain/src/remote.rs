@@ -80,7 +80,41 @@ pub struct Request {
     /// Whether the Shard Owner placed the grain on the receiver, which then runs it though
     /// it does not own the shard ([`Response::Placed`]).
     pub granted: bool,
+    /// The generation of the placement a granted request or an [`Op`] other than a call
+    /// acts on (issue #128); 0 otherwise.
+    pub generation: u64,
+    /// What the request asks for.
+    pub op: Op,
 }
+
+/// What a [`Request`] asks of its receiver (issue #128). Every kind carries the route its
+/// sender used and passes the same shard and Epoch check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Op {
+    /// Run the call.
+    #[default]
+    Call,
+    /// To the Shard Owner: move the grain's single activation to `to`. Answered with a
+    /// [`Response::Reply`] of one byte, [`MIGRATED`] or [`REFUSED`].
+    Migrate {
+        /// The node to move it to.
+        to: NodeId,
+    },
+    /// To the node running the grain under the placement of the request's generation:
+    /// stop it, run what is queued, and answer with its migration context: a
+    /// [`Response::Reply`] of [`MIGRATED`] followed by the context, or of [`REFUSED`] for a
+    /// grain that does not move.
+    Release,
+    /// To the node the grain moves to: run it under the request's generation, starting
+    /// from the migration context in the call's arguments.
+    Adopt,
+}
+
+/// The first byte of a migration answer that succeeded.
+pub const MIGRATED: u8 = 1;
+
+/// The first byte of a migration answer that was refused.
+pub const REFUSED: u8 = 0;
 
 /// What a node answers to a [`Request`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +138,8 @@ pub enum Response {
     Placed {
         /// The node that runs the grain.
         node: NodeId,
+        /// The generation of this placement, which the granted request carries.
+        generation: u64,
     },
 }
 

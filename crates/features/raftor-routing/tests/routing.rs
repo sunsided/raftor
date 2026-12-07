@@ -195,6 +195,8 @@ mod routing {
             table_version: route.table_version,
             from: NodeId(9),
             granted: false,
+            generation: 0,
+            op: raftor_domain::remote::Op::Call,
         }
     }
 
@@ -360,7 +362,13 @@ mod routing {
         let answer = owner
             .admit(&from_two(&state, Duration::from_secs(10), false))
             .await;
-        assert_eq!(answer, Err(Response::Placed { node: NodeId(2) }));
+        assert_eq!(
+            answer,
+            Err(Response::Placed {
+                node: NodeId(2),
+                generation: 1,
+            })
+        );
         let took = clock.read().duration_since(start);
         assert_eq!(
             took,
