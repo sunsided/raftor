@@ -121,6 +121,14 @@ pub trait GrainStorage: Send + Sync + 'static {
         id: &'a GrainId,
         expected: Etag,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    /// Whether the provider keeps state durably on this node only, as fjall does. A Shard
+    /// that moves to another node would not find its state there, and an old record would
+    /// come back if the Shard moved back. The runtime refuses such a provider in a cluster
+    /// of more than one node (ADR 0007). `false` unless a provider says otherwise.
+    fn single_node_only(&self) -> bool {
+        false
+    }
 }
 
 /// Check a conditional write against the stored version; providers share this rule.

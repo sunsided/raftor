@@ -23,6 +23,7 @@ raftor-membership.workspace = true
 raftor-macros.workspace = true
 raftor-raft-store.workspace = true
 raftor-routing.workspace = true
+raftor-storage.workspace = true
 raftor-rt.workspace = true
 raftor-telemetry.workspace = true
 raftor-transport.workspace = true
@@ -36,6 +37,7 @@ default = ["otlp"]
 otlp = ["raftor-telemetry/otlp"]
 
 [dev-dependencies]
+tempfile.workspace = true
 rcgen.workspace = true
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio"] }
 serde_json = "1.0"

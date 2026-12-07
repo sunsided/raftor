@@ -35,3 +35,16 @@ refuses to start a cluster of more than one node when a grain type uses it.
   needs the exact stored version, which a newer owner's write changes. Every provider's
   tests run it on a fresh store; the in-memory provider does. It writes only to grain
   type `u32::MAX`.
+- 2026-12-07: The fjall provider as built (`raftor::FjallStorage`, crate `raftor-storage`,
+  issue #55).
+  - One `grains` keyspace. A record's key is the grain type id (big-endian) followed by
+    the key's canonical bytes; its value is the Etag (epoch, version; 16 bytes), then the
+    data. A lock makes each conditional check and its write atomic, and every write and
+    clear syncs the journal before it returns.
+  - `GrainStorage::single_node_only` says that a provider keeps state on one node; it is
+    `false` by default and `true` for fjall. `Server::start` refuses such a provider when
+    the configuration names a cluster of more than one node (bootstrap voters, or a seed
+    other than the node itself). The in-memory provider stays allowed in clusters, for
+    tests and examples.
+  - The check runs at startup only. A node that later gets joined by others is not
+    refused.

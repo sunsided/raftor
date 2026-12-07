@@ -113,6 +113,7 @@ pub use raftor_rt::Runtime;
 pub use raftor_rt::RuntimeRef;
 pub use raftor_rt::SimRuntime;
 pub use raftor_rt::TokioRuntime;
+pub use raftor_storage::FjallStorage;
 
 use raftor_activation::Grain;
 use raftor_activation::HostBuilder;
@@ -222,6 +223,15 @@ impl NodeBuilder {
     pub fn storage(mut self, storage: Arc<dyn GrainStorage>) -> Self {
         self.storage = Some(storage);
         self
+    }
+
+    /// Whether the storage set keeps state on this node only, such as [`FjallStorage`],
+    /// which a cluster of more than one node refuses (ADR 0007).
+    #[must_use]
+    pub fn single_node_only(&self) -> bool {
+        self.storage
+            .as_ref()
+            .is_some_and(|storage| storage.single_node_only())
     }
 
     /// Replace the default idle timeout and quarantine policy.

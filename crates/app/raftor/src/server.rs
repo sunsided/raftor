@@ -111,6 +111,11 @@ pub enum ServerError {
     Io(io::Error),
     /// Raft did not start or stop.
     Raft(String),
+    /// The grain storage keeps state on one node, and the cluster has more (ADR 0007).
+    SingleNodeStorage {
+        /// The cluster size the configuration names.
+        cluster_size: usize,
+    },
 }
 
 impl fmt::Display for ServerError {
@@ -119,6 +124,11 @@ impl fmt::Display for ServerError {
             Self::Security(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
             Self::Raft(reason) => write!(f, "Raft failed: {reason}"),
+            Self::SingleNodeStorage { cluster_size } => write!(
+                f,
+                "the grain storage keeps state on one node, but the cluster has \
+                 {cluster_size}; use it on a single node only"
+            ),
         }
     }
 }
@@ -139,7 +149,10 @@ impl Server {
     ///
     /// [`ServerError::Security`] when the security settings are refused, before anything
     /// binds; [`ServerError::Io`] when the data directory, the port or the Raft log fail;
-    /// [`ServerError::Raft`] when Raft does not start or the join fails.
+    /// [`ServerError::Raft`] when Raft does not start or the join fails;
+    /// [`ServerError::SingleNodeStorage`] when `register` sets storage that keeps state on
+    /// one node, such as [`FjallStorage`](crate::FjallStorage), and the configuration names
+    /// a cluster of more than one node.
     pub async fn start(
         config: &ServerConfig,
         register: impl FnOnce(NodeBuilder) -> NodeBuilder,
@@ -167,7 +180,13 @@ impl Server {
             Node::builder()
                 .runtime(Arc::clone(&runtime))
                 .cluster(id, control.clone(), &network);
-        let node = register(builder).build();
+        let builder = register(builder);
+        let cluster_size = config.cluster_size();
+        if cluster_size > 1 && builder.single_node_only() {
+            return Err(ServerError::SingleNodeStorage { cluster_size });
+        }
+
+        let node = builder.build();
         network.serve_control(Arc::clone(&control));
         serve(&network, listener, cluster_listener, config, &*runtime);
 
