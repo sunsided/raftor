@@ -1,12 +1,15 @@
 //! The schema and its migrations.
 //!
 //! `raftor_schema` holds one row: the number of migrations applied. [`migrate`] applies the rest in
-//! one transaction that locks that table, so nodes that start together migrate once.
+//! one transaction under an advisory lock, so nodes that start together migrate once.
 
 use raftor_domain::storage::StorageError;
 use tokio_postgres::Client;
 
 use crate::unavailable;
+
+/// The advisory lock key that serializes migrations: "RFTRSCHM" as a big-endian integer.
+const MIGRATION_LOCK: i64 = 0x5246_5452_5343_484d;
 
 /// Every migration, in order. A released migration never changes; a new one is appended.
 const MIGRATIONS: &[&str] = &["CREATE TABLE raftor_grains (
@@ -25,7 +28,14 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE raftor_grains (
 /// [`StorageError::Unavailable`] when a statement fails, or the database has applied more
 /// migrations than this build knows, which means a newer Raftor wrote it.
 pub(crate) async fn migrate(client: &mut Client) -> Result<(), StorageError> {
-    client
+    let transaction = client.transaction().await.map_err(unavailable)?;
+    // Serializes nodes that migrate at once, before any table exists to lock; released at
+    // commit or rollback.
+    transaction
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .await
+        .map_err(unavailable)?;
+    transaction
         .batch_execute(
             "CREATE TABLE IF NOT EXISTS raftor_schema (
                  one BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (one),
@@ -33,12 +43,6 @@ pub(crate) async fn migrate(client: &mut Client) -> Result<(), StorageError> {
              );
              INSERT INTO raftor_schema (applied) VALUES (0) ON CONFLICT DO NOTHING",
         )
-        .await
-        .map_err(unavailable)?;
-
-    let transaction = client.transaction().await.map_err(unavailable)?;
-    transaction
-        .batch_execute("LOCK TABLE raftor_schema IN EXCLUSIVE MODE")
         .await
         .map_err(unavailable)?;
     let applied: i64 = transaction

@@ -205,9 +205,15 @@ fn from_column(value: i64) -> Result<u64, StorageError> {
     u64::try_from(value).map_err(|_| StorageError::Unavailable(format!("negative counter {value}")))
 }
 
-/// A Postgres failure as [`StorageError::Unavailable`].
-fn unavailable(error: impl std::fmt::Display) -> StorageError {
-    StorageError::Unavailable(error.to_string())
+/// A failure as [`StorageError::Unavailable`], with the server's message for a database
+/// error, which `tokio_postgres` displays only as "db error".
+fn unavailable(error: impl std::error::Error) -> StorageError {
+    let mut reason = error.to_string();
+    if let Some(source) = error.source() {
+        reason = format!("{reason}: {source}");
+    }
+
+    StorageError::Unavailable(reason)
 }
 
 #[cfg(test)]
@@ -226,18 +232,19 @@ mod tests {
         std::env::var("RAFTOR_TEST_POSTGRES").expect("RAFTOR_TEST_POSTGRES names the test database")
     }
 
-    /// The provider passes the conformance suite (E7 AC-3), and connecting again finds the
-    /// schema migrated.
+    /// Nodes that connect at once to an empty database migrate it once and all succeed;
+    /// the provider then passes the conformance suite (E7 AC-3).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Postgres: task test:postgres"]
     async fn passes_the_conformance_suite() {
         let runtime = TokioRuntime::new();
-        let storage = PostgresStorage::connect(&database(), &runtime)
-            .await
-            .unwrap();
-        assert_eq!(conformance::run(&storage).await, Ok(()));
+        let (url, runtime) = (database(), &runtime);
+        let connects = (0..4).map(|_| PostgresStorage::connect(&url, runtime));
+        let mut stores = Vec::new();
+        for storage in futures_util::future::join_all(connects).await {
+            stores.push(storage.expect("a concurrent connect failed"));
+        }
 
-        let again = PostgresStorage::connect(&database(), &runtime).await;
-        assert!(again.is_ok(), "a second connect migrates nothing");
+        assert_eq!(conformance::run(&stores[0]).await, Ok(()));
     }
 }

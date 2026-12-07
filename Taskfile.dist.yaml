@@ -52,8 +52,10 @@ tasks:
       - defer: docker stop {{.NAME}} >/dev/null
       - docker run -d --rm --name {{.NAME}} -e POSTGRES_USER=raftor -e POSTGRES_PASSWORD=raftor -e POSTGRES_DB=raftor -p 127.0.0.1::5432 {{.IMAGE}}
       - |
-        for _ in $(seq 1 30); do
-          docker exec {{.NAME}} pg_isready -U raftor -h 127.0.0.1 >/dev/null 2>&1 && break
+        # The image first runs a temporary server for its init scripts, then restarts.
+        for _ in $(seq 1 60); do
+          docker logs {{.NAME}} 2>&1 | grep -q "PostgreSQL init process complete" &&
+            docker exec {{.NAME}} pg_isready -U raftor -h 127.0.0.1 >/dev/null 2>&1 && break
           sleep 1
         done
         port=$(docker port {{.NAME}} 5432 | head -1 | sed 's/.*://')

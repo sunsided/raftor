@@ -69,9 +69,10 @@ refuses to start a cluster of more than one node when a grain type uses it.
     `version` and `data`. Each conditional write and clear is one statement whose `WHERE`
     clause carries the condition, so Postgres makes it atomic and nodes can share the
     database. A statement that changes no row reads the stored version for the conflict.
-  - `connect` applies the migrations the database lacks, in one transaction that locks
-    the one-row `raftor_schema` table. A database with more migrations than the build
-    knows is refused.
+  - `connect` applies the migrations the database lacks, in one transaction under a
+    transaction-scoped advisory lock, so nodes that connect at once to an empty database
+    migrate it once. The one-row `raftor_schema` table counts the migrations applied. A
+    database with more migrations than the build knows is refused.
   - `tokio-postgres` without TLS; the connection task runs on the node's runtime. The
     provider opens its own socket, outside `raftor_rt::net`, like any database driver; the
     simulation does not use it.
