@@ -119,6 +119,8 @@ fn request() -> Request {
         table_version: 1,
         from: raftor_domain::control::NodeId(2),
         granted: false,
+        generation: 0,
+        op: raftor_domain::remote::Op::Call,
     }
 }
 

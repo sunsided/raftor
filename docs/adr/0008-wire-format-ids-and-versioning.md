@@ -142,3 +142,8 @@ application error from an infrastructure error.
   - Snapshots move to format 3, which adds the incarnations of members. Formats 2 and 1
     still load.
   - The membership RPC 10 asks the leader to commit a `Renew`.
+- 2026-12-07: Migration (issue #128) moves call frames to format 4, so its rollout needs a
+  full restart as well. A call carries the generation of the placement it acts on and an
+  op: a call, or one of the migration's requests (migrate, release, adopt). The `Placed`
+  answer carries the placement's generation. A node on format 3 refuses the frames of
+  format 4.

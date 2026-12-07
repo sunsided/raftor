@@ -1,5 +1,7 @@
 //! [`Inbound`]: the receiver's check that a request's route is current.
 
+use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 use futures_util::future::Either;
@@ -8,9 +10,13 @@ use raftor_domain::BoxFuture;
 use raftor_domain::GrainId;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Status;
+use raftor_domain::remote::MIGRATED;
+use raftor_domain::remote::Op;
 use raftor_domain::remote::Placement;
+use raftor_domain::remote::REFUSED;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
+use raftor_domain::remote::Transport;
 use raftor_rt::RuntimeRef;
 
 use crate::Route;
@@ -31,6 +37,10 @@ pub struct Inbound {
     local: NodeId,
     /// Time, to bound the wait for a newer table.
     runtime: RuntimeRef,
+    /// Carries the requests of a migration this node coordinates as Shard Owner; weak,
+    /// since the transport delivers requests to this node through this check. `None`
+    /// refuses every migration.
+    transport: Option<Weak<dyn Transport>>,
 }
 
 impl Inbound {
@@ -41,7 +51,15 @@ impl Inbound {
             router,
             local,
             runtime,
+            transport: None,
         }
+    }
+
+    /// Coordinate migrations over `transport`, which reaches this node too.
+    #[must_use]
+    pub fn migrating(mut self, transport: &Arc<dyn Transport>) -> Self {
+        self.transport = Some(Arc::downgrade(transport));
+        self
     }
 
     /// Whether this node may run `request`: it owns the request's shard under the request's
@@ -62,60 +80,234 @@ impl Inbound {
     /// [`Response::Stale`] with this node's table version when the route does not match or a
     /// wait ran out.
     pub fn admit(&self, request: &Request) -> BoxFuture<'static, Result<(), Response>> {
-        let (this, grain) = (self.clone(), request.call.grain.clone());
-        let (shard, epoch, version) = (request.shard, request.epoch, request.table_version);
-        let (from, granted) = (request.from, request.granted);
-        let request_timeout = request.call.timeout;
-        let timeout = request_timeout.unwrap_or(ONE_WAY_WAIT);
+        let (this, request) = (self.clone(), request.clone());
 
         Box::pin(async move {
             let started = this.runtime.read();
-            let route = if this.router.current_version() < version {
-                let refresh = std::pin::pin!(this.router.refresh(&grain, version));
-                match select(refresh, this.runtime.sleep(timeout)).await {
-                    Either::Left((route, _)) => route,
-                    Either::Right(((), _)) => this.router.route(&grain),
-                }
-            } else {
-                this.router.route(&grain)
-            };
-
-            let route = route
-                .filter(|route| route.shard == shard && route.epoch == epoch)
-                .ok_or_else(|| this.stale())?;
-            if let Some(to) = route.moving_to {
-                return Err(Response::Moving { to });
-            }
-
-            if granted {
-                return this.take_grant(&grain, route);
+            let route = this.route_of(&request).await?;
+            let (grain, from) = (&request.call.grain, request.from);
+            if request.granted {
+                return this.take_grant(grain, route, &request);
             }
 
             if route.owner != this.local {
                 return Err(this.stale());
             }
 
-            if this.router.placements.of(&grain) == Placement::Owner {
+            if this.router.placements.of(grain) == Placement::Owner {
                 return Ok(());
             }
 
             // A one-way message has no deadline; it may wait out a placement too.
-            let budget = request_timeout
+            let budget = request
+                .call
+                .timeout
                 .unwrap_or_else(|| ONE_WAY_WAIT.saturating_add(this.router.placements.wait()));
             let left =
                 budget.saturating_sub(this.runtime.read().saturating_duration_since(started));
-            this.place(&grain, route, from, left).await
+            this.place(grain, route, from, left).await
         })
     }
 
-    /// Run `grain` here under `route`, as its owner placed it: this node must be active.
-    fn take_grant(&self, grain: &GrainId, route: Route) -> Result<(), Response> {
-        if self.router.view.current().status(self.local) != Some(Status::Active) {
-            return Err(self.stale());
+    /// The route of `request`'s grain, once this node's table is as new as the sender's or
+    /// the wait for it ran out, if it matches the request's shard and Epoch and the shard
+    /// is not moving.
+    async fn route_of(&self, request: &Request) -> Result<Route, Response> {
+        let grain = &request.call.grain;
+        let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
+        let route = if self.router.current_version() < request.table_version {
+            let refresh = std::pin::pin!(self.router.refresh(grain, request.table_version));
+            match select(refresh, self.runtime.sleep(timeout)).await {
+                Either::Left((route, _)) => route,
+                Either::Right(((), _)) => self.router.route(grain),
+            }
+        } else {
+            self.router.route(grain)
+        };
+
+        let route = route
+            .filter(|route| route.shard == request.shard && route.epoch == request.epoch)
+            .ok_or_else(|| self.stale())?;
+        if let Some(to) = route.moving_to {
+            return Err(Response::Moving { to });
         }
 
-        self.router.placements.grant(grain, route);
-        Ok(())
+        Ok(route)
+    }
+
+    /// Run `grain` here under `route`, as its owner placed it in `request`: this node must
+    /// be active, and the placement not stale ([`Placements::accept`]).
+    ///
+    /// [`Placements::accept`]: crate::Placements
+    fn take_grant(&self, grain: &GrainId, route: Route, request: &Request) -> Result<(), Response> {
+        let state = self.router.view.current();
+        let accepted = state.status(self.local) == Some(Status::Active)
+            && self.router.placements.accept(
+                grain,
+                route,
+                request.generation,
+                request.table_version,
+                &state,
+                self.local,
+            );
+
+        accepted.then_some(()).ok_or_else(|| self.stale())
+    }
+
+    /// Whether this node may give up `request`'s grain for a migration: the route matches,
+    /// and it holds no grant newer than the request's generation. From then on it refuses
+    /// calls placed under that generation or an older one ([`Op::Release`]); the caller
+    /// stops the activation.
+    ///
+    /// # Errors
+    ///
+    /// The answer to send instead: as for [`Inbound::admit`], or a [`REFUSED`] reply when
+    /// the release is older than the grant.
+    pub fn release(&self, request: &Request) -> BoxFuture<'static, Result<(), Response>> {
+        let (this, request) = (self.clone(), request.clone());
+
+        Box::pin(async move {
+            let route = this.route_of(&request).await?;
+            let released =
+                this.router
+                    .placements
+                    .release(&request.call.grain, route, request.generation);
+
+            released
+                .then_some(())
+                .ok_or_else(|| Response::Reply(vec![REFUSED]))
+        })
+    }
+
+    /// Run `request`'s grain here, moved from another node ([`Op::Adopt`]). `keep(true)`
+    /// stores the migration context before this node takes the grant, so that no call
+    /// activates the grain without it; `keep(false)` drops it again when the grant is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// The answer to send instead, as for [`Inbound::admit`].
+    pub fn adopt(
+        &self,
+        request: &Request,
+        keep: impl Fn(bool) + Send + 'static,
+    ) -> BoxFuture<'static, Result<(), Response>> {
+        let (this, request) = (self.clone(), request.clone());
+
+        Box::pin(async move {
+            let route = this.route_of(&request).await?;
+            if this.router.view.current().status(this.local) != Some(Status::Active) {
+                return Err(this.stale());
+            }
+
+            keep(true);
+            let taken = this.take_grant(&request.call.grain, route, &request);
+            if taken.is_err() {
+                keep(false);
+            }
+
+            taken
+        })
+    }
+
+    /// As Shard Owner, move the activation of `request`'s grain to node `to`
+    /// ([`Op::Migrate`]), and answer [`MIGRATED`] or [`REFUSED`].
+    ///
+    /// The owner holds calls to the grain while it moves. It asks the node running the
+    /// grain to release it: that answer is the commit point. Then it hands the migration
+    /// context to `to` and places the grain there under a new generation. Without an
+    /// answer, it keeps the grain where it ran, under a new generation, which that node
+    /// accepts again. A grain of [`Placement::Owner`], a target that is not active or older
+    /// than this node, and a second move of the same grain are refused.
+    pub fn migrate(&self, request: &Request, to: NodeId) -> BoxFuture<'static, Response> {
+        let (this, request) = (self.clone(), request.clone());
+
+        Box::pin(async move {
+            let route = match this.route_of(&request).await {
+                Ok(route) if route.owner == this.local => route,
+                Ok(_) => return this.stale(),
+                Err(refusal) => return refusal,
+            };
+
+            Response::Reply(vec![this.move_grain(&request, route, to).await])
+        })
+    }
+
+    /// [`Inbound::migrate`] of `request`'s grain under `route` to `to`.
+    async fn move_grain(&self, request: &Request, route: Route, to: NodeId) -> u8 {
+        let (grain, placements) = (&request.call.grain, &self.router.placements);
+        let state = self.router.view.current();
+        let fits = placements.of(grain) != Placement::Owner
+            && state.status(to) == Some(Status::Active)
+            && state.at_least_as_new(to, self.local);
+        let Some(mut moving) = fits.then(|| placements.begin_move(grain, route)).flatten() else {
+            return REFUSED;
+        };
+
+        let (source, placed_as) = moving.source();
+        if source == to {
+            // Placed anew where it runs: the activation stays, and a node that never took
+            // the last grant, such as after a failed adopt, takes this one.
+            moving.finish(to, placements.next_generation());
+            return MIGRATED;
+        }
+
+        let released = self.ask(source, request, route, Op::Release, placed_as, Vec::new());
+        let Some(context) = released.await else {
+            // Dropping the move keeps the grain on its source.
+            return REFUSED;
+        };
+
+        moving.released(to);
+        let generation = placements.next_generation();
+        let adopted = self.ask(to, request, route, Op::Adopt, generation, context);
+        if adopted.await.is_none() {
+            tracing::warn!(grain = %grain, ?to, "migration context not delivered");
+        }
+        moving.finish(to, generation);
+
+        MIGRATED
+    }
+
+    /// Send `op` for `request`'s grain under `route` and `generation` to node `to`, with
+    /// `context` as its arguments, within the request's time. Returns what follows the
+    /// [`MIGRATED`] byte of the answer; `None` for any other answer or none.
+    async fn ask(
+        &self,
+        to: NodeId,
+        request: &Request,
+        route: Route,
+        op: Op,
+        generation: u64,
+        context: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let transport = self.transport.as_ref()?.upgrade()?;
+        let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
+        let mut call = request.call.clone();
+        call.args = context;
+        call.timeout = Some(timeout);
+        let ask = Request {
+            call,
+            shard: route.shard,
+            epoch: route.epoch,
+            table_version: route.table_version,
+            from: self.local,
+            granted: false,
+            generation,
+            op,
+        };
+
+        let sent = std::pin::pin!(transport.send(to, ask));
+        let Either::Left((Ok(Response::Reply(answer)), _)) =
+            select(sent, self.runtime.sleep(timeout)).await
+        else {
+            return None;
+        };
+
+        match answer.split_first() {
+            Some((&MIGRATED, rest)) => Some(rest.to_vec()),
+            _ => None,
+        }
     }
 
     /// Where this node, owning `grain`'s shard under `route`, runs a call from `from`: here,
@@ -139,7 +331,9 @@ impl Inbound {
                 .decide(grain, route, from, &state, now)
             {
                 Decision::Here => return Ok(()),
-                Decision::There(node) => return Err(Response::Placed { node }),
+                Decision::There(node, generation) => {
+                    return Err(Response::Placed { node, generation });
+                }
                 Decision::Wait(_) | Decision::Renewing if remaining.is_zero() => {
                     return Err(self.stale());
                 }

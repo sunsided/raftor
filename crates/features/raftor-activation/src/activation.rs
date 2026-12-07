@@ -419,6 +419,14 @@ async fn load<G: Grain>(
         grain: G::default(),
         state,
     };
+    if let Some(context) = arena.take_context(id) {
+        let grain = &mut body.grain;
+        if std::panic::catch_unwind(AssertUnwindSafe(|| grain.rehydrate(&context))).is_err() {
+            // Like a lost context: the grain starts from `Default` and its state, no strike.
+            tracing::warn!(grain = %id, "rehydrate hook panicked, context lost");
+            body.grain = G::default();
+        }
+    }
 
     let Body { grain, state } = &mut body;
     let control = CallControl::none();

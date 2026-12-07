@@ -46,7 +46,7 @@
 //! # `#[grain]`
 //!
 //! `#[raftor::grain(type_id = n, interface = n, version = n, min_version = n, state = Type,
-//! parallel, unconfirmed, local)]` goes on the grain type's inherent `impl` block. Only
+//! parallel, unconfirmed, local, prefer_local, immovable)]` goes on the grain type's inherent `impl` block. Only
 //! `type_id` is required; `interface` defaults to `type_id`, `version` to 1, `min_version`
 //! to `version` and `state` to `()`. The type accepts calls of versions
 //! `min_version..=version`, so a new build that keeps an old version's methods serves its
@@ -74,12 +74,23 @@
 //!   counts the ticks that an outage skipped.
 //! - `#[activate] fn name(&mut self, ctx) -> Result<(), String>` runs once the state is
 //!   loaded; an error or panic fails the activation.
+//! - `#[dehydrate] fn name(&mut self) -> Vec<u8>` runs when the activation moves to another
+//!   node ([`Node::migrate`]), after its queued turns; the bytes, its migration context,
+//!   carry in-memory data that is not in the state. A panic loses the context.
+//! - `#[rehydrate] fn name(&mut self, context: &[u8])` takes that context on the node the
+//!   grain moved to, before `#[activate]`; a panic loses the context, and the grain starts
+//!   from its persisted state. Neither hook may be `async`.
 //! - `parallel` runs shared turns as parallel tasks instead of interleaving them on the
 //!   activation's task.
 //! - `unconfirmed` turns the output gate off: replies and one-way messages leave before the
 //!   turn's commit, so a caller may see an effect that a failed commit then undoes.
 //! - `local` keeps every call on its node: arguments and results need not be codec values,
 //!   and a call from another node fails with [`CallError::Unavailable`].
+//! - `prefer_local` activates the grain on the node of the call that activates it, as its
+//!   Shard Owner places it ([`Placement::PreferLocal`]); the owner can move it later
+//!   ([`Node::migrate`]). Not with `local`.
+//! - `immovable` keeps a `prefer_local` grain where it was placed: the owner refuses to
+//!   migrate it.
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.
@@ -161,6 +172,9 @@ mod server;
 pub struct Node {
     /// The activations.
     host: Arc<Host>,
+    /// Calls to other nodes, how long a migration waits, and the time it waits by; `None`
+    /// for a node without a cluster.
+    outbound: Option<(Arc<Outbound>, Duration, RuntimeRef)>,
 }
 
 impl Node {
@@ -184,6 +198,34 @@ impl Node {
     #[must_use]
     pub fn activation_count(&self) -> usize {
         self.host.activation_count()
+    }
+
+    /// Move the single activation of `grain`, a grain of a non-owner [`Placement`], to
+    /// node `to` (issue #128). Its Shard Owner holds the grain's calls while it moves: the
+    /// node running it runs what is queued, hands over the migration context of its
+    /// `#[dehydrate]` hook, and stops; `to` passes the context to its `#[rehydrate]` hook
+    /// when it activates the grain. Returns whether the grain runs on `to` now; `false`
+    /// when the owner refused, as for a grain of [`Placement::Owner`] or
+    /// `#[grain(immovable)]`, a target not active, or a move of the grain under way.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] on a node without a cluster, or when the grain's owner
+    /// is unknown or its shard is moving; [`CallError::Timeout`] after the call timeout;
+    /// a [`CallError`] of the transport when the owner cannot be reached.
+    pub async fn migrate(&self, grain: GrainId, to: NodeId) -> Result<bool, CallError> {
+        let (outbound, timeout, runtime) = self.outbound.clone().ok_or(CallError::Unavailable)?;
+        let call = RemoteCall {
+            grain,
+            interface: InterfaceId(0),
+            version: 0,
+            method: MethodId(0),
+            args: Vec::new(),
+            chain: raftor_domain::CallChain::root(),
+            timeout: Some(timeout),
+        };
+
+        outbound.migrate(call, to, &runtime).await
     }
 
     /// The interfaces of the grain types registered here, with the versions each accepts.
@@ -401,7 +443,7 @@ impl NodeBuilder {
         if let Some(lease) = self.lease {
             builder = builder.lease(lease);
         }
-        let mut inbound = None;
+        let (mut inbound, mut outbound) = (None, None);
         if let Some(cluster) = &self.cluster {
             let placements = Placements::new(
                 self.placements,
@@ -411,9 +453,17 @@ impl NodeBuilder {
             );
             let router = Router::placing(Arc::clone(&cluster.view), placements);
             let transport = Arc::new(Loopback::new(cluster.id, cluster.network.transport()));
-            let receiver = Inbound::new(router.clone(), cluster.id, runtime.clone());
+            let sending: Arc<dyn raftor_domain::remote::Transport> = transport.clone();
+            let receiver =
+                Inbound::new(router.clone(), cluster.id, runtime.clone()).migrating(&sending);
             inbound = Some((receiver, Arc::clone(&transport), router.clone()));
-            builder = builder.remote(Arc::new(Outbound::new(router, cluster.id, transport)));
+            let sender = Arc::new(Outbound::new(router, cluster.id, transport));
+            outbound = Some((
+                Arc::clone(&sender),
+                self.config.call_timeout,
+                runtime.clone(),
+            ));
+            builder = builder.remote(sender);
         }
 
         let host = self
@@ -435,7 +485,7 @@ impl NodeBuilder {
             runtime.spawn(Box::pin(follow));
         }
 
-        Node { host }
+        Node { host, outbound }
     }
 }
 

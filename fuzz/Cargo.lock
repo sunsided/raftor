@@ -712,6 +712,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1328,9 +1329,13 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 name = "raftor"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "openraft",
  "postcard",
  "raftor-activation",
+ "raftor-balancing",
  "raftor-codec",
  "raftor-control",
  "raftor-domain",
@@ -1344,6 +1349,7 @@ dependencies = [
  "raftor-telemetry",
  "raftor-transport",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1360,6 +1366,15 @@ dependencies = [
  "shuttle",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "raftor-balancing"
+version = "0.1.0"
+dependencies = [
+ "raftor-domain",
+ "raftor-rt",
  "tracing",
 ]
 
@@ -1765,6 +1780,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -2640,3 +2668,9 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

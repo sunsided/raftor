@@ -150,7 +150,7 @@ impl Method {
     }
 }
 
-/// A `#[timer]` or `#[activate]` hook.
+/// A `#[timer]`, `#[reminder]`, `#[activate]`, `#[dehydrate]` or `#[rehydrate]` hook.
 pub(crate) struct Hook {
     /// The function name.
     name: syn::Ident,
@@ -175,6 +175,14 @@ impl Hook {
             return Err(syn::Error::new(
                 function.sig.span(),
                 format!("#[{kind}] runs as an exclusive turn and takes `&mut self`"),
+            ));
+        }
+
+        let migrating = kind == "dehydrate" || kind == "rehydrate";
+        if migrating && function.sig.asyncness.is_some() {
+            return Err(syn::Error::new(
+                function.sig.span(),
+                format!("#[{kind}] runs while the activation moves and cannot be `async`"),
             ));
         }
 
@@ -211,6 +219,26 @@ impl Hook {
                 missed: u64,
             ) -> ::raftor::__private::BoxFuture<'a, ()> {
                 ::std::boxed::Box::pin(async move { #call })
+            }
+        }
+    }
+
+    /// `Grain::dehydrate`, calling the hook, which returns the migration context.
+    pub(crate) fn dehydrate_fn(&self) -> TokenStream {
+        let name = &self.name;
+        quote! {
+            fn dehydrate(&mut self) -> ::std::vec::Vec<u8> {
+                Self::#name(self)
+            }
+        }
+    }
+
+    /// `Grain::rehydrate`, calling the hook with the migration context.
+    pub(crate) fn rehydrate_fn(&self) -> TokenStream {
+        let name = &self.name;
+        quote! {
+            fn rehydrate(&mut self, context: &[u8]) {
+                Self::#name(self, context)
             }
         }
     }

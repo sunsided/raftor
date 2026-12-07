@@ -2,17 +2,22 @@
 
 use std::sync::Arc;
 
+use futures_util::future::Either;
+use futures_util::future::select;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::control::NodeId;
+use raftor_domain::remote::MIGRATED;
+use raftor_domain::remote::Op;
 use raftor_domain::remote::Placement;
 use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
+use raftor_rt::RuntimeRef;
 
 use crate::Route;
 use crate::Router;
@@ -37,6 +42,64 @@ impl Outbound {
             local,
             transport,
         }
+    }
+}
+
+impl Outbound {
+    /// Ask the Shard Owner of `call`'s grain to move its activation to node `to` (issue
+    /// #128); `call` names the grain and how long to wait, as `runtime` tells, its method
+    /// and arguments are not used. Returns whether the grain runs on `to` now.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when the grain has no owner, its shard is moving, or the
+    /// route was stale twice; [`CallError::Timeout`] when the time ran out; a
+    /// [`CallError`] of the transport when the owner cannot be reached.
+    pub async fn migrate(
+        &self,
+        call: RemoteCall,
+        to: NodeId,
+        runtime: &RuntimeRef,
+    ) -> Result<bool, CallError> {
+        let timeout = call.timeout.unwrap_or_default();
+        let asked = std::pin::pin!(self.ask_migrate(call, to));
+        match select(asked, runtime.sleep(timeout)).await {
+            Either::Left((answer, _)) => answer,
+            Either::Right(((), _)) => Err(CallError::Timeout),
+        }
+    }
+
+    /// [`Outbound::migrate`] without its time bound.
+    async fn ask_migrate(&self, call: RemoteCall, to: NodeId) -> Result<bool, CallError> {
+        let mut route = self
+            .router
+            .route(&call.grain)
+            .ok_or(CallError::Unavailable)?;
+        for _ in 0..2 {
+            let request = Request {
+                call: call.clone(),
+                shard: route.shard,
+                epoch: route.epoch,
+                table_version: route.table_version,
+                from: self.local,
+                granted: false,
+                generation: 0,
+                op: Op::Migrate { to },
+            };
+            match self.transport.send(route.owner, request).await? {
+                Response::Reply(answer) => return Ok(answer.first() == Some(&MIGRATED)),
+                Response::Stale { table_version } => {
+                    route = self
+                        .router
+                        .refresh(&call.grain, table_version)
+                        .await
+                        .ok_or(CallError::Unavailable)?;
+                }
+                Response::Moving { .. } | Response::Placed { .. } => break,
+            }
+        }
+
+        Err(CallError::Unavailable)
     }
 }
 
@@ -127,7 +190,9 @@ impl Remote for Outbound {
                 };
                 match send(transport.as_ref(), to, call.clone()).await? {
                     Response::Reply(reply) => return Ok(reply),
-                    Response::Placed { node } if placed.is_none() => placed = Some(node),
+                    Response::Placed { node, generation } if placed.is_none() => {
+                        placed = Some((node, generation));
+                    }
                     Response::Placed { .. } => return Err(CallError::Unavailable),
                     Response::Moving { to } => {
                         tracing::debug!(grain = %call.grain, ?to, "shard moving, waiting");
@@ -165,8 +230,9 @@ struct Target {
     route: Route,
     /// The sending node.
     local: NodeId,
-    /// The node the owner placed the grain on; `None` to send to the owner.
-    placed: Option<NodeId>,
+    /// The node the owner placed the grain on, and the generation of that placement;
+    /// `None` to send to the owner.
+    placed: Option<(NodeId, u64)>,
 }
 
 /// Send `call` to `to`'s placed node, granted, or else to its owner, stamped with its route.
@@ -183,9 +249,11 @@ async fn send(
         table_version: route.table_version,
         from: to.local,
         granted: to.placed.is_some(),
+        generation: to.placed.map_or(0, |(_, generation)| generation),
+        op: Op::Call,
     };
 
     transport
-        .send(to.placed.unwrap_or(route.owner), request)
+        .send(to.placed.map_or(route.owner, |(node, _)| node), request)
         .await
 }

@@ -105,6 +105,18 @@ trait ErasedArena: Send + Sync {
         name: String,
         missed: u64,
     ) -> BoxFuture<'static, Result<(), CallError>>;
+
+    /// Whether a grain of this type may move to another node (`#[grain(immovable)]`).
+    fn movable(&self) -> bool;
+
+    /// Stop `id` for a migration and take its context; see [`Arena::release`].
+    fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>>;
+
+    /// Keep the migration `context` of `id`, or drop it for `None`; see [`Arena::adopt`].
+    fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>);
+
+    /// Call off a release of `id`; see [`Arena::keep`].
+    fn keep(&self, id: &GrainId, generation: u64);
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
@@ -156,6 +168,22 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
         Arena::retire(self, moved)
+    }
+
+    fn movable(&self) -> bool {
+        !G::IMMOVABLE
+    }
+
+    fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>> {
+        Arena::release(self, id, generation)
+    }
+
+    fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>) {
+        Arena::adopt(self, id, context);
+    }
+
+    fn keep(&self, id: &GrainId, generation: u64) {
+        Arena::keep(self, id, generation);
     }
 
     /// The call runs under the shorter of the caller's remaining time and this host's call
@@ -421,6 +449,43 @@ impl Host {
                 .remote
                 .as_ref()
                 .is_some_and(|remote| remote.is_remote(grain))
+    }
+
+    /// Whether `grain` may move to another node: its type is registered here and not
+    /// `#[grain(immovable)]` (issue #128).
+    #[must_use]
+    pub fn movable(&self, grain: &GrainId) -> bool {
+        self.by_grain_type
+            .get(&grain.type_id)
+            .is_some_and(|arena| arena.movable())
+    }
+
+    /// Stop the activation of `grain`, placed under `generation`, for a migration (issue
+    /// #128): it runs what is queued and goes. Resolves to its migration context ([`Grain::dehydrate`]), empty when it
+    /// had no activation or its type is not registered here.
+    pub fn release(&self, grain: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>> {
+        match self.by_grain_type.get(&grain.type_id) {
+            Some(arena) => arena.release(grain, generation),
+            None => Box::pin(std::future::ready(Vec::new())),
+        }
+    }
+
+    /// Keep the activation of `grain` that a release older than `generation` is stopping
+    /// (issue #128): a call placed under `generation` shows that the owner placed the grain
+    /// here again after the release ran out of time.
+    pub fn keep(&self, grain: &GrainId, generation: u64) {
+        if let Some(arena) = self.by_grain_type.get(&grain.type_id) {
+            arena.keep(grain, generation);
+        }
+    }
+
+    /// Keep the migration `context` of `grain`, which moved here, for its next activation
+    /// (issue #128), or drop the one kept for `None`; ignored for a type not registered
+    /// here.
+    pub fn adopt(&self, grain: &GrainId, context: Option<Vec<u8>>) {
+        if let Some(arena) = self.by_grain_type.get(&grain.type_id) {
+            arena.adopt(grain, context);
+        }
     }
 
     /// Whether this node may run `grain` without a call that names it, as for a due

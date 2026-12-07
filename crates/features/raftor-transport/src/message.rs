@@ -11,6 +11,8 @@
 //! | Epoch | `u64` |
 //! | table version | `u64` |
 //! | sender | `u64`, the node id of the sender |
+//! | generation | `u64`, of the placement the request acts on |
+//! | op | `u8`: 0 a call, 1 migrate (a `u64` target node follows), 2 release, 3 adopt |
 //! | interface | id `u32`, version `u16` |
 //! | method | `u16` |
 //! | flags | `u8`: bit 0 a deadline follows, bit 1 a trace context follows, bit 2 the owner placed the grain on the receiver |
@@ -21,7 +23,7 @@
 //!
 //! An answer continues with its [`Response`]: a reply's bytes take the rest of the frame,
 //! a stale answer carries the receiver's table version, a moving answer the receiving node,
-//! a placed answer the node that runs the grain.
+//! a placed answer the node that runs the grain and the placement's generation.
 
 use std::fmt;
 use std::time::Duration;
@@ -34,14 +36,16 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::control::NodeId;
+use raftor_domain::remote::Op;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 
 /// The layout version of [`Message`]; a peer that sends another one is refused. Format 2
 /// added the interface id and version to the call header, format 3 the sender, the
-/// granted flag and the placed answer (issue #127).
-pub const FORMAT: u8 = 3;
+/// granted flag and the placed answer (issue #127), format 4 the placement generation and
+/// the op (issue #128).
+pub const FORMAT: u8 = 4;
 
 /// The kind byte of a call.
 const CALL: u8 = 1;
@@ -107,6 +111,8 @@ pub enum DecodeError {
     Format(u8),
     /// The kind byte names no message kind.
     Kind(u8),
+    /// The op byte of a call names no [`Op`].
+    Op(u8),
     /// A field is too long for its length prefix, when encoding.
     TooLong,
 }
@@ -117,6 +123,7 @@ impl fmt::Display for DecodeError {
             Self::Truncated => f.write_str("the message ends early"),
             Self::Format(format) => write!(f, "message format {format}, expected {FORMAT}"),
             Self::Kind(kind) => write!(f, "unknown message kind {kind}"),
+            Self::Op(op) => write!(f, "unknown request op {op}"),
             Self::TooLong => f.write_str("a field is too long to encode"),
         }
     }
@@ -175,7 +182,8 @@ impl Message {
             }
             PLACED => {
                 let node = NodeId(input.u64()?);
-                Ok(Self::answer(id, Response::Placed { node }))
+                let generation = input.u64()?;
+                Ok(Self::answer(id, Response::Placed { node, generation }))
             }
             other => Err(DecodeError::Kind(other)),
         }
@@ -199,6 +207,8 @@ fn encode_call(
     out.extend_from_slice(&request.epoch.0.to_be_bytes());
     out.extend_from_slice(&request.table_version.to_be_bytes());
     out.extend_from_slice(&request.from.0.to_be_bytes());
+    out.extend_from_slice(&request.generation.to_be_bytes());
+    encode_op(request.op, out);
     out.extend_from_slice(&call.interface.0.to_be_bytes());
     out.extend_from_slice(&call.version.to_be_bytes());
     out.extend_from_slice(&call.method.0.to_be_bytes());
@@ -245,6 +255,8 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
     let epoch = Epoch(input.u64()?);
     let table_version = input.u64()?;
     let from = NodeId(input.u64()?);
+    let generation = input.u64()?;
+    let op = decode_op(input)?;
     let interface = InterfaceId(input.u32()?);
     let version = input.u16()?;
     let method = MethodId(input.u16()?);
@@ -291,6 +303,8 @@ fn decode_call(input: &mut Reader<'_>) -> Result<(Request, Option<TraceContext>)
         table_version,
         from,
         granted: flags & GRANTED != 0,
+        generation,
+        op,
     };
 
     Ok((request, trace))
@@ -310,7 +324,36 @@ fn encode_answer(id: u64, response: &Response, out: &mut Vec<u8>) {
         Response::Reply(bytes) => out.extend_from_slice(bytes),
         Response::Stale { table_version } => out.extend_from_slice(&table_version.to_be_bytes()),
         Response::Moving { to } => out.extend_from_slice(&to.0.to_be_bytes()),
-        Response::Placed { node } => out.extend_from_slice(&node.0.to_be_bytes()),
+        Response::Placed { node, generation } => {
+            out.extend_from_slice(&node.0.to_be_bytes());
+            out.extend_from_slice(&generation.to_be_bytes());
+        }
+    }
+}
+
+/// Append `op` to `out`: its byte, and a migration's target node.
+fn encode_op(op: Op, out: &mut Vec<u8>) {
+    match op {
+        Op::Call => out.push(0),
+        Op::Migrate { to } => {
+            out.push(1);
+            out.extend_from_slice(&to.0.to_be_bytes());
+        }
+        Op::Release => out.push(2),
+        Op::Adopt => out.push(3),
+    }
+}
+
+/// Read an [`Op`].
+fn decode_op(input: &mut Reader<'_>) -> Result<Op, DecodeError> {
+    match input.u8()? {
+        0 => Ok(Op::Call),
+        1 => Ok(Op::Migrate {
+            to: NodeId(input.u64()?),
+        }),
+        2 => Ok(Op::Release),
+        3 => Ok(Op::Adopt),
+        other => Err(DecodeError::Op(other)),
     }
 }
 

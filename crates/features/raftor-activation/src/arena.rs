@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
@@ -136,6 +137,9 @@ struct Entry<G: Grain> {
     /// Whether this node no longer serves the grain ([`Arena::retire`]): the activation
     /// runs what is queued and then goes, and its timers stop.
     retiring: bool,
+    /// Who waits for the migration context once the activation goes, and the generation
+    /// of the placement released ([`Arena::release`]).
+    released: Option<(oneshot::Sender<Vec<u8>>, u64)>,
 }
 
 impl<G: Grain> Entry<G> {
@@ -163,6 +167,9 @@ struct Inner<G: Grain> {
     /// Whether the node lost its Lease: no call is admitted, and every activation goes as
     /// soon as it is idle.
     fenced: bool,
+    /// The migration contexts of grains that moved here ([`Arena::adopt`]), until their
+    /// activation takes them.
+    contexts: HashMap<GrainId, Vec<u8>>,
 }
 
 /// The activations of grain type `G` on one host.
@@ -199,6 +206,7 @@ impl<G: Grain> Arena<G> {
                 failures: HashMap::new(),
                 next_generation: 0,
                 fenced: false,
+                contexts: HashMap::new(),
             }),
             metrics: Metrics::new(G::TYPE_ID),
         }
@@ -307,6 +315,7 @@ impl<G: Grain> Arena<G> {
             wake: Arc::new(Notify::new()),
             timers: HashSet::new(),
             retiring: false,
+            released: None,
         });
         if entry.generation == generation {
             inner.next_generation = inner.next_generation.wrapping_add(1);
@@ -460,6 +469,7 @@ impl<G: Grain> Arena<G> {
     pub(crate) fn fence(&self) -> usize {
         let mut inner = lock(&self.inner);
         inner.fenced = true;
+        inner.contexts.clear();
         for entry in inner.entries.values_mut() {
             for envelope in entry.queue.drain(..) {
                 if let Envelope::Call { request, .. } = envelope {
@@ -479,6 +489,7 @@ impl<G: Grain> Arena<G> {
     /// drains them. Returns how many were deactivated at once.
     pub(crate) fn retire(&self, moved: &dyn Fn(&GrainId) -> bool) -> usize {
         let mut inner = lock(&self.inner);
+        inner.contexts.retain(|id, _| !moved(id));
         let before = inner.entries.len();
         inner
             .entries
@@ -490,6 +501,70 @@ impl<G: Grain> Arena<G> {
         }
 
         before.saturating_sub(inner.entries.len())
+    }
+
+    /// Stop the activation of `id`, placed under `generation`, for a migration (issue #128):
+    /// it runs what is queued and goes. Resolves to its migration context ([`Grain::dehydrate`]); without an
+    /// activation, the context it moved here with and has not activated with yet, if any.
+    /// Empty when the activation went another way, such as a fence.
+    pub(crate) fn release(&self, id: &GrainId, generation: u64) -> BoxFuture<'static, Vec<u8>> {
+        let mut inner = lock(&self.inner);
+        let quiet = inner.entries.get(id).is_none_or(Entry::is_quiet);
+        if quiet {
+            let body = inner.entries.remove(id).and_then(|entry| entry.body);
+            let kept = inner.contexts.remove(id);
+            drop(inner);
+            let context = if body.is_some() {
+                dehydrate(body)
+            } else {
+                kept.unwrap_or_default()
+            };
+            return Box::pin(std::future::ready(context));
+        }
+
+        // The activation, loaded or about to be, takes any context it moved here with.
+        let entry = inner.entries.get_mut(id).expect("not quiet, so it exists");
+        let (waiter, context) = oneshot::channel();
+        entry.retiring = true;
+        entry.released = Some((waiter, generation));
+        Box::pin(async move { context.await.unwrap_or_default() })
+    }
+
+    /// Call off a release of `id` ([`Arena::release`]) older than `generation`, the
+    /// placement of a call this node admitted: its owner kept the grain here after the
+    /// release ran out of time, so the activation stays. A call of the released placement
+    /// or an older one, admitted before the release, does not.
+    pub(crate) fn keep(&self, id: &GrainId, generation: u64) {
+        let mut inner = lock(&self.inner);
+        let Some(entry) = inner.entries.get_mut(id) else {
+            return;
+        };
+
+        if entry
+            .released
+            .as_ref()
+            .is_some_and(|(_, released)| generation > *released)
+        {
+            entry.released = None;
+            entry.retiring = false;
+        }
+    }
+
+    /// Keep the migration `context` of `id`, which moved here, for its next activation, or
+    /// drop the one kept for `None`. A context stays until the grain activates here, moves
+    /// on, or its shard leaves this node, so there are at most as many as grains that moved
+    /// here and have not run yet.
+    pub(crate) fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>) {
+        let mut inner = lock(&self.inner);
+        match context {
+            Some(context) => inner.contexts.insert(id.clone(), context),
+            None => inner.contexts.remove(id),
+        };
+    }
+
+    /// The migration context kept for `id`, taken.
+    pub(crate) fn take_context(&self, id: &GrainId) -> Option<Vec<u8>> {
+        lock(&self.inner).contexts.remove(id)
     }
 
     /// Serve again after [`Arena::fence`].
@@ -554,7 +629,12 @@ impl<G: Grain> Arena<G> {
         drop_ended_calls(entry, now);
         let Some(head) = entry.queue.front() else {
             if fenced || entry.retiring {
-                inner.entries.remove(id);
+                let gone = inner.entries.remove(id);
+                drop(inner);
+                if let Some((waiter, _)) = gone.and_then(|entry| entry.released) {
+                    // The owner may have stopped waiting; then nobody needs the context.
+                    waiter.send(dehydrate(body.take())).ok();
+                }
                 return Next::Parked;
             }
 
@@ -661,4 +741,21 @@ fn admit_shared<G: Grain>(entry: &mut Entry<G>, now: Instant) -> Vec<Envelope<G>
     }
 
     admitted
+}
+
+/// The migration context of the grain in `body`, if the body is loaded and no shared turn
+/// holds it; empty otherwise, and when the hook panics. Call it without the arena's lock:
+/// it runs the grain's code.
+fn dehydrate<G: Grain>(body: Option<Arc<Body<G>>>) -> Vec<u8> {
+    let Some(mut body) = body.and_then(|body| Arc::try_unwrap(body).ok()) else {
+        return Vec::new();
+    };
+
+    std::panic::catch_unwind(AssertUnwindSafe(|| body.grain.dehydrate())).unwrap_or_else(|_| {
+        tracing::warn!(
+            grain_type = G::TYPE_ID.0,
+            "dehydrate hook panicked, context lost"
+        );
+        Vec::new()
+    })
 }

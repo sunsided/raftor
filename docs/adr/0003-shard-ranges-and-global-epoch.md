@@ -82,3 +82,29 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
 - 2026-12-07: Correction to the placement amendment above. `Command::Renew` skips a shard
   that is being handed off. No grant holds for a shard while it moves, and its Handoff
   ends with a new Epoch, so it needs no renewal.
+- 2026-12-07: Migration (issue #128). The Shard Owner moves a placed grain's single
+  activation to another node on request (`Node::migrate`).
+  - **Generation.** Every directory entry gets a generation, which grows with each
+    placement the owner makes. `Placed` names it, and the granted call carries it.
+  - **Protocol.** The owner holds the grain's calls and asks the node running it to
+    release it. That node refuses granted calls of the released generation or an older
+    one from then on (its floor), runs what is queued, and answers with the migration
+    context of the grain's `#[dehydrate]` hook. The owner then hands the context to the
+    target with a new generation and places the grain there. The target passes the
+    context to `#[rehydrate]` when it activates the grain.
+  - **Commit point.** The release answer. Without it, or when the move's request is
+    cancelled, the owner keeps the grain where it ran, under a new generation, which
+    that node accepts again; a call of that generation also calls off the release
+    there. A release older than the grant a node holds is refused, so a late one cannot
+    stop a newer activation. A context that does not reach the target is lost, and the
+    grain starts from its persisted state.
+  - **Restart.** Floors live in memory. A restarted node refuses granted calls sent from
+    a table older than the first one in which it saw its own renewal, since they may
+    stem from its earlier run.
+  - **Refused.** A grain of the owner placement or `#[grain(immovable)]`, a target that
+    is not active or older than the owner, a second move of a grain under way, and a
+    grain the directory places nowhere under the shard's current Epoch: its next call
+    places it, after the wait and the renewal that guard every placement.
+  - **Lost calls.** A call admitted on the source just before the release, that reaches
+    the arena after the activation went, fails with `Unavailable` instead of following
+    the grain. A call refused twice as stale fails the same way.

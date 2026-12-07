@@ -12,6 +12,7 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::control::NodeId;
+use raftor_domain::remote::Op;
 use raftor_domain::remote::RemoteCall;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
@@ -53,16 +54,28 @@ fn request() -> impl Strategy<Value = Request> {
         any::<u64>(),
         any::<bool>(),
     );
-    (call, route).prop_map(
-        |(call, (shard, epoch, table_version, from, granted))| Request {
+    (call, route, any::<u64>(), op()).prop_map(
+        |(call, (shard, epoch, table_version, from, granted), generation, op)| Request {
             call,
             shard,
             epoch: Epoch(epoch),
             table_version,
             from: NodeId(from),
             granted,
+            generation,
+            op,
         },
     )
+}
+
+/// Any request op.
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        Just(Op::Call),
+        any::<u64>().prop_map(|to| Op::Migrate { to: NodeId(to) }),
+        Just(Op::Release),
+        Just(Op::Adopt),
+    ]
 }
 
 /// Any trace context.
@@ -82,7 +95,10 @@ fn response() -> impl Strategy<Value = Response> {
         prop::collection::vec(any::<u8>(), 0..256).prop_map(Response::Reply),
         any::<u64>().prop_map(|table_version| Response::Stale { table_version }),
         any::<u64>().prop_map(|to| Response::Moving { to: NodeId(to) }),
-        any::<u64>().prop_map(|node| Response::Placed { node: NodeId(node) }),
+        any::<(u64, u64)>().prop_map(|(node, generation)| Response::Placed {
+            node: NodeId(node),
+            generation,
+        }),
     ]
 }
 
@@ -140,6 +156,8 @@ fn an_impossible_chain_count_is_refused() {
         table_version: 0,
         from: NodeId(2),
         granted: false,
+        generation: 0,
+        op: raftor_domain::remote::Op::Call,
     };
     let mut bytes = Message::Call {
         id: 0,
@@ -180,6 +198,8 @@ fn a_chain_count_at_the_bound() {
         table_version: 0,
         from: NodeId(2),
         granted: false,
+        generation: 0,
+        op: raftor_domain::remote::Op::Call,
     };
     let bytes = Message::Call {
         id: 0,

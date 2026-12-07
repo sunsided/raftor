@@ -88,6 +88,8 @@ fn ask_owner(
         table_version: leader.current().last_applied(),
         from: shard.owner,
         granted: false,
+        generation: 0,
+        op: raftor_domain::remote::Op::Call,
     };
     let owner = shard.owner;
 

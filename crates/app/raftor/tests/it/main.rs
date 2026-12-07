@@ -10,6 +10,7 @@ mod deadlock;
 mod gate;
 mod idle;
 mod lease;
+mod migration;
 mod one_way;
 mod placement;
 mod poison;

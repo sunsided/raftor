@@ -13,6 +13,9 @@ use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
+use raftor_domain::remote::MIGRATED;
+use raftor_domain::remote::Op;
+use raftor_domain::remote::REFUSED;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
@@ -143,12 +146,45 @@ impl Transport for Loopback {
 
 /// Run `request`, which another node sent, on `host` if `inbound` admits its route, and
 /// answer it: the encoded reply, or the refusal that tells the sender to refresh its route.
-pub(crate) async fn receive(host: &Host, inbound: &Inbound, request: Request) -> Response {
-    if let Err(refusal) = inbound.admit(&request).await {
-        return refusal;
-    }
+/// A migration's requests ([`Op`], issue #128) are answered with [`MIGRATED`] or
+/// [`REFUSED`].
+pub(crate) async fn receive(host: &Arc<Host>, inbound: &Inbound, request: Request) -> Response {
+    let grain = request.call.grain.clone();
+    let movable = host.movable(&grain);
+    let answer = match request.op {
+        Op::Call => inbound.admit(&request).await.map(|()| {
+            if request.granted {
+                host.keep(&grain, request.generation);
+            }
+            None
+        }),
+        Op::Migrate { .. } | Op::Release | Op::Adopt if !movable => Ok(Some(vec![REFUSED])),
+        Op::Migrate { to } => return inbound.migrate(&request, to).await,
+        Op::Release => match inbound.release(&request).await {
+            Ok(()) => Ok(Some(
+                [
+                    vec![MIGRATED],
+                    host.release(&grain, request.generation).await,
+                ]
+                .concat(),
+            )),
+            Err(refusal) => Err(refusal),
+        },
+        Op::Adopt => {
+            let (keeper, context) = (Arc::clone(host), request.call.args.clone());
+            let keep = move |keep: bool| keeper.adopt(&grain, keep.then(|| context.clone()));
+            inbound
+                .adopt(&request, keep)
+                .await
+                .map(|()| Some(vec![MIGRATED]))
+        }
+    };
 
-    Response::Reply(host.call_encoded(request.call).await)
+    match answer {
+        Ok(Some(answer)) => Response::Reply(answer),
+        Ok(None) => Response::Reply(host.call_encoded(request.call).await),
+        Err(refusal) => refusal,
+    }
 }
 
 /// How a node reaches the others of its cluster; see [`NodeBuilder::cluster`].

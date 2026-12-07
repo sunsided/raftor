@@ -18,6 +18,9 @@ use crate::cluster::View;
 use crate::cluster::id;
 use crate::cluster::state;
 use crate::cluster::view;
+use crate::migration::Anchor;
+use crate::migration::Brittle;
+use crate::migration::Roamer;
 use crate::support::node;
 
 /// A grain that counts its calls in memory, so a count that keeps rising shows that one
@@ -74,17 +77,20 @@ impl Beacon {
 }
 
 /// How long an owner waits after an Epoch change, or after a host went, before it places.
-const WAIT: Duration = Duration::from_secs(5);
+pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
 /// [`trio_on`] a network and storage of its own.
-fn trio() -> (Arc<View>, Vec<Node>) {
+pub(crate) fn trio() -> (Arc<View>, Vec<Node>) {
     trio_on(&MemoryNetwork::new(), &Arc::new(MemoryStorage::new()))
 }
 
 /// Nodes 1 to 3 of a three-node cluster in which node 1 owns every shard, on `network` and
 /// `storage`, with the view they share. Node `n` renewed its shards as incarnation `n`,
 /// and each owner waits [`WAIT`].
-fn trio_on(network: &MemoryNetwork, storage: &Arc<MemoryStorage>) -> (Arc<View>, Vec<Node>) {
+pub(crate) fn trio_on(
+    network: &MemoryNetwork,
+    storage: &Arc<MemoryStorage>,
+) -> (Arc<View>, Vec<Node>) {
     let mut renewed = state(&[]);
     for node_id in 1..=3 {
         let index = renewed.last_applied().saturating_add(1);
@@ -105,7 +111,7 @@ fn trio_on(network: &MemoryNetwork, storage: &Arc<MemoryStorage>) -> (Arc<View>,
 
 /// Node `node_id` on `network` and `storage`, routing by `shared`, started as
 /// `incarnation`.
-fn start(
+pub(crate) fn start(
     shared: &Arc<View>,
     network: &MemoryNetwork,
     storage: &Arc<MemoryStorage>,
@@ -120,11 +126,14 @@ fn start(
         .placement(WAIT, incarnation)
         .grain::<Near>()
         .grain::<Beacon>()
+        .grain::<Roamer>()
+        .grain::<Anchor>()
+        .grain::<Brittle>()
         .build()
 }
 
 /// Commit `command` into `routes` as the next log entry, and let the nodes react.
-async fn commit(routes: &View, command: Command) {
+pub(crate) async fn commit(routes: &View, command: Command) {
     let mut next = (*routes.current()).clone();
     let index = next.last_applied().saturating_add(1);
     next.apply(index, command).expect("the command applies");
@@ -133,7 +142,7 @@ async fn commit(routes: &View, command: Command) {
 }
 
 /// The number of activations on each node, in order.
-fn activations(nodes: &[Node]) -> Vec<usize> {
+pub(crate) fn activations(nodes: &[Node]) -> Vec<usize> {
     nodes.iter().map(Node::activation_count).collect()
 }
 

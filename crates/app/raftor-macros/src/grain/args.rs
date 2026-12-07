@@ -1,6 +1,6 @@
 //! The arguments of
 //! `#[grain(type_id = …, interface = …, version = …, min_version = …, state = …, parallel,
-//! unconfirmed, local, prefer_local)]`.
+//! unconfirmed, local, prefer_local, immovable)]`.
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -32,6 +32,8 @@ pub(crate) struct Args {
     /// The `Placement` variant: `PreferLocal` with `prefer_local`, which activates a grain
     /// on the node of the call that activates it; `Owner` otherwise.
     pub(crate) placement: TokenStream,
+    /// `immovable`: the owner refuses to migrate an activation of this type.
+    pub(crate) immovable: syn::LitBool,
 }
 
 impl Args {
@@ -39,7 +41,7 @@ impl Args {
     pub(crate) fn parse(tokens: TokenStream) -> syn::Result<Self> {
         let (mut type_id, mut interface, mut version, mut min_version) = (None, None, None, None);
         let (mut state, mut parallel, mut unconfirmed, mut local) = (None, false, false, false);
-        let mut prefer_local = false;
+        let (mut prefer_local, mut immovable) = (false, false);
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("type_id") {
                 type_id = Some(int(&meta)?);
@@ -60,10 +62,12 @@ impl Args {
                 local = true;
             } else if meta.path.is_ident("prefer_local") {
                 prefer_local = true;
+            } else if meta.path.is_ident("immovable") {
+                immovable = true;
             } else {
                 return Err(meta.error(
                     "expected type_id, interface, version, min_version, state, parallel, \
-                     unconfirmed, local or prefer_local",
+                     unconfirmed, local, prefer_local or immovable",
                 ));
             }
             Ok(())
@@ -75,7 +79,7 @@ impl Args {
 
         let version = version.unwrap_or(1);
         let min_version = min_version.unwrap_or(version);
-        refuse_conflicts(version, min_version, local, prefer_local)?;
+        refuse_conflicts(version, min_version, local, prefer_local, immovable)?;
 
         Ok(Self {
             type_id,
@@ -91,17 +95,19 @@ impl Args {
             } else {
                 quote!(Owner)
             },
+            immovable: syn::LitBool::new(immovable, Span::call_site()),
         })
     }
 }
 
-/// Refuse arguments that contradict each other: `min_version` above `version`, or a
-/// `local` grain that is `prefer_local`.
+/// Refuse arguments that contradict each other: `min_version` above `version`, a `local`
+/// grain that is `prefer_local`, or an `immovable` one that is not.
 fn refuse_conflicts(
     version: u16,
     min_version: u16,
     local: bool,
     prefer_local: bool,
+    immovable: bool,
 ) -> syn::Result<()> {
     if min_version > version {
         return Err(syn::Error::new(
@@ -115,6 +121,13 @@ fn refuse_conflicts(
             Span::call_site(),
             "a `local` grain cannot be `prefer_local`: placing it elsewhere needs its calls \
              encoded",
+        ));
+    }
+
+    if immovable && !prefer_local {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "only a `prefer_local` grain moves, so only it can be `immovable`",
         ));
     }
 
