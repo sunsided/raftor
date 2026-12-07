@@ -102,7 +102,8 @@ iceoryx2 is deferred (ADR 0014).
    surfaces as `CallError::Unavailable` if the one retry also fails. ~~Leases, with their
    period and drift bound fixed against the Raft election timeout (ADR 0004 amendment)~~
    (done: `RaftLease` in `raftor-control`, `HostBuilder::lease` fences the host while the
-   lease is lost; `L` = 2 s, `D` = 3 s), and with crash reassignment waiting for lease
+   lease is lost; `L` = 2 s, `D` = 3 s; `Server` installs it with `L` = 3 s, `D` = 2 s,
+   issue #135), and with crash reassignment waiting for lease
    expiry (ADR 0010 amendment; with step 5, since declaring a node dead does not move its
    shards yet).
 5. ~~**Fencing and Handoff**~~ (ADRs 0003, 0004) Done 2026-12-06: ~~epoch-conditional writes~~ (done in the
