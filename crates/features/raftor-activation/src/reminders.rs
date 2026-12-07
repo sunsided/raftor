@@ -87,6 +87,7 @@ async fn fire(host: &Host, store: &dyn ReminderStorage, reminder: Reminder, now_
         name,
         period_ms,
         due_ms,
+        ..
     } = reminder;
     let firing = reminder::fire(due_ms, period_ms, now_ms);
 
