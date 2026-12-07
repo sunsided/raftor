@@ -91,7 +91,7 @@ with no reload from external storage. That makes failover warm.
     to campaign for it, and waits one more election timeout before it campaigns again. A
     Replica campaigns, as a Helper, only for a node its control state names as the
     owner.
-  - A helper that wins replicates its log to the owner, and the owner's next election
+  - A Helper that wins replicates its log to the owner, and the owner's next election
     wins. In the spike: node 3 won at its first attempt, node 2 caught up from its
     appends, and node 2's next `elect` won in a new term; node 3 stepped down. No
     leadership transfer is needed. openraft's `transfer_leader` would need a network RPC
