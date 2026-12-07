@@ -57,9 +57,11 @@ use raftor_control::ControlConfig;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
+use raftor_domain::InterfaceId;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
+use raftor_domain::control::Versions;
 use raftor_transport::read_frame;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
@@ -96,6 +98,9 @@ pub(crate) enum RpcType {
     /// Ask the node for the load on its shards since it was last asked (balancing, issue
     /// #122; members only).
     Load,
+    /// Ask the node to commit the interface versions another one accepts (membership,
+    /// issue #123; members only, each for itself).
+    Serve,
 }
 
 impl RpcType {
@@ -110,6 +115,7 @@ impl RpcType {
             Self::Drain => 6,
             Self::GrainAddress => 7,
             Self::Load => 8,
+            Self::Serve => 9,
         }
     }
 
@@ -124,6 +130,7 @@ impl RpcType {
             6 => Some(Self::Drain),
             7 => Some(Self::GrainAddress),
             8 => Some(Self::Load),
+            9 => Some(Self::Serve),
             _ => None,
         }
     }
@@ -395,6 +402,9 @@ where
     postcard::from_bytes(&reply).map_err(invalid_data)
 }
 
+/// The payload of [`RpcType::Serve`]: the node, an interface and the versions it accepts.
+pub(crate) type ServePayload = (u64, InterfaceId, Versions);
+
 /// Who is on the other end of a connection for cluster traffic, as its handshake said.
 #[derive(Clone, Debug)]
 pub(crate) struct ClusterPeer {
@@ -442,7 +452,7 @@ where
         }
 
         let reply = match kind {
-            RpcType::ClusterId | RpcType::Join | RpcType::Drain => {
+            RpcType::ClusterId | RpcType::Join | RpcType::Drain | RpcType::Serve => {
                 speaks_for_itself(&control, &peer, kind, payload)?;
                 answer_membership(&*control, kind, payload).await?
             }
@@ -548,6 +558,10 @@ fn speaks_for_itself<C: ControlConfig>(
             let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;
             (NodeId(node), None)
         }
+        RpcType::Serve => {
+            let (node, _, _): ServePayload = postcard::from_bytes(payload).map_err(invalid_data)?;
+            (NodeId(node), None)
+        }
         _ => return Ok(()),
     };
 
@@ -601,7 +615,8 @@ where
         | RpcType::Join
         | RpcType::Drain
         | RpcType::GrainAddress
-        | RpcType::Load => {
+        | RpcType::Load
+        | RpcType::Serve => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{kind:?} is no Raft RPC"),
@@ -628,6 +643,11 @@ async fn answer_membership(
         RpcType::Drain => {
             let node: u64 = postcard::from_bytes(payload).map_err(invalid_data)?;
             postcard::to_allocvec(&control.drain(NodeId(node)).await?)
+        }
+        RpcType::Serve => {
+            let (node, interface, versions): ServePayload =
+                postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&control.serve(NodeId(node), interface, versions).await?)
         }
         RpcType::AppendEntries
         | RpcType::Vote

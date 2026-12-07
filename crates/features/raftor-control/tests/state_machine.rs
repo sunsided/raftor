@@ -11,6 +11,7 @@ mod state_machine {
     use openraft::storage::RaftStateMachine;
     use openraft::testing::log_id;
     use raftor_control::ControlStateMachine;
+    use raftor_domain::InterfaceId;
     use raftor_domain::Uuid;
     use raftor_domain::control::Command;
     use raftor_domain::control::ControlView;
@@ -18,6 +19,7 @@ mod state_machine {
     use raftor_domain::control::NodeId;
     use raftor_domain::control::Rejection;
     use raftor_domain::control::Settings;
+    use raftor_domain::control::Versions;
 
     openraft::declare_raft_types!(
         /// Control-plane commands with openraft's defaults for everything else.
@@ -87,6 +89,55 @@ mod state_machine {
         assert_eq!(restored.current(), machine.current());
         assert_eq!(restored.last_applied(), machine.last_applied());
         assert!(restored.get_current_snapshot().await.unwrap().is_some());
+    }
+
+    /// A snapshot written before members stated their versions (format 1, issue #123)
+    /// still installs: its bytes are this format's without the last field, an empty map.
+    #[tokio::test]
+    async fn snapshot_before_versions_installs() {
+        let mut machine = Machine::default();
+        apply(&mut machine, 1, bootstrap()).await;
+        let snapshot = machine.build_snapshot().await.unwrap();
+        let mut data = snapshot.snapshot.into_inner();
+        assert_eq!(
+            data.pop(),
+            Some(0),
+            "the empty map of served versions ends it"
+        );
+        *data.first_mut().unwrap() = 1;
+
+        let mut restored = Machine::default();
+        restored
+            .install_snapshot(&snapshot.meta, std::io::Cursor::new(data))
+            .await
+            .unwrap();
+
+        assert_eq!(restored.current(), machine.current());
+    }
+
+    /// A member's stated versions survive a snapshot, and a later statement replaces them.
+    #[tokio::test]
+    async fn served_versions_survive_a_snapshot() {
+        let mut machine = Machine::default();
+        apply(&mut machine, 1, bootstrap()).await;
+        let (node, interface) = (NodeId(1), InterfaceId(7));
+        let serve = |min, max| Command::Serve {
+            node,
+            interface,
+            versions: Versions { min, max },
+        };
+        apply(&mut machine, 2, serve(1, 1)).await;
+        apply(&mut machine, 3, serve(1, 2)).await;
+
+        let snapshot = machine.build_snapshot().await.unwrap();
+        let mut restored = Machine::default();
+        restored
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+
+        let versions = restored.current().versions(node, interface);
+        assert_eq!(versions, Some(Versions { min: 1, max: 2 }));
     }
 
     /// A snapshot of another format version is refused instead of decoded.

@@ -23,9 +23,12 @@ use openraft::network::RaftNetworkFactory as _;
 use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
+use raftor::CallError;
 use raftor::ControlView;
+use raftor::InterfaceId;
 use raftor::Listener;
 use raftor::Node;
+use raftor::NodeBuilder;
 use raftor::NodeId;
 use raftor::RaftNetwork;
 use raftor::TcpNetwork;
@@ -39,6 +42,7 @@ use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
 use raftor_domain::control::ShardLoads as _;
+use raftor_domain::control::Versions;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
 use raftor_membership::PeerClient as _;
@@ -56,7 +60,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::account::Account;
+use crate::account::AccountError;
 use crate::account::AccountRef;
+use crate::account::AccountState;
 use crate::tcp::IMPOSTOR;
 use crate::tcp::NAME;
 use crate::tcp::Scratch;
@@ -138,6 +144,25 @@ async fn start(id: u64, security: &Security) -> Member {
 /// Start node `id` serving `listener`, which others reach at `address`, as [`start`]
 /// does.
 async fn start_at(id: u64, security: &Security, listener: Listener, address: String) -> Member {
+    start_with(
+        id,
+        security,
+        listener,
+        address,
+        NodeBuilder::grain::<Account>,
+    )
+    .await
+}
+
+/// Start node `id` serving `listener` as [`start_at`] does, with the grain types `register`
+/// adds.
+async fn start_with(
+    id: u64,
+    security: &Security,
+    listener: Listener,
+    address: String,
+    register: fn(NodeBuilder) -> NodeBuilder,
+) -> Member {
     let slot = Arc::new(OnceLock::new());
     let network = TcpNetwork::new(
         security.clone(),
@@ -148,10 +173,7 @@ async fn start_at(id: u64, security: &Security, listener: Listener, address: Str
     let control = Arc::new(raft(id, &network, &disk).await);
     slot.set(Arc::clone(&control)).ok().unwrap();
     let view: Arc<dyn ControlView> = control.clone();
-    let node = Node::builder()
-        .cluster(NodeId(id), view, &network)
-        .grain::<Account>()
-        .build();
+    let node = register(Node::builder().cluster(NodeId(id), view, &network)).build();
     network.serve_control(Arc::clone(&control));
     let serving = {
         let network = network.clone();
@@ -281,6 +303,108 @@ async fn the_control_plane_runs_over_tcp() {
             .all(|m| m.control.current().last_applied() >= applied)
     })
     .await;
+}
+
+/// The account grain at interface version 2, which still accepts calls of version 1: the
+/// build a rolling upgrade rolls out (issue #123).
+#[derive(Default)]
+pub struct AccountV2;
+
+#[raftor::grain(type_id = 1, interface = 0x1001, version = 2, min_version = 1, state = AccountState)]
+impl AccountV2 {
+    /// As version 1's `deposit`.
+    #[method(id = 1)]
+    fn deposit(
+        &mut self,
+        ctx: &mut raftor::ExclusiveContext<'_, Self>,
+        amount: u64,
+    ) -> Result<u64, AccountError> {
+        let balance = ctx.state().balance;
+        let balance = balance
+            .checked_add(amount)
+            .ok_or(AccountError::BalanceOverflow { balance })?;
+        ctx.state_mut().balance = balance;
+        Ok(balance)
+    }
+
+    /// As version 1's `balance`.
+    #[method(id = 3)]
+    fn balance(&self, ctx: &raftor::SharedContext<'_, Self>) -> u64 {
+        ctx.state().balance
+    }
+}
+
+/// Node `id` on its own port, with the account grain at version 2.
+async fn start_v2(id: u64, security: &Security) -> Member {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("{NAME}:{}", listener.local_addr().unwrap().port());
+    let register: fn(NodeBuilder) -> NodeBuilder = NodeBuilder::grain::<AccountV2>;
+    start_with(id, security, listener.into(), address, register).await
+}
+
+/// A rolling upgrade (issue #123): node 1 runs version 1 of the account interface, nodes 2
+/// and 3 version 2, which accepts version 1 as well. Once each stated its versions, a
+/// version-2 call to the old node's grain fails at the caller, and a grain on a new node
+/// serves callers of both versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_route_by_interface_version() {
+    let (_files, security) = tls();
+    let members = form([
+        start(1, &security).await,
+        start_v2(2, &security).await,
+        start_v2(3, &security).await,
+    ])
+    .await;
+    let [first, second, third] = &members;
+    let interface = InterfaceId(0x1001);
+    for (id, (member, max)) in (1..).zip(members.iter().zip([1, 2, 2])) {
+        let serves = BTreeMap::from([(interface, Versions { min: 1, max })]);
+        let runtime = TokioRuntime::new();
+        raftor_membership::announce(
+            NodeId(id),
+            &serves,
+            &member.network,
+            &*member.control,
+            &runtime,
+        )
+        .await;
+    }
+    eventually("every member sees the stated versions", || {
+        members
+            .iter()
+            .all(|m| m.control.current().versions(NodeId(3), interface).is_some())
+    })
+    .await;
+
+    // Node 1 owns every shard and accepts only version 1.
+    let v2: AccountV2Ref = second.node.get(9);
+    assert_eq!(v2.balance().await, Err(CallError::VersionMismatch));
+
+    let shard = first
+        .control
+        .current()
+        .shard_of(&grain_of::<AccountV2>(9))
+        .unwrap()
+        .first;
+    first.control.assign(shard, NodeId(2)).await.unwrap();
+    let applied = first.control.current().last_applied();
+    eventually("the move replicates", || {
+        members
+            .iter()
+            .all(|m| m.control.current().last_applied() >= applied)
+    })
+    .await;
+
+    let v1: AccountRef = first.node.get(9);
+    assert_eq!(v1.deposit(5).await, Ok(5), "a version-1 caller");
+    let v2: AccountV2Ref = third.node.get(9);
+    assert_eq!(v2.deposit(2).await, Ok(7), "a version-2 caller");
+    assert_eq!(second.node.activation_count(), 1);
+}
+
+/// The id of grain `key` of type `G`.
+fn grain_of<G: raftor::__private::Grain>(key: u64) -> raftor::GrainId {
+    raftor::GrainId::new(G::TYPE_ID, key)
 }
 
 /// A node asks the members for the load on their shards (issue #122): the calls each

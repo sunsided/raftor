@@ -5,9 +5,11 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::InterfaceId;
 use crate::Uuid;
 use crate::control::NodeId;
 use crate::control::Settings;
+use crate::control::Versions;
 
 /// One change to the control-plane state, proposed to the leader and applied once
 /// committed. Shards are named by the first hash of their range.
@@ -69,6 +71,17 @@ pub enum Command {
         /// The leaving node.
         node: NodeId,
     },
+    /// Record that `node` accepts calls of `interface` at `versions` (issue #123), replacing
+    /// what it stated before, as a node restarted on a new build does. Appended last: an
+    /// older build cannot decode it (ADR 0008, amendment 2026-12-07).
+    Serve {
+        /// The serving node.
+        node: NodeId,
+        /// The interface.
+        interface: InterfaceId,
+        /// The versions it accepts.
+        versions: Versions,
+    },
 }
 
 impl fmt::Display for Command {
@@ -91,6 +104,15 @@ impl fmt::Display for Command {
                 write!(f, "complete handoff of shard {shard:#018x}")
             }
             Self::Drain { node } => write!(f, "drain node {}", node.0),
+            Self::Serve {
+                node,
+                interface,
+                versions,
+            } => write!(
+                f,
+                "node {} serves interface {} at versions {}..={}",
+                node.0, interface.0, versions.min, versions.max
+            ),
         }
     }
 }
@@ -141,6 +163,8 @@ pub enum Rejection {
     TooSmall(u64),
     /// The node is leaving and receives no shards.
     LeavingNode(NodeId),
+    /// The oldest version is above the newest.
+    InvalidVersions(Versions),
 }
 
 impl fmt::Display for Rejection {
@@ -170,6 +194,9 @@ impl fmt::Display for Rejection {
             }
             Self::TooSmall(shard) => write!(f, "shard {shard:#018x} covers one hash"),
             Self::LeavingNode(node) => write!(f, "node {} is leaving", node.0),
+            Self::InvalidVersions(versions) => {
+                write!(f, "versions {}..={} are empty", versions.min, versions.max)
+            }
         }
     }
 }

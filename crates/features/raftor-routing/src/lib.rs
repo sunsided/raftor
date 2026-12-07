@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
+use raftor_domain::InterfaceId;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::NodeId;
 
@@ -72,6 +73,16 @@ impl Router {
             table_version: state.last_applied(),
             moving_to: shard.moving_to,
         })
+    }
+
+    /// Whether `owner` accepts calls of `interface` at `version`, as far as the control
+    /// state says (issue #123); `true` when it stated nothing, as a node on an older build.
+    #[must_use]
+    pub fn accepts(&self, owner: NodeId, interface: InterfaceId, version: u16) -> bool {
+        self.view
+            .current()
+            .versions(owner, interface)
+            .is_none_or(|versions| versions.accepts(version))
     }
 
     /// The version of this node's table: the log index of the last command applied.

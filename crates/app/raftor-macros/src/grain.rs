@@ -237,6 +237,7 @@ fn grain_impl(
         type_id,
         interface,
         version,
+        min_version,
         state,
         parallel,
         unconfirmed,
@@ -256,6 +257,7 @@ fn grain_impl(
             const TYPE_ID: #private::GrainTypeId = #private::GrainTypeId(#type_id);
             const INTERFACE_ID: #private::InterfaceId = #private::InterfaceId(#interface);
             const VERSION: u16 = #version;
+            const MIN_VERSION: u16 = #min_version;
             const PARALLEL: bool = #parallel;
             const UNCONFIRMED: bool = #unconfirmed;
 

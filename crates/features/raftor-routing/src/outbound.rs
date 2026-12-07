@@ -65,7 +65,9 @@ impl Remote for Outbound {
     /// - On [`Response::Moving`], or when this node's own table shows the shard moving, wait
     ///   for this node's next table and try again, as often as it takes.
     ///
-    /// The waits have no bound of their own: the caller's deadline cancels them.
+    /// The waits have no bound of their own: the caller's deadline cancels them. A call of
+    /// an interface version the owner does not accept fails with
+    /// [`CallError::VersionMismatch`] before it is sent (issue #123).
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let (router, transport) = (self.router.clone(), Arc::clone(&self.transport));
 
@@ -76,6 +78,10 @@ impl Remote for Outbound {
                 if route.moving_to.is_some() {
                     route = next_table(&router, &call.grain, route).await?;
                     continue;
+                }
+
+                if !router.accepts(route.owner, call.interface, call.version) {
+                    return Err(CallError::VersionMismatch);
                 }
 
                 match send(transport.as_ref(), route, call.clone()).await? {

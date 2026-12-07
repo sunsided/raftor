@@ -7,10 +7,11 @@ use raftor_domain::control::Status;
 use tracing::Instrument as _;
 
 use crate::crash::active_load;
-use crate::crash::least_loaded;
+use crate::crash::least_loaded_from;
 
 /// The Handoffs to begin for the shards of leaving nodes that are not moving yet: each goes
-/// to the active node owning the fewest shards, counting the moves planned before it.
+/// to the active node owning the fewest shards, counting the moves planned before it, and
+/// preferring nodes at least as new as the leaving one.
 /// Empty when no node is active.
 pub(crate) fn moves(state: &ControlState) -> Vec<(u64, NodeId)> {
     let mut load = active_load(state);
@@ -22,7 +23,7 @@ pub(crate) fn moves(state: &ControlState) -> Vec<(u64, NodeId)> {
             continue;
         }
 
-        let Some(to) = least_loaded(&load) else {
+        let Some(to) = least_loaded_from(state, &load, shard.owner) else {
             break;
         };
         if let Some(count) = load.get_mut(&to) {
