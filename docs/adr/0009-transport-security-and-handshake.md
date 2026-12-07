@@ -147,3 +147,24 @@ reject mismatches.
     cost: each new grain connection needs one extra cluster connection first, to ask.
   - The binary takes `RAFTOR_CLUSTER_LISTEN` and `RAFTOR_CLUSTER_ADVERTISE`. Unset means
     one port.
+- 2026-12-07: A peer's node id is bound to its certificate (issue #97).
+  - Node ids are random at first start, so certificates cannot carry them. The Raft
+    membership binds each node id to an address, so the certificate binds to the host of
+    that address instead. Under `tls`, the acceptor checks the peer's certificate:
+    - Cluster traffic: a peer in the membership must present a certificate that names the
+      host of its entry (DNS name or IP address). This is checked on every frame.
+    - Grain traffic: the same check, at accept, against the address book.
+    - `Join`: the certificate must name the host of the node's entry, or of the address
+      it joins with if it has none. openraft keeps an existing entry's address
+      (`AddNodes` does not replace it), so a `Join` cannot move a node.
+    - `Drain` speaks only for the peer's own id, as `Join` does.
+  - The dialer already checks the server certificate against the host of the address it
+    dials, which comes from the membership.
+  - A refusal logs at `warn`, with the claimed node id and its address.
+  - Residual: a node that is not in its own membership accepts replication without the
+    check, since it has no entry for its leader yet. A grain caller with no entry in the
+    address book yet, such as a node that joined a moment ago, passes: it impersonates no
+    known node.
+  - Each node needs a certificate with its own name. A wildcard or a shared certificate
+    lets every holder speak for every node it covers, as before this amendment.
+  - `mesh` and `insecure_dev` prove no identity, so they skip the check.

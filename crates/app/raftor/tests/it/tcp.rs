@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -46,6 +47,13 @@ impl Drop for Scratch {
 /// A CA and one certificate for [`NAME`] it signed, which every node presents; the
 /// mutual TLS settings that load them.
 pub(crate) fn tls() -> (Scratch, Security) {
+    let (dir, security, _impostor) = tls_with_impostor();
+    (dir, security)
+}
+
+/// As [`tls`], plus the settings of an impostor: a certificate the same CA signed, but
+/// for [`IMPOSTOR`], which names none of the nodes.
+pub(crate) fn tls_with_impostor() -> (Scratch, Security, Security) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("raftor-node-tls-{}-{n}", std::process::id()));
@@ -55,27 +63,40 @@ pub(crate) fn tls() -> (Scratch, Security) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = ca_params.self_signed(&ca_key).unwrap();
+    std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
     let issuer = Issuer::new(ca_params, ca_key);
-    let node_key = KeyPair::generate().unwrap();
-    let node = CertificateParams::new(vec![NAME.to_owned()])
-        .unwrap()
-        .signed_by(&node_key, &issuer)
-        .unwrap();
 
+    let node = signed(&dir, "node", NAME, &issuer);
+    let impostor = signed(&dir, "impostor", IMPOSTOR, &issuer);
+
+    (Scratch(dir), node, impostor)
+}
+
+/// The name of the impostor's certificate: an address that reaches the test nodes, but
+/// not the name in their membership entries.
+pub(crate) const IMPOSTOR: &str = "127.0.0.1";
+
+/// Mutual TLS settings with a certificate for `name` that `issuer` signed, its files in
+/// `dir` under `stem`, beside the CA's `ca.pem`.
+fn signed(dir: &Path, stem: &str, name: &str, issuer: &Issuer<'_, KeyPair>) -> Security {
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec![name.to_owned()])
+        .unwrap()
+        .signed_by(&key, issuer)
+        .unwrap();
     let files = TlsFiles {
         ca: dir.join("ca.pem"),
-        cert: dir.join("node.pem"),
-        key: dir.join("node.key"),
+        cert: dir.join(format!("{stem}.pem")),
+        key: dir.join(format!("{stem}.key")),
     };
-    std::fs::write(&files.ca, ca.pem()).unwrap();
-    std::fs::write(&files.cert, node.pem()).unwrap();
-    std::fs::write(&files.key, node_key.serialize_pem()).unwrap();
+    std::fs::write(&files.cert, certificate.pem()).unwrap();
+    std::fs::write(&files.key, key.serialize_pem()).unwrap();
     let settings = Settings {
         mode: None,
         tls: Some(files),
     };
 
-    (Scratch(dir), resolve(&settings, 3).unwrap())
+    resolve(&settings, 3).unwrap()
 }
 
 /// One node of a test cluster, serving on its own port.
@@ -174,4 +195,34 @@ async fn a_closed_connection_is_replaced() {
         }
         other => panic!("unexpected first answer: {other:?}"),
     }
+}
+
+/// A caller whose certificate the cluster's CA signed, but for another name, cannot claim
+/// a member's node id: the owner refuses its grain connection (issue #97). The same
+/// caller with the member's certificate gets through.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impostor_cannot_claim_a_members_id() {
+    let (_files, security, impostor) = tls_with_impostor();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let nodes = cluster(&view, &security).await;
+    let book: HashMap<NodeId, String> = (1..)
+        .zip(&nodes)
+        .map(|(id, r)| (NodeId(id), format!("{NAME}:{}", r.address.port())))
+        .collect();
+    let claims_node_1 = |security: &Security| {
+        let network = TcpNetwork::with_addresses(security.clone(), book.clone());
+        let node = Node::builder()
+            .cluster(NodeId(1), Arc::clone(&view), &network)
+            .grain::<Account>()
+            .build();
+        (node, network)
+    };
+
+    let (fake, _network) = claims_node_1(&impostor);
+    let account: AccountRef = fake.get(5);
+    assert_eq!(account.deposit(3).await, Err(CallError::Unavailable));
+
+    let (real, _network) = claims_node_1(&security);
+    let account: AccountRef = real.get(5);
+    assert_eq!(account.deposit(3).await, Ok(3));
 }
