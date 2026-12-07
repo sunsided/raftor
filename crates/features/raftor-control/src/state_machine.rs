@@ -377,7 +377,7 @@ fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
     postcard::from_bytes(&upgraded).map_err(io::Error::other)
 }
 
-/// The value [`encode`] wrote into `bytes`, in this format or the one before, whose
+/// The value [`encode`] wrote into `bytes`, in this format or an older one, whose
 /// encoding of everything but [`Applied`] is the same.
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     match bytes.split_first() {

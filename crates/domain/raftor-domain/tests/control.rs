@@ -448,5 +448,32 @@ mod control {
             state.apply(5, stranger),
             Err(Rejection::UnknownNode(NodeId(8)))
         );
+
+        let begin = Command::BeginHandoff {
+            shard: last,
+            to: NodeId(2),
+        };
+        state.apply(6, begin).unwrap();
+        state
+            .apply(
+                7,
+                Command::Renew {
+                    node: FOUNDER,
+                    incarnation: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            epoch_at(&state, last),
+            Epoch(4),
+            "a moving shard keeps its Epoch"
+        );
+
+        state.apply(8, Command::Dead { node: NodeId(2) }).unwrap();
+        let dead = Command::Renew {
+            node: NodeId(2),
+            incarnation: 1,
+        };
+        assert_eq!(state.apply(9, dead), Err(Rejection::DeadNode(NodeId(2))));
     }
 }

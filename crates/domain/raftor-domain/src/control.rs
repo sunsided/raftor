@@ -375,10 +375,14 @@ impl ControlState {
         Ok(())
     }
 
-    /// Give every shard `node` owns `epoch`, and record `incarnation` for it.
+    /// Give every shard `node` owns and is not handing off `epoch`, and record
+    /// `incarnation` for it; a dead node cannot renew.
     fn renew(&mut self, epoch: Epoch, node: NodeId, incarnation: u64) -> Result<(), Rejection> {
-        self.require_member(node)?;
-        for shard in self.shards.values_mut().filter(|shard| shard.owner == node) {
+        self.require_alive(node)?;
+        // A moving shard is skipped: no grant holds while it moves, and its Handoff ends
+        // with a new Epoch either way.
+        let owned = |shard: &&mut Shard| shard.owner == node && shard.moving_to.is_none();
+        for shard in self.shards.values_mut().filter(owned) {
             shard.epoch = epoch;
         }
         self.incarnations.insert(node, incarnation);

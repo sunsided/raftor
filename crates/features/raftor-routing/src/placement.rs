@@ -18,9 +18,10 @@
 //! Each wait starts when this node applied the change ([`Placements::observe`], on every
 //! table change), not at the next call.
 //!
-//! shortcut: grants and directory entries are never removed, only voided by a new Epoch,
-//! so both grow with the grains ever placed. Prune them on deactivation and on Epoch
-//! changes if that matters.
+//! Grants and directory entries that a new Epoch voided are dropped at the next table
+//! change. shortcut: valid ones stay for as long as their Epoch, also after the activation
+//! deactivated, so both grow with the grains placed per shard Epoch. Removing them on
+//! deactivation needs the host to tell the owner (issue #141).
 //!
 //! [`Response::Placed`]: raftor_domain::remote::Response::Placed
 //! [`Command::Renew`]: raftor_domain::control::Command::Renew
@@ -247,9 +248,20 @@ impl Placements {
         self.note(state, local, clock.read());
     }
 
-    /// [`Placements::observe`] at `now`.
+    /// [`Placements::observe`] at `now`; also drops the grants and directory entries that a
+    /// new Epoch voided.
     fn note(&self, state: &ControlState, local: NodeId, now: Instant) {
         let mut book = self.lock();
+        let current = |grain: &GrainId, epoch: Epoch| {
+            state
+                .shard_of(grain)
+                .is_some_and(|shard| shard.epoch == epoch)
+        };
+        book.grants
+            .retain(|grain, route| current(grain, route.epoch));
+        book.directory
+            .retain(|grain, (_, epoch)| current(grain, *epoch));
+
         for shard in state.shards().filter(|shard| shard.owner == local) {
             let seen = book.seen.entry(shard.first).or_insert((shard.epoch, now));
             if seen.0 != shard.epoch {

@@ -84,7 +84,8 @@ pub enum Command {
     },
     /// Give every shard `node` owns a new Epoch, as the node does at every start (issue
     /// #127): activations another node runs for it under the old Epoch then retire, since
-    /// the restarted node lost its record of them. Appended last: an older build cannot
+    /// the restarted node lost its record of them. A shard it is handing off keeps its
+    /// Epoch, since its Handoff ends with a new one; a dead node cannot renew. Appended last: an older build cannot
     /// decode it (ADR 0008).
     Renew {
         /// The restarted node.

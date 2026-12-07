@@ -337,10 +337,16 @@ impl NodeBuilder {
         self
     }
 
-    /// Place grains only once `wait` has passed since a shard's Epoch changed, and only
-    /// once this node renewed its shards as `incarnation` (issue #127); see [`Placements`].
+    /// Place grains of [`Placement::PreferLocal`] types only once `wait` has passed since a
+    /// shard's Epoch changed, and only once the control state lists `incarnation` for this
+    /// node (issue #127); see [`Placements`]. [`Server`] sets both: `wait` to its Lease
+    /// plus drift, and commits [`Command::Renew`] with a fresh `incarnation` at every
+    /// start. A node built otherwise that holds a Lease and can restart under the same id
+    /// must do the same; without this call it waits for nothing.
+    ///
+    /// [`Command::Renew`]: raftor_domain::control::Command::Renew
     #[must_use]
-    pub(crate) fn placement(mut self, wait: Duration, incarnation: u64) -> Self {
+    pub fn placement(mut self, wait: Duration, incarnation: u64) -> Self {
         self.placement_wait = wait;
         self.incarnation = Some(incarnation);
         self

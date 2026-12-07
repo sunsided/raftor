@@ -73,26 +73,54 @@ impl Beacon {
     }
 }
 
-/// Nodes 1 to 3 of a three-node cluster in which node 1 owns every shard, on one network
-/// and one storage, with the view they share.
+/// How long an owner waits after an Epoch change, or after a host went, before it places.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// [`trio_on`] a network and storage of its own.
 fn trio() -> (Arc<View>, Vec<Node>) {
-    let shared = view(state(&[]));
-    let network = MemoryNetwork::new();
-    let storage = Arc::new(MemoryStorage::new());
+    trio_on(&MemoryNetwork::new(), &Arc::new(MemoryStorage::new()))
+}
+
+/// Nodes 1 to 3 of a three-node cluster in which node 1 owns every shard, on `network` and
+/// `storage`, with the view they share. Node `n` renewed its shards as incarnation `n`,
+/// and each owner waits [`WAIT`].
+fn trio_on(network: &MemoryNetwork, storage: &Arc<MemoryStorage>) -> (Arc<View>, Vec<Node>) {
+    let mut renewed = state(&[]);
+    for node_id in 1..=3 {
+        let index = renewed.last_applied().saturating_add(1);
+        let renew = Command::Renew {
+            node: NodeId(node_id),
+            incarnation: node_id,
+        };
+        renewed.apply(index, renew).expect("a member renews");
+    }
+
+    let shared = view(renewed);
     let nodes = (1..=3)
-        .map(|node_id| {
-            let routes: Arc<dyn raftor::ControlView> = shared.clone();
-            node()
-                .storage(storage.clone())
-                .reminders(storage.clone())
-                .cluster(NodeId(node_id), routes, &network)
-                .grain::<Near>()
-                .grain::<Beacon>()
-                .build()
-        })
+        .map(|node_id| start(&shared, network, storage, node_id, node_id))
         .collect();
 
     (shared, nodes)
+}
+
+/// Node `node_id` on `network` and `storage`, routing by `shared`, started as
+/// `incarnation`.
+fn start(
+    shared: &Arc<View>,
+    network: &MemoryNetwork,
+    storage: &Arc<MemoryStorage>,
+    node_id: u64,
+    incarnation: u64,
+) -> Node {
+    let routes: Arc<dyn raftor::ControlView> = shared.clone();
+    node()
+        .storage(storage.clone())
+        .reminders(storage.clone())
+        .cluster(NodeId(node_id), routes, network)
+        .placement(WAIT, incarnation)
+        .grain::<Near>()
+        .grain::<Beacon>()
+        .build()
 }
 
 /// Commit `command` into `routes` as the next log entry, and let the nodes react.
@@ -139,8 +167,8 @@ async fn the_owner_calling_first_keeps_it() {
 }
 
 /// A new Epoch of the shard retires the placed activation, and the next call places the
-/// grain anew: after a crash reassignment, a completed Handoff, a split, and a restart of
-/// the owner.
+/// grain anew: after a crash reassignment, a completed Handoff, a split, and a renewal by
+/// the owner (a restart is [`a_restarted_owner_waits_for_its_renewal`]).
 #[tokio::test(start_paused = true)]
 async fn a_new_epoch_retires_the_placed_grain() {
     for case in 0..4 {
@@ -175,7 +203,7 @@ async fn a_new_epoch_retires_the_placed_grain() {
                 0,
                 vec![Command::Renew {
                     node: NodeId(1),
-                    incarnation: 7,
+                    incarnation: 1,
                 }],
             ),
         };
@@ -221,9 +249,43 @@ async fn a_host_that_goes_hands_the_grain_on() {
     assert_eq!(hit(&nodes[1]).await, 1);
     commit(&routes, Command::Dead { node: NodeId(2) }).await;
     nodes.remove(1);
+    let start = tokio::time::Instant::now();
     assert_eq!(hit(&nodes[1]).await, 1, "placed anew on node 3");
+    assert!(
+        start.elapsed() >= WAIT.saturating_sub(Duration::from_millis(10)),
+        "no wait"
+    );
     assert_eq!(hit(&nodes[0]).await, 2);
     assert_eq!(activations(&nodes), [0, 1]);
+}
+
+/// An owner restarted under its id places nothing until its renewal is applied, which
+/// retires what its earlier run placed.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_owner_waits_for_its_renewal() {
+    let (network, storage) = (MemoryNetwork::new(), Arc::new(MemoryStorage::new()));
+    let (routes, mut nodes) = trio_on(&network, &storage);
+    assert_eq!(hit(&nodes[1]).await, 1);
+    nodes[0] = start(&routes, &network, &storage, 1, 9);
+
+    let near: NearRef = nodes[2].get(1);
+    let call = tokio::spawn(async move { near.hit().await });
+    tokio::time::sleep(WAIT.saturating_mul(2)).await;
+    assert!(!call.is_finished(), "placed before the renewal");
+    assert_eq!(
+        activations(&nodes),
+        [0, 1, 0],
+        "the earlier placement still runs"
+    );
+
+    let renew = Command::Renew {
+        node: NodeId(1),
+        incarnation: 9,
+    };
+    commit(&routes, renew).await;
+    assert_eq!(activations(&nodes), [0, 0, 0], "the renewal retired it");
+    assert_eq!(call.await.expect("the call task ran"), Ok(1), "placed anew");
+    assert_eq!(activations(&nodes), [0, 0, 1]);
 }
 
 /// A placed grain's reminder fires where the grain runs, and once its host is dead, the
@@ -240,7 +302,7 @@ async fn a_reminder_follows_the_placed_grain() {
 
     commit(&routes, Command::Dead { node: NodeId(2) }).await;
     nodes.remove(1);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(WAIT.saturating_add(Duration::from_secs(2))).await;
     assert_eq!(activations(&nodes), [1, 0], "the owner took the grain");
     let beacon: BeaconRef = nodes[0].get(1);
     let refired = beacon.fires().await.expect("the call runs");
