@@ -153,3 +153,23 @@ fn a_node_that_stops_applying_loses_its_lease() {
         assert!(back, "seed {seed}: {victim} did not regain its lease");
     }
 }
+
+/// A node that is the only voter keeps its lease: as the leader, it gets no quorum
+/// acknowledgements, and needs none.
+#[test]
+fn a_lone_node_keeps_its_lease() {
+    for seed in SEEDS {
+        let mut formation = Formation::new(seed);
+        formation.add("node-1", true, static_discovery(&["node-1"]));
+        let ready = formation.run_until(Duration::from_secs(60), |members| {
+            members.joined.len() == 1 && holds(members, "node-1")
+        });
+        assert!(
+            ready,
+            "seed {seed}: the node did not form a cluster with its lease"
+        );
+
+        let lost = formation.run_until(LEASE * 5, |members| !holds(members, "node-1"));
+        assert!(!lost, "seed {seed}: the lone node lost its lease");
+    }
+}

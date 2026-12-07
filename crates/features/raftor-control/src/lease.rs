@@ -26,6 +26,8 @@ use crate::ControlStateMachine;
 /// commit index the node has applied (issue #158). A node that hears from the leader but
 /// does not apply the log loses it, as one cut off does.
 ///
+/// A leader that is the only voter holds it while it applies the log.
+///
 /// A node that has never heard from a leader does not hold it.
 pub struct RaftLease<C: ControlConfig> {
     /// The node's Raft instance, whose metrics report the contact.
@@ -52,12 +54,23 @@ impl<C: ControlConfig> RaftLease<C> {
     /// index the node has applied; `None` without one.
     fn expiry(&self) -> Option<InstantOf<C>> {
         let metrics = self.raft.metrics().borrow_watched().clone();
-        let contact = if metrics.state == ServerState::Leader {
-            metrics.last_quorum_acked
+        let leader = metrics.state == ServerState::Leader;
+        let alone = leader
+            && metrics
+                .membership_config
+                .membership()
+                .voter_ids()
+                .all(|voter| voter == metrics.id);
+        // A leader that alone forms a quorum gets no acknowledgements, and needs none: no
+        // other node can be elected while it lives, as openraft's own lease rule has it.
+        let contact = if alone {
+            Some(InstantOf::<C>::now())
+        } else if leader {
+            metrics.last_quorum_acked.map(|at| at.into_inner())
         } else {
-            metrics.last_leader_contact
+            metrics.last_leader_contact.map(|at| at.into_inner())
         };
-        let contact = contact.map(|at| (metrics.cluster_committed.index(), at.into_inner()));
+        let contact = contact.map(|at| (metrics.cluster_committed.index(), at));
         let applied = metrics.last_applied.index();
         let mut contacts = self.contacts.lock().expect("no code panics holding it");
 
