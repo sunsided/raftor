@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::BoxFuture;
 use crate::GrainId;
+use crate::storage::Epoch;
 use crate::storage::StorageError;
 
 #[cfg(feature = "conformance")]
@@ -25,15 +26,25 @@ pub struct Reminder {
     pub period_ms: u64,
     /// When the next tick is due, in milliseconds since the Unix epoch.
     pub due_ms: u64,
+    /// The Epoch its writer owned the grain's shard under. A write under an older one is
+    /// refused (issue #159).
+    pub epoch: Epoch,
 }
 
 impl Reminder {
-    /// The reminder `name` of `grain`, first due `period` after `now_ms`.
+    /// The reminder `name` of `grain`, first due `period` after `now_ms`, written under
+    /// `epoch`.
     ///
     /// A period under one millisecond counts as one millisecond, and one longer than
     /// `u64::MAX` milliseconds as that.
     #[must_use]
-    pub fn new(grain: GrainId, name: impl Into<String>, period: Duration, now_ms: u64) -> Self {
+    pub fn new(
+        grain: GrainId,
+        name: impl Into<String>,
+        period: Duration,
+        now_ms: u64,
+        epoch: Epoch,
+    ) -> Self {
         let period_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1);
 
         Self {
@@ -41,6 +52,7 @@ impl Reminder {
             name: name.into(),
             period_ms,
             due_ms: now_ms.saturating_add(period_ms),
+            epoch,
         }
     }
 }
@@ -73,24 +85,32 @@ pub fn fire(due_ms: u64, period_ms: u64, now_ms: u64) -> Firing {
 
 /// A store of reminders, kept by the same provider as Grain State where it can (ADR 0007).
 ///
-/// Implementations must make each operation atomic per reminder.
+/// Implementations must make each operation atomic per reminder. Writes are fenced by
+/// Epoch, as Grain State writes are: a stored reminder written under a newer Epoch than
+/// the writer's is neither replaced nor removed (issue #159). A removed reminder leaves
+/// nothing behind, so a stale writer can still register a name that has no record.
 pub trait ReminderStorage: Send + Sync + 'static {
-    /// Store `reminder`, replacing one of the same grain and name.
+    /// Store `reminder`, replacing one of the same grain and name unless that one was
+    /// written under a newer Epoch than `reminder.epoch`.
     ///
     /// # Errors
     ///
+    /// [`StorageError::Conflict`] when the stored reminder has a newer Epoch;
     /// [`StorageError::Unavailable`] when the provider fails.
     fn save(&self, reminder: Reminder) -> BoxFuture<'_, Result<(), StorageError>>;
 
-    /// Delete the reminder `name` of `grain`, if there is one.
+    /// Delete the reminder `name` of `grain`, if there is one and it was not written under
+    /// a newer Epoch than `epoch`.
     ///
     /// # Errors
     ///
+    /// [`StorageError::Conflict`] when the stored reminder has a newer Epoch;
     /// [`StorageError::Unavailable`] when the provider fails.
     fn remove<'a>(
         &'a self,
         grain: &'a GrainId,
         name: &'a str,
+        epoch: Epoch,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 
     /// Move the reminder `name` of `grain` from `fired_ms` to `next_ms`, if it is still

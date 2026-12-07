@@ -10,6 +10,7 @@ use raftor::MemoryNetwork;
 use raftor::MemoryStorage;
 use raftor::Node;
 use raftor::NodeId;
+use raftor::ReminderStorage;
 use raftor::RuntimeRef;
 use raftor::SharedContext;
 use raftor::SimRuntime;
@@ -234,4 +235,39 @@ async fn a_reminder_fires_on_the_new_owner_after_a_handoff() {
     assert_eq!(pinger.fires().await, Ok(4), "the new owner fired it");
     let counts: Vec<usize> = nodes.iter().map(Node::activation_count).collect();
     assert_eq!(counts, [0, 0, 1]);
+}
+
+/// A turn on a deposed owner cannot remove a reminder the new owner registered under the
+/// newer Epoch (issue #159). Each node believes it owns the grain: node 1 under the first
+/// Epoch, node 2 under the one after the move.
+#[tokio::test(start_paused = true)]
+async fn a_deposed_owner_cannot_remove_a_newer_reminder() {
+    let grain = id::<Pinger>(5);
+    let storage = Arc::new(MemoryStorage::new());
+    let deposed = state(&[(grain.clone(), 1)]);
+    let current = state(&[(grain.clone(), 1), (grain.clone(), 2)]);
+    let on = |node_id: u64, state| {
+        let view: Arc<dyn ControlView> = view(state);
+        node()
+            .storage(storage.clone())
+            .reminders(storage.clone())
+            .cluster(NodeId(node_id), view, MemoryNetwork::new())
+            .grain::<Pinger>()
+            .build()
+    };
+    let (old, new) = (on(1, deposed), on(2, current));
+    let stale: PingerRef = old.get(5);
+    assert_eq!(stale.fires().await, Ok(0), "activated under the old Epoch");
+
+    let fresh: PingerRef = new.get(5);
+    assert_eq!(fresh.start(60_000).await, Ok(true));
+    assert_eq!(
+        stale.stop().await,
+        Ok(false),
+        "the stale removal is refused"
+    );
+
+    let hash = grain.shard_hash();
+    let kept = storage.scan(hash, hash).await.expect("the store answers");
+    assert_eq!(kept.iter().filter(|r| r.grain == grain).count(), 1);
 }

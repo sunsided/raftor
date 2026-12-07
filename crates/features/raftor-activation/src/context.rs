@@ -216,11 +216,12 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Unavailable`] when the node keeps no reminders or the store fails.
+    /// [`CallError::Unavailable`] when the node keeps no reminders, the store fails, or the
+    /// stored reminder has a newer Epoch: another node owns the grain now.
     pub async fn register_reminder(&self, name: &str, period: Duration) -> Result<(), CallError> {
         let store = self.reminders()?;
         let now = wall_millis(&**self.env.arena.runtime());
-        let reminder = Reminder::new(self.env.id.clone(), name, period, now);
+        let reminder = Reminder::new(self.env.id.clone(), name, period, now, self.staged.epoch);
 
         store.save(reminder).await.map_err(|e| unavailable(&e))
     }
@@ -232,12 +233,13 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Unavailable`] when the node keeps no reminders or the store fails.
+    /// [`CallError::Unavailable`] when the node keeps no reminders, the store fails, or the
+    /// stored reminder has a newer Epoch: another node owns the grain now.
     pub async fn unregister_reminder(&self, name: &str) -> Result<(), CallError> {
         let store = self.reminders()?;
 
         store
-            .remove(&self.env.id, name)
+            .remove(&self.env.id, name, self.staged.epoch)
             .await
             .map_err(|e| unavailable(&e))
     }

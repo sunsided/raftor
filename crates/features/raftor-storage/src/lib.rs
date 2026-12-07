@@ -158,20 +158,48 @@ impl FjallStorage {
 }
 
 impl FjallStorage {
-    /// Store `reminder` and sync.
+    /// Store `reminder` unless the stored one has a newer Epoch, and sync.
     fn put_reminder(&self, reminder: &Reminder) -> Result<(), StorageError> {
         let key = reminder_key(&reminder.grain, &reminder.name);
-        let value = reminder_value(reminder.period_ms, reminder.due_ms);
-        self.reminders.insert(key, value).map_err(unavailable)?;
+        {
+            let _writing = self.lock();
+            self.fence_reminder(&key, reminder.epoch)?;
+            let value = reminder_value(reminder.period_ms, reminder.due_ms, reminder.epoch);
+            self.reminders.insert(key, value).map_err(unavailable)?;
+        }
+
         self.sync()
     }
 
-    /// Delete the reminder `name` of `grain` and sync.
-    fn remove_reminder(&self, grain: &GrainId, name: &str) -> Result<(), StorageError> {
-        self.reminders
-            .remove(reminder_key(grain, name))
-            .map_err(unavailable)?;
+    /// Delete the reminder `name` of `grain` unless it has a newer Epoch than `epoch`, and
+    /// sync.
+    fn remove_reminder(
+        &self,
+        grain: &GrainId,
+        name: &str,
+        epoch: Epoch,
+    ) -> Result<(), StorageError> {
+        let key = reminder_key(grain, name);
+        {
+            let _writing = self.lock();
+            self.fence_reminder(&key, epoch)?;
+            self.reminders.remove(key).map_err(unavailable)?;
+        }
+
         self.sync()
+    }
+
+    /// Refuse a write under `epoch` to the reminder at `key` when it has a newer Epoch.
+    fn fence_reminder(&self, key: &[u8], epoch: Epoch) -> Result<(), StorageError> {
+        let Some(value) = self.reminders.get(key).map_err(unavailable)? else {
+            return Ok(());
+        };
+        let (.., stored) = decode_reminder(&value)?;
+        if stored > epoch {
+            return Err(StorageError::Conflict { stored: None });
+        }
+
+        Ok(())
     }
 
     /// Move the reminder from `fired_ms` to `next_ms` if it is still due then.
@@ -188,12 +216,12 @@ impl FjallStorage {
             let Some(value) = self.reminders.get(&key).map_err(unavailable)? else {
                 return Ok(false);
             };
-            let (period_ms, due_ms) = decode_reminder(&value)?;
+            let (period_ms, due_ms, epoch) = decode_reminder(&value)?;
             if due_ms != fired_ms {
                 return Ok(false);
             }
 
-            let value = reminder_value(period_ms, next_ms);
+            let value = reminder_value(period_ms, next_ms, epoch);
             self.reminders.insert(key, value).map_err(unavailable)?;
         }
 
@@ -213,12 +241,13 @@ impl FjallStorage {
         for item in range {
             let (key, value) = item.into_inner().map_err(unavailable)?;
             let (grain, name) = decode_reminder_key(&key)?;
-            let (period_ms, due_ms) = decode_reminder(&value)?;
+            let (period_ms, due_ms, epoch) = decode_reminder(&value)?;
             found.push(Reminder {
                 grain,
                 name,
                 period_ms,
                 due_ms,
+                epoch,
             });
         }
 
@@ -235,8 +264,9 @@ impl ReminderStorage for FjallStorage {
         &'a self,
         grain: &'a GrainId,
         name: &'a str,
+        epoch: Epoch,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move { self.remove_reminder(grain, name) })
+        Box::pin(async move { self.remove_reminder(grain, name, epoch) })
     }
 
     fn advance<'a>(
@@ -330,32 +360,41 @@ fn decode_reminder_key(bytes: &[u8]) -> Result<(GrainId, String), StorageError> 
     Ok((grain, name))
 }
 
-/// A stored reminder value: the period, then the due time, in milliseconds, big-endian.
-fn reminder_value(period_ms: u64, due_ms: u64) -> [u8; 16] {
-    let mut value = [0; 16];
-    let (period, due) = value.split_at_mut(8);
-    period.copy_from_slice(&period_ms.to_be_bytes());
-    due.copy_from_slice(&due_ms.to_be_bytes());
+/// A stored reminder value: the period and the due time in milliseconds, then the
+/// writer's Epoch, each big-endian.
+fn reminder_value(period_ms: u64, due_ms: u64, epoch: Epoch) -> [u8; 24] {
+    let mut value = [0; 24];
+    for (slot, number) in value
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip([period_ms, due_ms, epoch.0])
+    {
+        slot.copy_from_slice(&number.to_be_bytes());
+    }
     value
 }
 
-/// The period and due time in a value that [`reminder_value`] wrote.
+/// The period, due time and Epoch in a value that [`reminder_value`] wrote. A value
+/// written before reminders carried an Epoch has none and reads as Epoch 0.
 ///
 /// # Errors
 ///
 /// [`StorageError::Unavailable`] for a value of another length.
-fn decode_reminder(value: &[u8]) -> Result<(u64, u64), StorageError> {
+fn decode_reminder(value: &[u8]) -> Result<(u64, u64, Epoch), StorageError> {
     let corrupt = || StorageError::Unavailable("a stored reminder is malformed".into());
-    let value: &[u8; 16] = value.try_into().map_err(|_| corrupt())?;
-    let (period, due) = value.split_at(8);
-    let number = |bytes: &[u8]| {
-        bytes
-            .try_into()
-            .map(u64::from_be_bytes)
-            .map_err(|_| corrupt())
-    };
+    if value.len() != 16 && value.len() != 24 {
+        return Err(corrupt());
+    }
+    let mut numbers = value
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(u64::from_be_bytes);
+    let mut next = || numbers.next().unwrap_or(0);
 
-    Ok((number(period)?, number(due)?))
+    Ok((next(), next(), Epoch(next())))
 }
 
 /// A stored value: `etag`, then `data`.
@@ -409,6 +448,22 @@ mod tests {
     use raftor_domain::storage::conformance;
 
     use super::FjallStorage;
+    use super::decode_reminder;
+    use super::reminder_value;
+
+    /// A value written before reminders carried an Epoch reads as Epoch 0; a new one keeps
+    /// its Epoch.
+    #[test]
+    fn reminder_values_keep_their_epoch() {
+        let mut legacy = [0; 16];
+        legacy[7] = 3;
+        legacy[15] = 9;
+        let current = reminder_value(3, 9, Epoch(7));
+
+        assert_eq!(decode_reminder(&legacy), Ok((3, 9, Epoch(0))));
+        assert_eq!(decode_reminder(&current), Ok((3, 9, Epoch(7))));
+        assert!(decode_reminder(&[0; 20]).is_err());
+    }
 
     /// The provider passes the conformance suite (E7 AC-1).
     #[tokio::test]

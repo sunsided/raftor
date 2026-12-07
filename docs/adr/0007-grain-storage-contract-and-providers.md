@@ -100,3 +100,13 @@ refuses to start a cluster of more than one node when a grain type uses it.
   - `NodeBuilder::reminders` sets the store. A node with neither storage nor reminders set
     keeps both in one `MemoryStorage`; a node with storage but no reminder store refuses
     to register reminders.
+- 2026-12-07: Reminder writes are fenced by Epoch (issue #159). A stored reminder carries
+  the Epoch its writer owned the grain's shard under. `ReminderStorage::save` and
+  `remove` take the writer's Epoch and refuse with `StorageError::Conflict` when the
+  stored reminder has a newer one; `register_reminder` and `unregister_reminder` pass the
+  activation's Epoch and answer such a refusal with `CallError::Unavailable`. A deposed
+  owner's turn therefore cannot remove or restart a reminder the new owner registered.
+  `remove` keeps no tombstone, so a deposed owner can still register a name the new
+  owner has not registered, or has removed; the reminder then fires on the new owner.
+  Reminders stored by fjall before this read as Epoch 0. Reminder writes are still not
+  staged behind the output gate.

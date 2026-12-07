@@ -29,8 +29,8 @@ type ReminderKey = (u64, GrainId, String);
 pub struct MemoryStorage {
     /// The current record of every grain that has one.
     records: Mutex<HashMap<GrainId, Stored>>,
-    /// Every reminder: its period and due time, in milliseconds.
-    reminders: Mutex<BTreeMap<ReminderKey, (u64, u64)>>,
+    /// Every reminder: its period and due time, in milliseconds, and its writer's Epoch.
+    reminders: Mutex<BTreeMap<ReminderKey, (u64, u64, Epoch)>>,
 }
 
 impl MemoryStorage {
@@ -46,7 +46,7 @@ impl MemoryStorage {
     }
 
     /// Lock the reminders; no code panics while holding the lock.
-    fn reminders(&self) -> MutexGuard<'_, BTreeMap<ReminderKey, (u64, u64)>> {
+    fn reminders(&self) -> MutexGuard<'_, BTreeMap<ReminderKey, (u64, u64, Epoch)>> {
         self.reminders.lock().expect("storage lock never poisoned")
     }
 }
@@ -59,20 +59,30 @@ fn reminder_key(grain: &GrainId, name: &str) -> ReminderKey {
 impl ReminderStorage for MemoryStorage {
     fn save(&self, reminder: Reminder) -> BoxFuture<'_, Result<(), StorageError>> {
         let key = reminder_key(&reminder.grain, &reminder.name);
-        self.reminders()
-            .insert(key, (reminder.period_ms, reminder.due_ms));
+        let mut reminders = self.reminders();
+        let result = fence(reminders.get(&key), reminder.epoch).map(|()| {
+            let value = (reminder.period_ms, reminder.due_ms, reminder.epoch);
+            reminders.insert(key, value);
+        });
+        drop(reminders);
 
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { result })
     }
 
     fn remove<'a>(
         &'a self,
         grain: &'a GrainId,
         name: &'a str,
+        epoch: Epoch,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
-        self.reminders().remove(&reminder_key(grain, name));
+        let key = reminder_key(grain, name);
+        let mut reminders = self.reminders();
+        let result = fence(reminders.get(&key), epoch).map(|()| {
+            reminders.remove(&key);
+        });
+        drop(reminders);
 
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { result })
     }
 
     fn advance<'a>(
@@ -85,7 +95,7 @@ impl ReminderStorage for MemoryStorage {
         let moved = {
             let mut reminders = self.reminders();
             match reminders.get_mut(&reminder_key(grain, name)) {
-                Some((_, due)) if *due == fired_ms => {
+                Some((_, due, _)) if *due == fired_ms => {
                     *due = next_ms;
                     true
                 }
@@ -101,15 +111,24 @@ impl ReminderStorage for MemoryStorage {
             .reminders()
             .iter()
             .filter(|((hash, ..), _)| (first..=last).contains(hash))
-            .map(|((_, grain, name), &(period_ms, due_ms))| Reminder {
+            .map(|((_, grain, name), &(period_ms, due_ms, epoch))| Reminder {
                 grain: grain.clone(),
                 name: name.clone(),
                 period_ms,
                 due_ms,
+                epoch,
             })
             .collect();
 
         Box::pin(async move { Ok(found) })
+    }
+}
+
+/// Refuse a reminder write under `epoch` when the `stored` one has a newer Epoch.
+fn fence(stored: Option<&(u64, u64, Epoch)>, epoch: Epoch) -> Result<(), StorageError> {
+    match stored {
+        Some(&(.., stored)) if stored > epoch => Err(StorageError::Conflict { stored: None }),
+        _ => Ok(()),
     }
 }
 
