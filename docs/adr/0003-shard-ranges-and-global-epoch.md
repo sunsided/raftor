@@ -153,3 +153,6 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   started without an incarnation has no renewal check, so like placement itself, hints
   are safe there only where nodes cannot restart. A node remembers at most 65,536 hints
   and forgets them all when full.
+- 2026-12-07: The "Wait" amendment assumes that a node holding its Lease applies the log
+  promptly. This is now checked: a node renews its Lease only by contacts whose commit
+  index it has applied (ADR 0004, amendment of the same day, issue #158).

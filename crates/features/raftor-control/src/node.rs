@@ -63,6 +63,12 @@ impl<C: ControlConfig> RaftControlNode<C> {
         &self.raft
     }
 
+    /// The state machine the Raft instance applies to.
+    #[must_use]
+    pub fn machine(&self) -> &ControlStateMachine<C> {
+        &self.machine
+    }
+
     /// Initialize Raft with this node as its only voter, unless it already is initialized,
     /// and wait until this node leads.
     async fn initialize(&self, addr: String) -> io::Result<()> {
