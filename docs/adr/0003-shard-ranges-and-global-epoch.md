@@ -161,9 +161,11 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   owner's directory is not lost, and voiding grants for it only cost a re-placement and
   a 5 s wait.
   - **Assignment Epoch.** The control state records, for each shard a split made, the
-    Epoch the shard was last given an owner under (`ControlState::assigned`). Every
-    command that assigns a shard (`Bootstrap`, `Assign`, `CompleteHandoff`, `Renew`)
-    sets it to the shard's new Epoch; a split keeps the parent's. A split still gives
+    Epoch the shard was last given an owner under (`ControlState::assigned`). A split
+    keeps the parent's and records it. Every other shard falls back to its own Epoch, so
+    a command that assigns a shard (`Bootstrap`, `Assign`, `CompleteHandoff`, `Renew`)
+    resets it without an entry: a recorded value holds only while the shard keeps the
+    Epoch the split gave it. A split still gives
     both halves a new Epoch, as the body of this ADR requires, so requests under the
     parent's route are still refused as stale.
   - **Grants, directory, floors, hints and the wait** compare the assignment Epoch

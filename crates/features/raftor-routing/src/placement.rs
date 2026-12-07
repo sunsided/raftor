@@ -106,8 +106,8 @@ struct Book {
     /// The grains this node runs, each with the route and the generation it was placed
     /// under.
     grants: HashMap<GrainId, (Route, u64)>,
-    /// For each grain this node released ([`Placements::release`]), the assignment Epoch and the
-    /// generation of that placement: a granted request of that generation or an older one
+    /// For each grain this node released ([`Placements::release`]), the assignment Epoch and
+    /// the generation of that placement: a granted request of that generation or an older one
     /// is refused, so a caller that learned of the old placement cannot bring it back.
     floors: HashMap<GrainId, (Epoch, u64)>,
     /// The table version at which this node saw its own renewal; a granted request sent

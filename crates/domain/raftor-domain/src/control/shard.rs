@@ -18,7 +18,9 @@ pub struct Shard {
     pub last: u64,
     /// The Shard Owner.
     pub owner: NodeId,
-    /// The log index of the command that last assigned the shard.
+    /// The log index of the command that last assigned or split the shard; see
+    /// [`ControlState::assigned`](crate::control::ControlState::assigned) for the last
+    /// assignment alone.
     pub epoch: Epoch,
     /// The node a Handoff is moving the shard to; `None` when no Handoff is running.
     pub moving_to: Option<NodeId>,

@@ -168,6 +168,8 @@ pub struct ControlState {
     /// For each shard a split made, by its first hash, the Epoch it was last assigned
     /// under and the Epoch the split gave it; see [`ControlState::assigned`]. An entry whose
     /// second Epoch is no longer the shard's is void: the shard was assigned anew since.
+    /// A shard without a valid entry was assigned under its own Epoch, so `Bootstrap` and
+    /// the commands that assign a shard need no entry.
     /// Last, so that a snapshot without it decodes with an empty map appended.
     assigned: BTreeMap<u64, (Epoch, Epoch)>,
 }
