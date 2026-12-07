@@ -235,3 +235,48 @@ async fn an_impostor_cannot_claim_a_members_id() {
         "a node without an address was refused"
     );
 }
+
+/// A call across TCP joins the caller's trace: the caller's `call` span, the owner's
+/// `remote call` span and its `turn` span share the caller's trace id (E6 AC-4).
+#[cfg(feature = "otlp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_carries_its_trace_across_nodes() {
+    use std::time::Duration;
+
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use tracing::Instrument as _;
+
+    let exporter = InMemorySpanExporter::default();
+    let _telemetry = raftor_telemetry::init_with_exporter(exporter.clone()).unwrap();
+    let (_files, security) = tls();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let nodes = cluster(&view, &security).await;
+
+    let account: AccountRef = nodes[0].node.get(5);
+    let client = tracing::info_span!("client");
+    let deposit = async { account.deposit(3).await }.instrument(client);
+    assert_eq!(deposit.await, Ok(3));
+
+    let trace_of = |name: &str| {
+        let spans = exporter.get_finished_spans().unwrap();
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .map(|span| span.span_context.trace_id())
+    };
+    let mut traces = Vec::new();
+    for _ in 0..100 {
+        traces = ["client", "call", "remote call", "turn"]
+            .map(trace_of)
+            .to_vec();
+        if traces.iter().all(Option::is_some) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let client = traces[0].expect("the client span was exported");
+    for (name, trace) in ["call", "remote call", "turn"].iter().zip(&traces[1..]) {
+        assert_eq!(*trace, Some(client), "the {name} span is in another trace");
+    }
+}

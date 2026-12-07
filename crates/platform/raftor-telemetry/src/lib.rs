@@ -4,33 +4,118 @@
 //! turn, with the grain id, grain type, method id and turn kind. [`init`] installs a
 //! subscriber that prints them, filtered by the `RAFTOR_LOG` environment variable in
 //! `EnvFilter` syntax (default `info`), for example `RAFTOR_LOG=raftor_activation=debug`.
+//!
+//! With the `otlp` feature, [`init`] also exports spans over OTLP/HTTP when
+//! `OTEL_EXPORTER_OTLP_ENDPOINT` is set (for example `http://localhost:4318`), as service
+//! `raftor`. `RAFTOR_TRACE` filters the exported spans apart from the printed ones; by
+//! default it exports Raftor's turn and call spans, which are at debug level. A call that
+//! crosses nodes carries its W3C trace context
+//! ([`current_context`], [`follow`]), so the spans of both nodes form one trace.
 
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "otlp")]
+mod otlp;
 
 use std::error::Error;
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// The environment variable that holds the filter.
 pub const FILTER_ENV: &str = "RAFTOR_LOG";
 
+/// The W3C trace context of a span: what a call carries to another node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W3cContext {
+    /// The trace's id.
+    pub trace_id: [u8; 16],
+    /// The span's id.
+    pub span_id: [u8; 8],
+    /// The W3C trace flags, such as "sampled".
+    pub flags: u8,
+}
+
+/// The installed telemetry. Dropping it flushes the spans not exported yet.
+#[must_use = "dropping it stops the export"]
+pub struct Telemetry {
+    /// Exports spans, if OTLP is on.
+    #[cfg(feature = "otlp")]
+    provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        #[cfg(feature = "otlp")]
+        if let Some(provider) = self.provider.take()
+            && let Err(error) = provider.shutdown()
+        {
+            eprintln!("telemetry: flushing spans failed: {error}");
+        }
+    }
+}
+
 /// Install a global subscriber that prints spans and events to stderr, filtered by
-/// [`FILTER_ENV`].
+/// [`FILTER_ENV`], and exports them over OTLP if the `otlp` feature is on and
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 ///
 /// # Errors
 ///
-/// Fails when [`FILTER_ENV`] holds an invalid filter, or when a global subscriber is already
-/// installed.
-pub fn init() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let filter = match std::env::var(FILTER_ENV) {
-        Ok(directives) => EnvFilter::try_new(directives)?,
-        Err(_) => EnvFilter::new("info"),
-    };
+/// Fails when [`FILTER_ENV`] holds an invalid filter, the OTLP exporter cannot be built,
+/// or a global subscriber is already installed.
+pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
+    #[cfg(feature = "otlp")]
+    if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some() {
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .build()?;
+        return otlp::install(filter()?, otlp::batched(exporter));
+    }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init()
+    tracing_subscriber::registry()
+        .with(filter()?)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init()?;
+
+    Ok(Telemetry {
+        #[cfg(feature = "otlp")]
+        provider: None,
+    })
+}
+
+/// The filter that [`FILTER_ENV`] holds, `info` by default.
+fn filter() -> Result<EnvFilter, Box<dyn Error + Send + Sync>> {
+    match std::env::var(FILTER_ENV) {
+        Ok(directives) => Ok(EnvFilter::try_new(directives)?),
+        Err(_) => Ok(EnvFilter::new("info")),
+    }
+}
+
+#[cfg(feature = "otlp")]
+pub use crate::otlp::TRACE_ENV;
+#[cfg(feature = "otlp")]
+pub use crate::otlp::init_with_exporter;
+
+/// The trace context of the current span, if spans are exported and it has one.
+#[must_use]
+pub fn current_context() -> Option<W3cContext> {
+    #[cfg(feature = "otlp")]
+    return otlp::current_context();
+
+    #[cfg(not(feature = "otlp"))]
+    None
+}
+
+/// Make `span` a child of the remote span that `parent` names, so it joins that trace.
+/// Does nothing when spans are not exported.
+#[cfg_attr(
+    not(feature = "otlp"),
+    expect(unused_variables, reason = "without export there is no trace to join")
+)]
+pub fn follow(span: &tracing::Span, parent: W3cContext) {
+    #[cfg(feature = "otlp")]
+    otlp::follow(span, parent);
 }
 
 #[cfg(test)]
@@ -42,7 +127,8 @@ mod tests {
     /// The first installation succeeds; a second one reports the existing subscriber.
     #[test]
     fn installs_once() {
-        assert!(init().is_ok());
+        let first = init();
+        assert!(first.is_ok());
         assert!(init().is_err());
     }
 }

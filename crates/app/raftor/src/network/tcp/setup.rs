@@ -12,12 +12,14 @@ use raftor_domain::control::NodeId;
 use raftor_domain::remote::Response;
 use raftor_rt::Runtime as _;
 use raftor_rt::net::TcpStream;
+use raftor_telemetry::W3cContext;
 use raftor_transport::Handler;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
 use raftor_transport::security::host_of;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use super::ClusterTraffic;
 use super::Local;
@@ -157,20 +159,32 @@ impl Shared {
     }
 }
 
-/// Runs each call arriving for `local` on its host, as [`receive`] does in memory.
+/// Runs each call arriving for `local` on its host, as [`receive`] does in memory, in a
+/// span that joins the caller's trace, if the call carries one.
 fn handler(local: &Local) -> Handler {
     let (host, inbound, id) = (local.host.clone(), local.inbound.clone(), local.id);
 
-    Arc::new(move |request, _trace| {
+    Arc::new(move |request, trace| {
         let (host, inbound) = (host.upgrade(), inbound.clone());
-        Box::pin(async move {
+        let span = tracing::debug_span!("remote call", node = id.0);
+        if let Some(trace) = trace {
+            let parent = W3cContext {
+                trace_id: trace.trace_id,
+                span_id: trace.span_id,
+                flags: trace.flags,
+            };
+            raftor_telemetry::follow(&span, parent);
+        }
+
+        let call = async move {
             let Some(host) = host else {
                 tracing::debug!(node = id.0, "a call arrived after the node stopped");
                 return Response::Reply(encode_failure(CallError::Unavailable));
             };
 
             receive(&host, &inbound, request).await
-        })
+        };
+        Box::pin(call.instrument(span))
     })
 }
 

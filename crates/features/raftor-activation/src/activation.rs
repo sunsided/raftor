@@ -252,6 +252,7 @@ async fn run_exclusive<G: Grain>(
             request,
             chain,
             control,
+            ..
         } => (chain, control, Some(request), None),
         Envelope::Timer(name) => (CallChain::root(), CallControl::none(), None, Some(name)),
     };
@@ -314,6 +315,7 @@ async fn shared_turn<G: Grain>(
         request,
         chain,
         control,
+        ..
     } = envelope
     else {
         unreachable!("timers run as exclusive turns");
@@ -415,7 +417,10 @@ async fn overrun(runtime: &RuntimeRef, control: &CallControl, grace: Duration) {
 /// The tracing span of one turn. Grain ids appear in spans, never in metric labels.
 fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
     match envelope {
-        Envelope::Call { request, .. } => tracing::debug_span!(
+        Envelope::Call {
+            request, caller, ..
+        } => tracing::debug_span!(
+            parent: caller,
             "turn",
             grain = %id,
             grain_type = G::TYPE_ID.0,

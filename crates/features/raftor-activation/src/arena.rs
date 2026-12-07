@@ -60,6 +60,9 @@ pub(crate) enum Envelope<G: Grain> {
         chain: CallChain,
         /// The call's deadline and cancellation.
         control: CallControl,
+        /// The span the call was made in, the parent of its turn's span, so the turn joins
+        /// the caller's trace; none when the caller was in no span.
+        caller: tracing::Span,
     },
     /// A timer firing; always an exclusive turn.
     Timer(&'static str),
@@ -255,6 +258,7 @@ impl<G: Grain> Arena<G> {
                 request,
                 chain,
                 control,
+                caller: tracing::Span::current(),
             },
         );
 

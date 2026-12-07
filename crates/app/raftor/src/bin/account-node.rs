@@ -21,10 +21,13 @@ use raftor::ServerConfig;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(error) = raftor_telemetry::init() {
-        eprintln!("logging: {error}");
-        return ExitCode::from(2);
-    }
+    let _telemetry = match raftor_telemetry::init() {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            eprintln!("telemetry: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
     let config = match ServerConfig::from_env() {
         Ok(config) => config,
