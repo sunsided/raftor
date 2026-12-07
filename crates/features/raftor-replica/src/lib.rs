@@ -7,13 +7,25 @@
 //! replica, and answers each with its [`Outcome`]. It keeps the records in memory and saves
 //! every snapshot to the group's [`SnapshotStore`](raftor_raft_store::SnapshotStore), so a
 //! restarted replica rebuilds them from the snapshot and the log.
+//!
+//! [`Groups`] runs a node's groups and serves the records of the replicated shards it owns
+//! as a [`GrainStorage`](raftor_domain::storage::GrainStorage). Groups reach each other
+//! through a [`Transport`]; the node passes what arrives to [`Groups::handle`].
 
 #![forbid(unsafe_code)]
 
+mod host;
+mod network;
 mod op;
 mod records;
+mod rpc;
 
+pub use crate::host::DEFAULT_LIMIT;
+pub use crate::host::Groups;
+pub use crate::network::Transport;
 pub use crate::op::Op;
 pub use crate::op::Outcome;
 pub use crate::records::Records;
 pub use crate::records::ReplicaConfig;
+pub use crate::rpc::GroupReply;
+pub use crate::rpc::GroupRequest;

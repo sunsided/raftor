@@ -12,16 +12,19 @@ publish = false
 [dependencies]
 futures-util.workspace = true
 openraft = { workspace = true, features = ["serde", "type-alias"] }
+fjall.workspace = true
 postcard.workspace = true
 raftor-domain.workspace = true
 raftor-raft-store.workspace = true
 serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
-fjall.workspace = true
+raftor-domain = { workspace = true, features = ["conformance"] }
 openraft = { workspace = true, features = ["serde", "type-alias"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [lints]
 workspace = true
