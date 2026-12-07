@@ -66,6 +66,12 @@ tasks:
           cargo test -p raftor-storage-postgres -- --ignored
         fi
 
+  k8s:e2e:
+    desc: Run the Kubernetes example on a throwaway kind cluster (needs docker, kind, kubectl, gh)
+    cmds:
+      # The latest cert-manager release, resolved now rather than pinned in the script.
+      - deploy/kubernetes/e2e.sh "$(gh api repos/cert-manager/cert-manager/releases/latest -q .tag_name)"
+
   test:doc:
     desc: Run doctests (nextest does not run them)
     aliases: [test:docs]

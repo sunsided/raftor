@@ -92,7 +92,7 @@ pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
 
     tracing_subscriber::registry()
         .with(filter()?)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(print_layer())
         .try_init()?;
 
     Ok(Telemetry {
@@ -135,6 +135,20 @@ pub fn current_context() -> Option<W3cContext> {
 pub fn follow(span: &tracing::Span, parent: W3cContext) {
     #[cfg(feature = "otlp")]
     otlp::follow(span, parent);
+}
+
+/// The layer that prints events to stderr, coloured only when stderr is a terminal, so
+/// that collected logs, such as a Kubernetes pod's, carry no escape codes.
+fn print_layer<S>() -> tracing_subscriber::fmt::Layer<
+    S,
+    tracing_subscriber::fmt::format::DefaultFields,
+    tracing_subscriber::fmt::format::Format,
+    fn() -> std::io::Stderr,
+> {
+    let stderr: fn() -> std::io::Stderr = std::io::stderr;
+    tracing_subscriber::fmt::layer()
+        .with_writer(stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
 }
 
 #[cfg(test)]

@@ -1,0 +1,59 @@
+# Mutual TLS for the example cluster from cert-manager: a self-signed CA, and one node
+# certificate for every pod. One shared wildcard certificate lets any pod speak for any
+# other, which weakens the node identity check of ADR 0009 (#97). Production clusters
+# should issue one certificate per pod, for example with cert-manager's csi-driver.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: raftor-selfsigned
+  namespace: raftor
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: raftor-ca
+  namespace: raftor
+spec:
+  isCA: true
+  commonName: raftor-ca
+  secretName: raftor-ca
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: raftor-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: raftor-ca
+  namespace: raftor
+spec:
+  ca:
+    secretName: raftor-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: raftor-node
+  namespace: raftor
+spec:
+  secretName: raftor-node-tls
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  usages:
+    - server auth
+    - client auth
+  dnsNames:
+    # Each pod's own name, which is its membership address.
+    - "*.raftor.raftor.svc.cluster.local"
+    # The headless service, which DNS discovery checks seeds against (ADR 0009).
+    - raftor.raftor.svc.cluster.local
+  issuerRef:
+    name: raftor-ca
+    kind: Issuer

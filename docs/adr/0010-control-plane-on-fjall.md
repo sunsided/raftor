@@ -152,3 +152,7 @@ runs out are reassigned through the crash path.
     commits `Leave` and removes it from the Raft group.
   - A node that does not finish within its limit exits anyway. It falls silent, is
     declared dead, and the crash path takes what it still holds.
+- 2026-12-07: `Server` runs balancing (issue #104). Every server node runs
+  `raftor_balancing::run` with a 5-second pace, which acts only while the node leads. A
+  node that joins a running cluster now receives Shards. Before this, only the crash
+  path and graceful leaves moved Shards outside tests.

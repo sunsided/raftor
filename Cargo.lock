@@ -1977,6 +1977,7 @@ dependencies = [
  "opentelemetry_sdk",
  "postcard",
  "raftor-activation",
+ "raftor-balancing",
  "raftor-codec",
  "raftor-control",
  "raftor-domain",
