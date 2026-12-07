@@ -111,5 +111,6 @@ refuses to start a cluster of more than one node when a grain type uses it.
   it until the new owner writes it again. Firing does not rewrite the Epoch. `remove`
   keeps no tombstone, so a deposed owner can also register a name the new owner has not
   registered, or has removed; the reminder then fires on the new owner.
-  Reminders stored by fjall before this read as Epoch 0. Reminder writes are still not
+  Reminders stored by fjall before this read as Epoch 0, so, like any reminder last
+  written under an older Epoch, they stay unfenced until the owner registers them again. Reminder writes are still not
   staged behind the output gate.

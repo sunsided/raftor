@@ -171,8 +171,8 @@ impl FjallStorage {
         self.sync()
     }
 
-    /// Delete the reminder `name` of `grain` unless it has a newer Epoch than `epoch`, and
-    /// sync.
+    /// Delete the reminder `name` of `grain`, if there is one and it was not written under
+    /// a newer Epoch than `epoch`, and sync.
     fn remove_reminder(
         &self,
         grain: &GrainId,
