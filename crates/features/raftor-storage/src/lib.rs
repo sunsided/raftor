@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 /// The fjall version this crate uses, for a caller that passes its own
-/// [`Database`](fjall::Database) to [`FjallStorage::new`].
+/// [`Database`] to [`FjallStorage::new`].
 pub use fjall;
 
 use std::io;
