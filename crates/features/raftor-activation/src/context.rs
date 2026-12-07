@@ -13,6 +13,9 @@ use raftor_domain::Epoch;
 use raftor_domain::Etag;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
+use raftor_domain::reminder::Reminder;
+use raftor_domain::reminder::ReminderStorage;
+use raftor_rt::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use crate::Grain;
@@ -203,6 +206,49 @@ impl<'a, G: Grain> ExclusiveContext<'a, G> {
         self.env.arena.unregister_timer(&self.env.id, name);
     }
 
+    /// Register the durable reminder `name`: fire [`Grain::reminder`] every `period`, first
+    /// `period` from now, until it is unregistered (ADR 0007). Unlike a timer, it outlives
+    /// the activation, the node and a Handoff of the grain's Shard. Registering a name
+    /// again replaces it and restarts its period.
+    ///
+    /// The reminder is stored at once, not at the end of the turn: it stays registered
+    /// even if the turn's commit fails.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when the node keeps no reminders or the store fails.
+    pub async fn register_reminder(&self, name: &str, period: Duration) -> Result<(), CallError> {
+        let store = self.reminders()?;
+        let now = wall_millis(&**self.env.arena.runtime());
+        let reminder = Reminder::new(self.env.id.clone(), name, period, now);
+
+        store.save(reminder).await.map_err(|e| unavailable(&e))
+    }
+
+    /// Unregister the reminder `name`; it fires no more once this returns. Unregistering a
+    /// name that is not registered does nothing. As with registering, the change stands
+    /// even if the turn's commit fails.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when the node keeps no reminders or the store fails.
+    pub async fn unregister_reminder(&self, name: &str) -> Result<(), CallError> {
+        let store = self.reminders()?;
+
+        store
+            .remove(&self.env.id, name)
+            .await
+            .map_err(|e| unavailable(&e))
+    }
+
+    /// Where the node keeps reminders.
+    fn reminders(&self) -> Result<Arc<dyn ReminderStorage>, CallError> {
+        let host = self.env.arena.host();
+        host.reminder_storage()
+            .cloned()
+            .ok_or(CallError::Unavailable)
+    }
+
     /// Commit at the end of the turn, unless a commit inside the turn already failed.
     ///
     /// Returns whether the turn's effects may be released.
@@ -269,4 +315,16 @@ impl<'a, G: Grain> SharedContext<'a, G> {
 /// The value of a [`Staged`] state, for code that reads it outside a turn.
 pub(crate) fn staged_value<S>(staged: &Staged<S>) -> &S {
     &staged.value
+}
+
+/// The wall time of `runtime` in milliseconds since the Unix epoch, 0 before it.
+pub(crate) fn wall_millis(runtime: &dyn Runtime) -> u64 {
+    let nanos = runtime.now().as_unix_nanos();
+    u64::try_from(nanos.checked_div(1_000_000).unwrap_or(0)).unwrap_or(0)
+}
+
+/// A storage failure as [`CallError::Unavailable`], logged.
+fn unavailable(error: &raftor_domain::StorageError) -> CallError {
+    tracing::warn!(%error, "the reminder store failed");
+    CallError::Unavailable
 }

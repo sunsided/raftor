@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
 
+use raftor_domain::BoxFuture;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
 use raftor_domain::GrainId;
@@ -32,6 +33,7 @@ use raftor_domain::turn::reentry_deadlocks;
 use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
 use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 use crate::Config;
 use crate::Grain;
@@ -67,6 +69,19 @@ pub(crate) enum Envelope<G: Grain> {
     },
     /// A timer firing; always an exclusive turn.
     Timer(&'static str),
+    /// A reminder firing; always an exclusive turn.
+    Reminder {
+        /// The reminder's name.
+        name: String,
+        /// How many earlier ticks did not fire (see [`raftor_domain::reminder::fire`]).
+        missed: u64,
+        /// The firing's deadline, the host's call timeout: a turn that runs past it is
+        /// cancelled, and poisoned after the grace period, as a call's would be.
+        control: CallControl,
+        /// Told whether the turn committed. Dropped unsent when the turn does not run, which
+        /// the firing sees as a failure and retries.
+        done: oneshot::Sender<bool>,
+    },
 }
 
 impl<G: Grain> Envelope<G> {
@@ -74,7 +89,7 @@ impl<G: Grain> Envelope<G> {
     /// nobody waits for its turn.
     fn has_ended(&self, now: Instant) -> bool {
         match self {
-            Self::Call { control, .. } => control.is_over(now),
+            Self::Call { control, .. } | Self::Reminder { control, .. } => control.is_over(now),
             Self::Timer(_) => false,
         }
     }
@@ -83,7 +98,7 @@ impl<G: Grain> Envelope<G> {
     fn kind(&self) -> TurnKind {
         match self {
             Self::Call { request, .. } => G::kind(request),
-            Self::Timer(_) => TurnKind::Exclusive,
+            Self::Timer(_) | Self::Reminder { .. } => TurnKind::Exclusive,
         }
     }
 }
@@ -306,6 +321,56 @@ impl<G: Grain> Arena<G> {
             self.runtime
                 .spawn(Box::pin(activation::run(Arc::clone(self), id)));
         }
+    }
+
+    /// Queue a turn for the reminder `name` of `id` with `missed` earlier ticks, activating
+    /// the grain if needed. Resolves to whether the turn committed.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] while the arena is fenced; [`CallError::Quarantined`]
+    /// while the grain is; [`CallError::Poisoned`] when the turn did not commit.
+    pub(crate) fn fire_reminder(
+        self: &Arc<Self>,
+        id: GrainId,
+        name: String,
+        missed: u64,
+    ) -> BoxFuture<'static, Result<(), CallError>> {
+        let (done, committed) = oneshot::channel();
+        let admitted = {
+            let now = self.runtime.read();
+            let mut inner = lock(&self.inner);
+            if inner.fenced {
+                Err(CallError::Unavailable)
+            } else if inner
+                .failures
+                .get(&id)
+                .is_some_and(|f| f.is_quarantined(now))
+            {
+                Err(CallError::Quarantined)
+            } else {
+                let entry = Self::entry(&mut inner, &id, now);
+                entry.last_call = now;
+                let deadline = now.checked_add(self.config.call_timeout);
+                let control = CallControl::new(deadline);
+                let envelope = Envelope::Reminder {
+                    name,
+                    missed,
+                    control,
+                    done,
+                };
+                self.enqueue(entry, id, envelope);
+                Ok(())
+            }
+        };
+
+        Box::pin(async move {
+            admitted?;
+            match committed.await {
+                Ok(true) => Ok(()),
+                Ok(false) | Err(_) => Err(CallError::Poisoned),
+            }
+        })
     }
 
     /// Register the timer `name` of the current activation of `id`.
