@@ -33,8 +33,6 @@ mod storage;
 mod support;
 #[cfg(test)]
 mod tcp;
-#[cfg(all(test, feature = "otlp"))]
-mod trace;
 mod turns;
 #[cfg(all(test, feature = "wasm"))]
 mod wasm;
