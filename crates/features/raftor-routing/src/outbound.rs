@@ -121,6 +121,10 @@ impl Remote for Outbound {
     }
 
     fn epoch(&self, grain: &GrainId) -> Option<Epoch> {
+        self.placement(grain).map(|(epoch, _)| epoch)
+    }
+
+    fn placement(&self, grain: &GrainId) -> Option<(Epoch, u64)> {
         if self.router.placements.of(grain) != Placement::Owner {
             return self.router.granted(grain, self.local);
         }
@@ -128,7 +132,7 @@ impl Remote for Outbound {
         self.router
             .route(grain)
             .filter(|route| route.owner == self.local)
-            .map(|route| route.epoch)
+            .map(|route| (route.epoch, 0))
     }
 
     /// For a grain of a non-owner placement without a grant here: whether this node owns

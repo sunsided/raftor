@@ -106,7 +106,7 @@ impl<G: Grain> Activation<G> {
             return Some(held);
         }
 
-        let Some(epoch) = self.arena.host().epoch(&self.id) else {
+        let Some((epoch, generation)) = self.arena.host().placement(&self.id) else {
             tracing::debug!(grain = %self.id, "shard moved away, not activating");
             self.arena.refuse_moved(&self.id, held);
             return None;
@@ -115,7 +115,8 @@ impl<G: Grain> Activation<G> {
         let span =
             tracing::debug_span!("activate", grain = %self.id, grain_type = self.id.type_id.0);
         match load(&self.arena, &self.id, epoch).instrument(span).await {
-            Ok(body) => {
+            Ok(mut body) => {
+                body.state.generation = generation;
                 self.arena.activation_succeeded(&self.id);
                 self.arena.metrics().activated();
                 self.body = Some(Arc::new(body));

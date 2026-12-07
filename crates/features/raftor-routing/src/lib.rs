@@ -102,7 +102,7 @@ impl Router {
     }
 
     /// The Epoch of the grant node `local` holds for `grain`, if still valid ([`Placements`]).
-    pub(crate) fn granted(&self, grain: &GrainId, local: NodeId) -> Option<Epoch> {
+    pub(crate) fn granted(&self, grain: &GrainId, local: NodeId) -> Option<(Epoch, u64)> {
         let route = self.route(grain)?;
         self.placements
             .granted(grain, &route, &self.view.current(), local)

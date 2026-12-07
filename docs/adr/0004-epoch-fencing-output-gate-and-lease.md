@@ -119,3 +119,12 @@ which assumes bounded clock drift and bounded pauses. The documentation must say
     generation restarts with the owner, but only under a new Epoch, so the pair would
     still grow. The host does not see the generation yet, and that change is left for
     later.
+- 2026-12-07: The fencing token includes the placement generation (issue #175). It is
+  the Epoch followed by the generation of the host's grant, 0 for grains of the owner
+  placement, and `FencingToken::get` returns both as one `u128`, with the Epoch in the high
+  bits. A grain its owner places anew within one Epoch, for example after its host died,
+  now gets a higher token, so the limit for placed grains in the amendment above no
+  longer holds. The order holds because the owner's generation counter restarts only with
+  the owner, and a restarted owner renews its shards under a new Epoch. A node started
+  without an incarnation does not renew, so there a restarted owner can reuse a
+  generation, as it can reuse a placement (ADR 0003).

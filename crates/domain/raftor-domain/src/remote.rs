@@ -170,6 +170,16 @@ pub trait Remote: Send + Sync {
     /// no node does yet.
     fn epoch(&self, grain: &GrainId) -> Option<Epoch>;
 
+    /// [`Remote::epoch`] together with the placement generation of this node's grant of
+    /// `grain`, read at once, for the activation's fencing token. The generation grows each
+    /// time the owner places the grain anew within one Epoch; it is 0 for a grain of the
+    /// owner placement. A `Remote` that hosts grains of other placements must override
+    /// this: the default reports generation 0, so such grains would get a token that does
+    /// not fence their earlier placement.
+    fn placement(&self, grain: &GrainId) -> Option<(Epoch, u64)> {
+        self.epoch(grain).map(|epoch| (epoch, 0))
+    }
+
     /// Whether this node may run `grain` without a call that names it, as for a reminder
     /// that is due: it serves the grain, or owns its shard and, for a grain of a non-owner
     /// [`Placement`], has placed it on itself now. By default, whether it is not remote.

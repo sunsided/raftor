@@ -39,6 +39,12 @@ impl Near {
         self.calls = self.calls.saturating_add(1);
         self.calls
     }
+
+    /// The fencing token, in fixed-width hex, which compares as it does.
+    #[method(id = 2)]
+    fn token(&mut self, ctx: &mut ExclusiveContext<'_, Self>) -> String {
+        format!("{:032x}", ctx.fencing_token().get())
+    }
 }
 
 /// A grain placed on the node with the fewest grains of its owner's directory.
@@ -201,6 +207,24 @@ async fn an_idle_placed_grain_is_placed_anew() {
     assert_eq!(activations(&nodes), [0, 0, 0], "it went for being idle");
     assert_eq!(hit(&nodes[2]).await, 1, "a new activation");
     assert_eq!(activations(&nodes), [0, 0, 1], "placed near its new caller");
+}
+
+/// A grain placed anew within one Epoch gets a higher fencing token, so a target that
+/// checks it refuses the old placement's writes (issue #175).
+#[tokio::test(start_paused = true)]
+async fn a_new_placement_raises_the_fencing_token() {
+    let (_routes, nodes) = trio();
+    let first: NearRef = nodes[1].get(1);
+    let old = first.token().await.expect("the call runs");
+    assert_eq!(activations(&nodes), [0, 1, 0]);
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let second: NearRef = nodes[2].get(1);
+    let new = second.token().await.expect("the call runs");
+    assert_eq!(activations(&nodes), [0, 0, 1], "placed anew");
+
+    assert_eq!(old[..16], new[..16], "one Epoch");
+    assert!(old < new, "{old:?} then {new:?}");
 }
 
 /// An idle grain on the owner itself is forgotten too.

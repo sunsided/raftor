@@ -269,7 +269,8 @@ impl Placements {
         self.types.get(&grain.type_id).copied().unwrap_or_default()
     }
 
-    /// The Epoch of the grant node `local` holds for `grain`, if it is still valid on
+    /// The Epoch and generation of the grant node `local` holds for `grain`, read together,
+    /// if it is still valid on
     /// `state` under `route`: same shard, same Epoch, not moving, and `local` active or
     /// the owner. A leaving owner keeps running its grains until their shard's Handoff
     /// begins, as it does for grains of [`Placement::Owner`].
@@ -279,14 +280,14 @@ impl Placements {
         route: &Route,
         state: &ControlState,
         local: NodeId,
-    ) -> Option<Epoch> {
-        let (grant, _) = *self.lock().grants.get(grain)?;
+    ) -> Option<(Epoch, u64)> {
+        let (grant, generation) = *self.lock().grants.get(grain)?;
         let valid = grant.shard == route.shard
             && grant.epoch == route.epoch
             && route.moving_to.is_none()
             && (route.owner == local || state.status(local) == Some(Status::Active));
 
-        valid.then_some(grant.epoch)
+        valid.then_some((grant.epoch, generation))
     }
 
     /// Note in `book` the first table `state` that shows the renewal of node `local`.
