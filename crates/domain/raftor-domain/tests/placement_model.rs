@@ -20,7 +20,9 @@
 //!
 //! The property: at no time do two hosts run the grain. Each safeguard has a broken
 //! variant that the checker must reject: no wait, a wait shorter than `L + D`, no renewal
-//! after a restart, and no release floor. Migration is left out; it moves the grain under
+//! after a restart, no release floor, and no Epoch check on grants. A grant keeps the Epoch
+//! it was sent under and stays deliverable, as a late or repeated message would; the
+//! placement bound keeps the pool small. Migration is left out; it moves the grain under
 //! a new generation and the same floor as a release does.
 
 use stateright::Checker as _;
@@ -51,6 +53,8 @@ struct Placement {
     renew: bool,
     /// Whether a released host refuses grants at or below its floor.
     floor: bool,
+    /// Whether a host refuses grants under another Epoch than the one it knows.
+    epoch_check: bool,
 }
 
 /// A grant on its way to a host: generation, Epoch and host.
@@ -184,6 +188,8 @@ impl Model for Placement {
         for (index, host) in state.hosts.iter().enumerate() {
             if !host.dead && (host.contact != state.now || host.epoch != state.epoch) {
                 actions.push(Action::Contact(index));
+            }
+            if !host.dead {
                 actions.push(Action::Kill(index));
             }
             if host.dead && state.owner.gone.get(index).copied().flatten().is_none() {
@@ -230,10 +236,11 @@ impl Model for Placement {
             }
             Action::Deliver(grant) => {
                 let (generation, epoch, index) = *state.grants.get(grant)?;
-                let floor = self.floor;
+                let (floor, epoch_check) = (self.floor, self.epoch_check);
                 let host = state.hosts.get_mut(index)?;
                 let fresh = !floor || generation > host.floor;
-                if fresh && host.epoch == epoch && Self::leased(host, now) {
+                let current = !epoch_check || host.epoch == epoch;
+                if fresh && current && Self::leased(host, now) {
                     host.running = Some((generation, epoch));
                 }
             }
@@ -295,6 +302,7 @@ fn correct() -> Placement {
         wait: LEASE.saturating_add(DRIFT),
         renew: true,
         floor: true,
+        epoch_check: true,
     }
 }
 
@@ -344,6 +352,17 @@ fn without_renewal_a_restarted_owner_places_twice() {
 fn without_the_floor_a_late_grant_runs_twice() {
     let checker = check(Placement {
         floor: false,
+        ..correct()
+    });
+    checker.assert_any_discovery(SINGLE);
+}
+
+/// Without the Epoch check, a grant from before the owner's restart starts the grain on a
+/// host while the renewed owner's placement runs elsewhere.
+#[test]
+fn without_the_epoch_check_an_old_grant_runs_twice() {
+    let checker = check(Placement {
+        epoch_check: false,
         ..correct()
     });
     checker.assert_any_discovery(SINGLE);
