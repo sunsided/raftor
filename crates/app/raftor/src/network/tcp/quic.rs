@@ -48,7 +48,13 @@ impl Streams for Connection {
                     let stream: Box<dyn Stream> = Box::new(tokio::io::join(receive, send));
                     Ok(Some(stream))
                 }
-                Err(quinn::ConnectionError::ApplicationClosed(_)) => Ok(None),
+                // Closed on purpose, by either side: no more streams. A timeout, a reset
+                // or a protocol error is a failure.
+                Err(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                    | quinn::ConnectionError::ConnectionClosed(_)
+                    | quinn::ConnectionError::LocallyClosed,
+                ) => Ok(None),
                 Err(error) => Err(error.into()),
             }
         })
@@ -167,7 +173,8 @@ pub(super) async fn connect(
     // shortcut: one endpoint, and so one UDP socket, per connection; share one per node
     // once streams per call (#103) make connections few and long-lived anyway.
     let endpoint = quinn::Endpoint::client(any)?;
-    let config = quinn::ClientConfig::new(Arc::new(client));
+    let mut config = quinn::ClientConfig::new(Arc::new(client));
+    config.transport_config(Arc::new(keep_alive()));
     let connection = endpoint
         .connect_with(config, target, host)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
@@ -178,6 +185,18 @@ pub(super) async fn connect(
         stream: Box::new(tokio::io::join(receive, send)),
         streams: Some(Arc::new(Connection(connection))),
     })
+}
+
+/// How often a client pings an idle connection: well within quinn's idle timeout of 30 s,
+/// so a connection kept for later calls does not time out between them, as an idle TCP
+/// connection does not either.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The transport settings of client connections: quinn's defaults, with [`KEEP_ALIVE`].
+fn keep_alive() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    transport
 }
 
 /// The socket address of `address`, `host:port` or `[v6]:port`: parsed, or resolved

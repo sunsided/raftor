@@ -190,3 +190,70 @@ async fn dropping_the_client_closes_the_connection() {
     let ended = tokio::time::timeout(Duration::from_secs(5), served).await;
     assert!(matches!(ended, Ok(Ok(Ok(())))), "{ended:?}");
 }
+
+/// Streams over in-memory pipes: each opened stream is handed to [`Pipes::peer`], which
+/// plays the receiving side.
+struct Pipes {
+    /// Runs the receiving side of each stream opened.
+    peer: fn(tokio::io::DuplexStream),
+}
+
+impl raftor_transport::Streams for Pipes {
+    fn open(
+        &self,
+    ) -> raftor_domain::BoxFuture<
+        'static,
+        std::io::Result<Box<dyn raftor_transport::security::Stream>>,
+    > {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        (self.peer)(theirs);
+        Box::pin(async move {
+            let stream: Box<dyn raftor_transport::security::Stream> = Box::new(ours);
+            Ok(stream)
+        })
+    }
+
+    fn accept(
+        &self,
+    ) -> raftor_domain::BoxFuture<
+        'static,
+        std::io::Result<Option<Box<dyn raftor_transport::security::Stream>>>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A call on its own stream gets the answer that [`serve`] writes on that stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_on_its_own_stream_gets_its_answer() {
+    let client = Client::per_call(Arc::new(Pipes {
+        peer: |stream| {
+            tokio::spawn(async move { serve(stream, handler(), &TokioRuntime::new()).await });
+        },
+    }));
+
+    assert_eq!(
+        client.call(request(3), None).await,
+        Ok(Response::Reply(vec![6]))
+    );
+}
+
+/// A peer that reads the call and closes its stream without an answer fails the call
+/// as unavailable; nothing else is read as its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_closed_before_its_answer_fails_the_call() {
+    let client = Client::per_call(Arc::new(Pipes {
+        peer: |mut stream| {
+            tokio::spawn(async move {
+                let call = raftor_transport::read_frame(&mut stream).await;
+                assert!(matches!(call, Ok(Some(_))), "the call arrived");
+                drop(stream);
+            });
+        },
+    }));
+
+    assert_eq!(
+        client.call(request(3), None).await,
+        Err(raftor_domain::CallError::Unavailable)
+    );
+}

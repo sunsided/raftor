@@ -41,11 +41,12 @@ pub trait Streams: Send + Sync {
     /// Fails once the connection has ended.
     fn open(&self) -> BoxFuture<'static, io::Result<Box<dyn Stream>>>;
 
-    /// The next stream the peer opens; `None` once the peer closed the connection.
+    /// The next stream the peer opens; `None` once either side closed the connection on
+    /// purpose.
     ///
     /// # Errors
     ///
-    /// Fails when the connection fails.
+    /// Fails when the connection fails otherwise, such as when it times out or is reset.
     fn accept(&self) -> BoxFuture<'static, io::Result<Option<Box<dyn Stream>>>>;
 }
 
