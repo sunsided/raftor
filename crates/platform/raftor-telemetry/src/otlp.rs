@@ -52,7 +52,8 @@ pub fn init_with_exporter(
     install(filters, provider)
 }
 
-/// A meter provider that exports over OTLP/HTTP every 60 s, installed as the global one.
+/// A meter provider that exports over OTLP/HTTP every 60 s. The caller installs it as the
+/// global one once the subscriber is in place.
 pub(crate) fn meters() -> Result<SdkMeterProvider, Box<dyn Error + Send + Sync>> {
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
@@ -61,7 +62,6 @@ pub(crate) fn meters() -> Result<SdkMeterProvider, Box<dyn Error + Send + Sync>>
         .with_periodic_exporter(exporter)
         .with_resource(Resource::builder().with_service_name(SERVICE).build())
         .build();
-    opentelemetry::global::set_meter_provider(provider.clone());
 
     Ok(provider)
 }

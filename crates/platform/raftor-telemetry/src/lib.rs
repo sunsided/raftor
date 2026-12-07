@@ -83,8 +83,10 @@ pub fn init() -> Result<Telemetry, Box<dyn Error + Send + Sync>> {
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .build()?;
+        let meters = otlp::meters()?;
         let mut telemetry = otlp::install(filters, otlp::batched(exporter))?;
-        telemetry.meters = Some(otlp::meters()?);
+        opentelemetry::global::set_meter_provider(meters.clone());
+        telemetry.meters = Some(meters);
         return Ok(telemetry);
     }
 
