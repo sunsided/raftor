@@ -258,12 +258,19 @@ impl<C: ControlConfig> RaftConnection<C> {
         Req: Serialize + Sync,
         Resp: DeserializeOwned,
     {
-        let outcome = match C::timeout(ttl, self.send(kind, req)).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{kind:?} timed out after {ttl:?}"),
-            )),
+        // The dial runs outside `ttl`, which openraft sizes for one exchange (a fraction of
+        // the heartbeat): a TLS handshake on a loaded host can take longer, and failing it
+        // would drop the connection and dial again under the same budget, forever. The dial
+        // is bounded on its own (see `Dial`).
+        let outcome = match self.connect().await {
+            Ok(()) => match C::timeout(ttl, self.exchange(kind, req)).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{kind:?} timed out after {ttl:?}"),
+                )),
+            },
+            Err(error) => Err(error),
         };
 
         outcome.map_err(|e| {
@@ -276,18 +283,26 @@ impl<C: ControlConfig> RaftConnection<C> {
         })
     }
 
-    /// Send one RPC, opening the connection if needed, and read the reply.
-    async fn send<Req: Serialize + Sync, Resp: DeserializeOwned>(
+    /// Open the connection, unless one is open.
+    async fn connect(&mut self) -> io::Result<()> {
+        if self.stream().is_none() {
+            let stream = (self.dial)(self.target, self.addr.clone()).await?;
+            *self.stream() = Some(stream);
+        }
+
+        Ok(())
+    }
+
+    /// Send one RPC on the open connection and read the reply.
+    async fn exchange<Req: Serialize + Sync, Resp: DeserializeOwned>(
         &mut self,
         kind: RpcType,
         req: &Req,
     ) -> io::Result<Resp> {
-        let (target, addr, dial) = (self.target, self.addr.clone(), Arc::clone(&self.dial));
-        let slot = self.stream();
-        let stream = match slot {
-            Some(stream) => stream,
-            None => slot.insert(dial(target, addr).await?),
-        };
+        let stream = self
+            .stream()
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
         exchange(stream, kind, req).await
     }

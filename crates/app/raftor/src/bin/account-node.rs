@@ -1,0 +1,88 @@
+//! One node of a cluster that serves the `Account` example grain over TCP (issue #99).
+//!
+//! Configured by environment variables ([`ServerConfig::from_vars`]); `RAFTOR_LOG` filters
+//! the log on stderr, `info` by default. Once the node is a
+//! member it prints `joined <id>`. With `RAFTOR_DEPOSIT=<account>:<cents>` it then
+//! deposits into that account, wherever its owner runs, and prints the result. On SIGTERM
+//! or Ctrl-C it leaves the cluster, handing off its Shards, and exits.
+//!
+//! Exit codes: 0 after a clean leave, 1 when the node fails, 2 for a bad configuration.
+
+#[path = "../../examples/account/grain.rs"]
+mod grain;
+
+use std::process::ExitCode;
+
+use grain::Account;
+use grain::AccountRef;
+use raftor::Server;
+use raftor::ServerConfig;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    if let Err(error) = raftor_telemetry::init() {
+        eprintln!("logging: {error}");
+        return ExitCode::from(2);
+    }
+
+    let config = match ServerConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("configuration: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run(&config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("node failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Start the node, make the configured deposit, and leave on a stop signal.
+async fn run(config: &ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let server = Server::start(config, raftor::NodeBuilder::grain::<Account>).await?;
+    println!("joined {}", server.id().0);
+
+    if let Ok(deposit) = std::env::var("RAFTOR_DEPOSIT") {
+        let (key, cents) = deposit
+            .split_once(':')
+            .ok_or("RAFTOR_DEPOSIT is not <account>:<cents>")?;
+        let account: AccountRef = server.node().get(key);
+        println!(
+            "deposit {key} {cents} -> {:?}",
+            account.deposit(cents.parse()?).await
+        );
+    }
+
+    stopped().await?;
+    let left = server.stop().await?;
+    println!("left {left}");
+
+    Ok(())
+}
+
+/// Wait for SIGTERM or SIGINT.
+#[cfg(unix)]
+async fn stopped() -> std::io::Result<()> {
+    use tokio::signal::unix::SignalKind;
+    use tokio::signal::unix::signal;
+
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+
+    Ok(())
+}
+
+/// Wait for Ctrl-C, where there is no SIGTERM.
+#[cfg(not(unix))]
+async fn stopped() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}

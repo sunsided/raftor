@@ -117,3 +117,13 @@ reject mismatches.
     their own, opened by address.
   - `TcpNetwork` finds a node's grain address in an address book. A running cluster
     reads it from the Raft membership entry of the node.
+- 2026-12-07: The node binary (issue #99).
+  - `raftor::Server` composes a node over TCP. `account-node` serves the `Account` example
+    with it, configured by `RAFTOR_*` environment variables.
+  - One port carries grain and cluster traffic. The advertised address goes into the Raft
+    membership, and its host part is the TLS name, so it must match the certificate.
+  - The cluster size that `resolve` checks is what the node knows at startup: the voters
+    it founds the cluster with, or at least two once it names a seed other than itself.
+    So `insecure_dev` runs only a node that founds a one-voter cluster alone.
+  - On SIGTERM the node leaves (`raftor_membership::leave`) and exits once its Shards
+    moved. Grain state lives in each node's memory, so a moved Shard starts anew.

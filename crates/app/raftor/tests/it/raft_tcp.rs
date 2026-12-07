@@ -20,7 +20,6 @@ use openraft::network::RaftNetworkFactory as _;
 use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
-use raftor::AddressBook;
 use raftor::ControlView;
 use raftor::Node;
 use raftor::NodeId;
@@ -90,15 +89,6 @@ fn disk() -> Scratch {
     Scratch(dir)
 }
 
-/// Where each node listens, as the Raft membership of `control` says, once it is set.
-fn membership_book(control: Arc<OnceLock<Arc<Control>>>) -> AddressBook {
-    Arc::new(move |node: NodeId| {
-        let metrics = control.get()?.raft().metrics().borrow_watched().clone();
-        let entry = metrics.membership_config.membership().get_node(&node.0)?;
-        Some(entry.addr.clone())
-    })
-}
-
 /// A Raft instance for node `id`, its RPCs over `network`, its log on `disk`.
 async fn raft(id: u64, network: &TcpNetwork, disk: &Scratch) -> Control {
     let log_store = FjallLogStore::<TypeConfig>::open(disk.0.join("raft"))
@@ -130,7 +120,10 @@ async fn start(id: u64, security: &Security) -> Member {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("{NAME}:{}", listener.local_addr().unwrap().port());
     let slot = Arc::new(OnceLock::new());
-    let network = TcpNetwork::new(security.clone(), membership_book(Arc::clone(&slot)));
+    let network = TcpNetwork::new(
+        security.clone(),
+        raftor::membership_addresses(Arc::clone(&slot)),
+    );
 
     let disk = disk();
     let control = Arc::new(raft(id, &network, &disk).await);
