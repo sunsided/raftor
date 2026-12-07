@@ -127,7 +127,8 @@ async fn a_component_keeps_its_state_through_the_storage() {
     assert_eq!(add(&second, SECOND, "a", 1).await, Ok(12));
 }
 
-/// An error, a trap or running out of fuel leaves the state as it was, and the next call
+/// An error, a trap, running out of fuel or growing past the memory limit leaves the state
+/// as it was, and the next call
 /// runs on a new instance.
 #[tokio::test]
 async fn a_failed_call_keeps_the_state() {
@@ -140,6 +141,8 @@ async fn a_failed_call_keeps_the_state() {
     assert_eq!(trapped, Err(CallError::Poisoned));
     let spun = call(&node, FIRST, "b", 4, Vec::new()).await;
     assert_eq!(spun, Err(CallError::Poisoned), "fuel runs out");
+    let hoarded = call(&node, FIRST, "b", 5, Vec::new()).await;
+    assert_eq!(hoarded, Err(CallError::Poisoned), "memory runs out");
 
     assert_eq!(add(&node, FIRST, "b", 1).await, Ok(6));
 }
@@ -147,5 +150,26 @@ async fn a_failed_call_keeps_the_state() {
 /// A component that is not one fails to load.
 #[test]
 fn invalid_bytes_fail_to_load() {
-    assert!(Component::new(b"not wasm").is_err());
+    let error = Component::new(b"not wasm").err().expect("not a component");
+    assert!(
+        error.to_string().starts_with("cannot load the component: "),
+        "{error}"
+    );
+}
+
+/// The default grain has no component, so a grain type that makes it answers every call
+/// with `Unavailable`.
+#[tokio::test]
+async fn a_grain_without_a_component_is_unavailable() {
+    let versions = Versions { min: 1, max: 1 };
+    let kind = raftor::GrainKind::new(
+        GrainTypeId(FIRST.0),
+        InterfaceId(FIRST.1),
+        versions,
+        raftor::wasm::WasmGrain::default,
+    );
+    let node = Node::builder().kind(kind).build();
+
+    let answer = call(&node, FIRST, "c", 1, Vec::new()).await;
+    assert_eq!(answer, Err(CallError::Unavailable));
 }

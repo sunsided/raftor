@@ -6,6 +6,7 @@
 //! 2. `refuse`: answer an error, leaving the state as it was.
 //! 3. `trap`: panic, which traps the instance.
 //! 4. `spin`: loop until the instance runs out of fuel.
+//! 5. `hoard`: allocate 128 MiB, more than the instance may have.
 
 wit_bindgen::generate!({ world: "grain", path: "wit" });
 
@@ -27,6 +28,12 @@ impl Guest for Counter {
                 loop {
                     count = std::hint::black_box(count.wrapping_add(1));
                 }
+            }
+            5 => {
+                // Reserved, not filled, so that only the memory runs out, not the fuel.
+                let mut hoard = Vec::with_capacity(128 << 20);
+                hoard.push(1_u8);
+                Ok((state, std::hint::black_box(hoard)))
             }
             _ => Err(format!("no method {method}")),
         }

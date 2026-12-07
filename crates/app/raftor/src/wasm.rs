@@ -21,9 +21,10 @@
 //! Every activation runs in its own instance, which is granted no WASI capabilities: no
 //! files, no environment, no sockets. It can read the clocks and random numbers that every
 //! WASI context provides. A call may use at most [`FUEL_PER_CALL`] fuel and the instance at
-//! most [`MEMORY_LIMIT`] bytes of linear memory. A call that exceeds a limit or traps
-//! answers [`CallError::Poisoned`]: the instance is dropped, the state stays as it was, and
-//! the next call starts a new instance.
+//! most [`MEMORY_LIMIT`] bytes of linear memory; growing past it is refused, which traps a
+//! guest that aborts on a failed allocation, as Rust's does. A call that traps or runs out
+//! of fuel answers [`CallError::Poisoned`]: the instance is dropped, the state stays as it
+//! was, and the next call starts a new instance.
 
 use std::sync::Arc;
 use std::sync::Mutex;

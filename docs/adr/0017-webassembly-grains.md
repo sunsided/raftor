@@ -26,7 +26,8 @@ export call: func(state: list<u8>, method: u16, args: list<u8>)
   the component imports, which can come later as WIT imports.
 - `Ok((state, reply))` commits `state` at the end of the turn and answers `reply`.
   `Err(message)` answers `CallError::Application(message)` and leaves the state as it was.
-- A trap, running out of fuel or exceeding the memory limit answers `CallError::Poisoned`.
+- A trap or running out of fuel answers `CallError::Poisoned`. Growing memory past the
+  limit is refused; a guest that aborts on a failed allocation, as Rust's does, traps.
   The instance is dropped, the state stays as it was, and the next call makes a new
   instance. A trap does not count toward quarantine, which counts failed activations.
 
@@ -56,6 +57,15 @@ same state.
 Callers reach a WebAssembly grain with `Node::call`, which sends an encoded call the way a
 typed reference would, and decode the reply with `raftor::wasm::decode_reply`. Nothing
 generates typed references for a component.
+
+## Limits
+
+- `NodeBuilder::replicate::<G>()` names a grain type by its Rust type, so a WebAssembly
+  grain type cannot keep its records in replica groups (ADR 0015) yet.
+- A `Client` reaches grains only through typed references, so only nodes call a
+  WebAssembly grain.
+- A component can read WASI's clocks and random numbers, which the simulation does not
+  control (ADR 0012). A component that uses them is not deterministic under test.
 
 ## Alternatives
 
