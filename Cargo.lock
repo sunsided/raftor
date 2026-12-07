@@ -1083,6 +1083,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -2036,6 +2037,9 @@ name = "raftor"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "openraft",
  "opentelemetry",
  "opentelemetry_sdk",

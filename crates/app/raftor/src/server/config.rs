@@ -40,6 +40,9 @@ pub struct ServerConfig {
     pub bootstrap: Option<Settings>,
     /// How connections are protected.
     pub security: security::Settings,
+    /// Where the admin endpoint listens (`host:port`, plaintext, no authentication: bind it
+    /// to loopback or a pod-local address); `None` serves none (issue #126).
+    pub admin_listen: Option<String>,
 }
 
 /// Why the environment holds no valid [`ServerConfig`].
@@ -82,6 +85,7 @@ impl ServerConfig {
     /// | `RAFTOR_BOOTSTRAP_VOTERS` | found a cluster with this many voters | do not found |
     /// | `RAFTOR_SECURITY` | `tls`, `mesh` or `insecure_dev` | `tls` |
     /// | `RAFTOR_TLS_CA`, `RAFTOR_TLS_CERT`, `RAFTOR_TLS_KEY` | PEM files for `tls` | none |
+    /// | `RAFTOR_ADMIN_LISTEN` | [`ServerConfig::admin_listen`] | no admin endpoint |
     ///
     /// Every node address may also be a multiaddr, such as `/dns/node-1/tcp/9000`
     /// ([`raftor_domain::multiaddr`]).
@@ -130,6 +134,7 @@ impl ServerConfig {
             discovery_dns,
             bootstrap: bootstrap(var("RAFTOR_BOOTSTRAP_VOTERS"))?,
             security: security_settings(&var)?,
+            admin_listen: var("RAFTOR_ADMIN_LISTEN"),
         })
     }
 

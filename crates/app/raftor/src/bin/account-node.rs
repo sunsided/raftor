@@ -51,6 +51,9 @@ async fn run(config: &ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::start(config, raftor::NodeBuilder::grain::<Account>).await?;
     let (address, grain) = (server.address(), server.grain_address());
     println!("joined {} at {address} grain {grain}", server.id().0);
+    if let Some(admin) = server.admin_address() {
+        println!("admin {admin}");
+    }
 
     if let Ok(deposit) = std::env::var("RAFTOR_DEPOSIT") {
         let (key, cents) = deposit

@@ -229,6 +229,76 @@ fn accounts_run_on_split_ports() {
     });
 }
 
+/// The admin endpoint of a running three-node cluster lists every member and a shard
+/// table that covers the whole hash range, owned by members (issue #126).
+#[test]
+fn the_admin_endpoint_shows_the_cluster() {
+    let (pem, _security) = tls();
+
+    let mut founder = node(false, &pem, None);
+    founder.push(("RAFTOR_BOOTSTRAP_VOTERS", "3".to_owned()));
+    founder.push(("RAFTOR_ADMIN_LISTEN", "127.0.0.1:0".to_owned()));
+    let first = Process::start(&founder);
+    let joined = Joined::of(&first);
+    let admin = first.expect("admin").replace("admin ", "");
+    let seed = Some(joined.address.as_str());
+    let others = [
+        Process::start(&node(false, &pem, seed)),
+        Process::start(&node(false, &pem, seed)),
+    ];
+    for other in &others {
+        Joined::of(other);
+    }
+
+    let start = Instant::now();
+    let members = loop {
+        let members = http_get(&admin, "/api/members");
+        if members.as_array().unwrap().len() == 3 || start.elapsed() > PATIENCE {
+            break members;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let members: Vec<&str> = members
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(members.len(), 3, "{members:?}");
+
+    let shards = http_get(&admin, "/api/shards");
+    let shards = shards.as_array().unwrap();
+    let hash = |value: &serde_json::Value| {
+        u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let mut next = Some(0_u64);
+    for shard in shards {
+        assert_eq!(Some(hash(&shard["first"])), next, "a gap before {shard}");
+        assert!(
+            members.contains(&shard["owner"].as_str().unwrap()),
+            "{shard}"
+        );
+        next = hash(&shard["last"]).checked_add(1);
+    }
+    assert_eq!(next, None, "the shards stop short of the last hash");
+    drop((first, others));
+}
+
+/// The JSON body of `GET path` from the HTTP server at `address`.
+fn http_get(address: &str, path: &str) -> serde_json::Value {
+    use std::io::Read as _;
+    use std::io::Write as _;
+
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: admin\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    serde_json::from_str(body).unwrap()
+}
+
 /// `insecure_dev` with a seed other than the node itself is a cluster of several nodes,
 /// and the node refuses to start (E6 AC-7).
 #[test]
