@@ -159,3 +159,10 @@ application error from an infrastructure error.
   constants, so one Rust type can host several grain types, such as WebAssembly components.
   The same id rules apply. Typed references do not reach such a type, so callers send it
   encoded calls with `Node::call`, which routes them as a typed reference would.
+- 2026-12-08: A node's TLS name has a multiaddr form (issue #196): `name@host:port` is
+  `…/tcp/<port>/tls/sni/<name>`, and `quic:name@host:port` is `…/udp/<port>/quic-v1/sni/<name>`,
+  since QUIC always runs TLS. A bare `/tls` without `/sni/<name>` is refused: whether
+  connections use TLS is decided for the whole cluster by `RAFTOR_SECURITY`, not per
+  address. `RAFTOR_ADMIN_LISTEN`, `RAFTOR_GATEWAY_LISTEN` and the gateway list of
+  `Client::builder` take multiaddrs too; the two listeners accept TCP only and refuse any
+  other form at configuration.
