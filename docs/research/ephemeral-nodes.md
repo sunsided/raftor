@@ -284,12 +284,25 @@ calls any other grain as a member does. Steps:
    `replicas` were, so older snapshots still decode. The node states the role at join, before it
    can be chosen for anything.
 2. **No vote.** `maintain::plan` never picks an ephemeral learner as a voter.
-3. **No shards.** `ControlState::may_own` returns `false` for an ephemeral node. Balancing,
-   the crash path, the leaving path and `Replicate` must all ask it. Today the crash and
-   leaving paths count `Active` members themselves (`active_load`), so they need the same
-   filter.
+3. **No shards.** Add a predicate beside `ControlState::may_own` that refuses an ephemeral
+   node. `may_own` stays a pure replica check, because it also validates assignments
+   (`control.rs`, `assign`). Every path that picks a shard owner must ask the new
+   predicate:
+   - balancing: `may_take` and the target search in `raftor-balancing/src/lib.rs`;
+   - the crash path: `crash.rs` lines 42 and 89, and `active_load`;
+   - the leaving path;
+   - `Replicate`.
+   Today the crash and leaving paths count `Active` members themselves (`active_load`),
+   so they need the same filter.
 4. **Placement.** `prefer_local` may place on it, as on any active node at least as new as
-   the owner. Whether `least_loaded` should also count it is an open decision (section 6).
+   the owner. That places only grains that the ephemeral node's own callers activate, so
+   the load follows the application's own calls. Those grains pay the ephemeral node's
+   lifetime:
+   - on a graceful leave, #171 migrates them;
+   - on a crash, their calls wait about 10 s (section 3.5).
+   An application that does not accept that cost must not use `prefer_local` grains from
+   an ephemeral node. Whether `least_loaded` should also count it is a separate open
+   decision (section 6): it would bring other nodes' grains to the ephemeral node.
 5. **Join cost.** `Join`, `add_learner`, `Renew` and one `Serve` per interface. `Renew` stays:
    a host refuses granted calls until it sees its own renewal (`Placements::accept`). On a
    shard-less node it changes no Epoch. No Handoff follows.
