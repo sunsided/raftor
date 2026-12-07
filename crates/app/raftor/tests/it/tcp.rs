@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use raftor::CallError;
 use raftor::ControlView;
 use raftor::Node;
+use raftor::NodeBuilder;
 use raftor::NodeId;
 use raftor::TcpNetwork;
 use raftor::security::Security;
@@ -31,6 +32,8 @@ use crate::account::AccountRef;
 use crate::cluster::id;
 use crate::cluster::state;
 use crate::cluster::view;
+use crate::migration::Roamer;
+use crate::migration::RoamerRef;
 
 /// The name in every test node's certificate.
 pub(crate) const NAME: &str = "localhost";
@@ -118,8 +121,18 @@ async fn serve(network: &TcpNetwork, address: SocketAddr) -> JoinHandle<()> {
     tokio::spawn(async move { network.serve(listener).await })
 }
 
-/// Nodes 1 to 3 over TCP with mutual TLS, all with `view`, each on a port of its own.
+/// Nodes 1 to 3 over TCP with mutual TLS, all with `view`, each on a port of its own,
+/// serving [`Account`].
 async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Running> {
+    cluster_with(view, security, |builder, _| builder.grain::<Account>()).await
+}
+
+/// Nodes 1 to 3 as [`cluster`] builds them, each configured by `configure` with its id.
+async fn cluster_with(
+    view: &Arc<dyn ControlView>,
+    security: &Security,
+    configure: impl Fn(NodeBuilder, u64) -> NodeBuilder,
+) -> Vec<Running> {
     let mut listeners = Vec::new();
     for _ in 1..=3 {
         listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -133,10 +146,8 @@ async fn cluster(view: &Arc<dyn ControlView>, security: &Security) -> Vec<Runnin
     let mut nodes = Vec::new();
     for ((id, listener), address) in (1..).zip(listeners).zip(addresses) {
         let network = TcpNetwork::with_addresses(security.clone(), book.clone());
-        let node = Node::builder()
-            .cluster(NodeId(id), Arc::clone(view), &network)
-            .grain::<Account>()
-            .build();
+        let builder = Node::builder().cluster(NodeId(id), Arc::clone(view), &network);
+        let node = configure(builder, id).build();
         let serving = {
             let network = network.clone();
             tokio::spawn(async move { network.serve(listener).await })
@@ -287,4 +298,36 @@ async fn a_call_carries_its_trace_across_nodes() {
         missing.is_empty(),
         "not in the client's trace in time: {missing:?}"
     );
+}
+
+/// A placed grain moves between nodes over TCP with its migration context: the owner's
+/// release, adopt and placement requests cross the wire like calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grain_migrates_across_tcp() {
+    let (_files, security) = tls();
+    let mut renewed = state(&[]);
+    for node in 1..=3 {
+        let index = renewed.last_applied().saturating_add(1);
+        let renew = raftor_domain::control::Command::Renew {
+            node: NodeId(node),
+            incarnation: node,
+        };
+        renewed.apply(index, renew).unwrap();
+    }
+    let view: Arc<dyn ControlView> = view(renewed);
+    let wait = std::time::Duration::from_millis(100);
+    let nodes = cluster_with(&view, &security, |builder, id| {
+        builder.placement(wait, id).grain::<Roamer>()
+    })
+    .await;
+
+    let near: RoamerRef = nodes[1].node.get(1);
+    assert_eq!(near.hit().await, Ok(1));
+    let moved = nodes[0].node.migrate(near.id().clone(), NodeId(3)).await;
+    assert_eq!(moved, Ok(true));
+
+    let far: RoamerRef = nodes[0].node.get(1);
+    assert_eq!(far.hit().await, Ok(2), "the count moved with the grain");
+    let counts: Vec<usize> = nodes.iter().map(|r| r.node.activation_count()).collect();
+    assert_eq!(counts, [0, 0, 1]);
 }
