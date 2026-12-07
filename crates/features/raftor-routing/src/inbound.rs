@@ -65,7 +65,8 @@ impl Inbound {
         let (this, grain) = (self.clone(), request.call.grain.clone());
         let (shard, epoch, version) = (request.shard, request.epoch, request.table_version);
         let (from, granted) = (request.from, request.granted);
-        let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
+        let request_timeout = request.call.timeout;
+        let timeout = request_timeout.unwrap_or(ONE_WAY_WAIT);
 
         Box::pin(async move {
             let started = this.runtime.read();
@@ -98,8 +99,11 @@ impl Inbound {
                 return Ok(());
             }
 
+            // A one-way message has no deadline; it may wait out a placement too.
+            let budget = request_timeout
+                .unwrap_or_else(|| ONE_WAY_WAIT.saturating_add(this.router.placements.wait()));
             let left =
-                timeout.saturating_sub(this.runtime.read().saturating_duration_since(started));
+                budget.saturating_sub(this.runtime.read().saturating_duration_since(started));
             this.place(&grain, route, from, left).await
         })
     }

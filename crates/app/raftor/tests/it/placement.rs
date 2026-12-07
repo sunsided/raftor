@@ -166,6 +166,47 @@ async fn the_owner_calling_first_keeps_it() {
     assert_eq!(activations(&nodes), [1, 0, 0]);
 }
 
+/// The Epoch of grain 1's shard in `routes`.
+fn epoch(routes: &View) -> raftor::Epoch {
+    routes
+        .current()
+        .shard_of(&id::<Near>(1))
+        .expect("bootstrapped")
+        .epoch
+}
+
+/// For case `case` of [`a_new_epoch_retires_the_placed_grain`], the commands that give
+/// `shard` a new Epoch, and the index of the node that calls first after them.
+fn epoch_changes(case: u32, shard: u64) -> (usize, Vec<Command>) {
+    match case {
+        0 => (
+            2,
+            vec![Command::Assign {
+                shard,
+                owner: NodeId(3),
+            }],
+        ),
+        1 => (
+            2,
+            vec![
+                Command::BeginHandoff {
+                    shard,
+                    to: NodeId(3),
+                },
+                Command::CompleteHandoff { shard },
+            ],
+        ),
+        2 => (0, vec![Command::Split { shard }]),
+        _ => (
+            0,
+            vec![Command::Renew {
+                node: NodeId(1),
+                incarnation: 1,
+            }],
+        ),
+    }
+}
+
 /// A new Epoch of the shard retires the placed activation, and the next call places the
 /// grain anew: after a crash reassignment, a completed Handoff, a split, and a renewal by
 /// the owner (a restart is [`a_restarted_owner_waits_for_its_renewal`]).
@@ -180,36 +221,16 @@ async fn a_new_epoch_retires_the_placed_grain() {
             .expect("bootstrapped")
             .first;
 
-        let (owner, commands) = match case {
-            0 => (
-                2,
-                vec![Command::Assign {
-                    shard,
-                    owner: NodeId(3),
-                }],
-            ),
-            1 => (
-                2,
-                vec![
-                    Command::BeginHandoff {
-                        shard,
-                        to: NodeId(3),
-                    },
-                    Command::CompleteHandoff { shard },
-                ],
-            ),
-            2 => (0, vec![Command::Split { shard }]),
-            _ => (
-                0,
-                vec![Command::Renew {
-                    node: NodeId(1),
-                    incarnation: 1,
-                }],
-            ),
-        };
+        let (owner, commands) = epoch_changes(case, shard);
+        let before = epoch(&routes);
         for command in commands {
             commit(&routes, command).await;
         }
+        assert_ne!(
+            epoch(&routes),
+            before,
+            "case {case}: the grain's Epoch is new"
+        );
         assert_eq!(
             activations(&nodes),
             [0, 0, 0],

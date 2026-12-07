@@ -126,6 +126,11 @@ impl Placements {
         self.decide(grain, route, route.owner, state, now) == Decision::Here
     }
 
+    /// How long the owner waits after an Epoch change before it places a grain.
+    pub(crate) fn wait(&self) -> Duration {
+        self.wait
+    }
+
     /// The placement of `grain`'s type.
     pub(crate) fn of(&self, grain: &GrainId) -> Placement {
         self.types.get(&grain.type_id).copied().unwrap_or_default()
@@ -269,11 +274,12 @@ impl Placements {
             }
         }
 
+        // A host active again starts a fresh wait when it next goes.
+        book.gone
+            .retain(|node, _| state.status(*node) != Some(Status::Active));
         let hosts: Vec<NodeId> = book.directory.values().map(|(node, _)| *node).collect();
         for host in hosts {
-            if state.status(host) == Some(Status::Active) {
-                book.gone.remove(&host);
-            } else {
+            if state.status(host) != Some(Status::Active) {
                 book.gone.entry(host).or_insert(now);
             }
         }

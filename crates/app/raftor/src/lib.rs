@@ -352,15 +352,14 @@ impl NodeBuilder {
         self
     }
 
-    /// Build the node. Must run inside a tokio runtime with the time driver enabled.
-    ///
-    /// # Panics
-    ///
-    /// Panics if two registered grain types share a type id or an interface id, or if the
-    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
-    /// view already names more than one member (ADR 0007).
-    #[must_use]
-    pub fn build(self) -> Node {
+    /// Panic on settings that do not fit together; see [`NodeBuilder::build`].
+    fn check(&self) {
+        assert!(
+            self.placement_wait < self.config.call_timeout,
+            "the placement wait {:?} is not below the call timeout {:?}",
+            self.placement_wait,
+            self.config.call_timeout
+        );
         if let Some(cluster) = &self.cluster {
             let members = cluster.view.current().members().count();
             assert!(
@@ -369,6 +368,20 @@ impl NodeBuilder {
                  (ADR 0007)"
             );
         }
+    }
+
+    /// Build the node. Must run inside a tokio runtime with the time driver enabled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two registered grain types share a type id or an interface id, or if the
+    /// storage keeps state on one node, such as [`FjallStorage`], and the cluster's control
+    /// view already names more than one member (ADR 0007), or if the placement wait
+    /// ([`NodeBuilder::placement`]) is not below the call timeout, so that a call to a grain
+    /// being placed would time out before it is placed.
+    #[must_use]
+    pub fn build(self) -> Node {
+        self.check();
 
         let runtime = self
             .runtime
