@@ -47,12 +47,12 @@ async fn two_players_start_a_match_through_a_gateway() {
         "the players disagree on who plays"
     );
     assert_eq!((alice.handle, bob.handle), (0, 1), "the host is not first");
-    let (Ticket::Matchbox { room_url: a }, Ticket::Matchbox { room_url: b }) =
-        (alice.ticket, bob.ticket)
-    else {
-        panic!("not a matchbox ticket");
-    };
-    assert_eq!(a, b, "the players are in different rooms");
-
     server.stop().await.unwrap();
+
+    let rooms = match (alice.ticket, bob.ticket) {
+        (Ticket::Matchbox { room_url: a }, Ticket::Matchbox { room_url: b }) => Some((a, b)),
+        _ => None,
+    };
+    let (a, b) = rooms.expect("matchbox tickets");
+    assert_eq!(a, b, "the players are in different rooms");
 }

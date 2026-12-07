@@ -44,7 +44,11 @@ pub async fn play(lobbies: &LobbiesRef) -> Result<(MatchInfo, MatchInfo), Box<dy
     for player in [ALICE, BOB] {
         send(lobbies, player, &ClientMsg::SetReady { ready: true }).await?;
     }
-    send(lobbies, BOB, &ClientMsg::StartMatch).await?;
+    let refused = send(lobbies, BOB, &ClientMsg::StartMatch).await?;
+    let error = refused.iter().any(|m| matches!(m, ServerMsg::Error { .. }));
+    if !error || refused.iter().any(|m| matches!(m, ServerMsg::Matched(_))) {
+        return Err("Bob started the match, though he does not host the lobby".into());
+    }
 
     let alice = matched(send(lobbies, ALICE, &ClientMsg::StartMatch).await?);
     let bob = matched(poll(lobbies, BOB).await?);

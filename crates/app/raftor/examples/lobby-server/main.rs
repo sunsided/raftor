@@ -2,14 +2,10 @@
 //! serves a gateway for `lobby-client`.
 //!
 //! Run with `cargo run -p raftor --example lobby-server`, then the client in another
-//! terminal. The node is configured like `account-node` ([`ServerConfig::from_vars`]); the
-//! environment overrides the defaults here: a development node without TLS
+//! terminal. The node reads the `RAFTOR_*` variables through [`ServerConfig::from_vars`],
+//! with defaults for the ones not set: a one-voter development node without TLS
 //! (`insecure_dev`), its gateway on `127.0.0.1:7878`, and a fresh data directory.
 //! `RAFTOR_LOG` filters the log on stderr, `info` by default. Stops on Ctrl-C.
-//!
-//! Known limit: a lone node loses its Lease about 3 s after its last Raft write and fences
-//! its grains, so calls then fail with `Unavailable` and the lobbies are gone. Start the
-//! client within that window.
 
 #[path = "../lobby/grain.rs"]
 mod grain;
