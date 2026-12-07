@@ -231,6 +231,37 @@ impl Node {
         gateway::serve(listener, routes, security).await;
     }
 
+    /// Move every grain placed on this node by another owner back to that owner, with the
+    /// migration context of its `#[dehydrate]` hook, one after the other until `limit`
+    /// passes; how many moved (issue #171). The limit is checked before each move, so a
+    /// zero limit moves nothing; a move under way when it passes ends within the call
+    /// timeout, which bounds every move. Call it before the node leaves: while it is
+    /// still active, each move commits at its release answer, so its grain answers on the
+    /// owner at once, without the wait that guards a placement after its host left.
+    ///
+    /// A grain that does not move, such as a `#[grain(immovable)]` one, or one placed here
+    /// after this returns, is retired when the node leaves and placed anew after that
+    /// wait, as before.
+    pub async fn evacuate(&self, limit: Duration) -> usize {
+        let Some(routes) = &self.routes else {
+            return 0;
+        };
+        let start = routes.runtime.read();
+        let mut moved = 0_usize;
+        // shortcut: one move at a time, and least-loaded grains all go to their owner;
+        // move in parallel and pick targets by load when leaves with many grains are slow.
+        for (grain, owner) in routes.outbound.placed_here() {
+            if routes.runtime.read().saturating_duration_since(start) >= limit {
+                break;
+            }
+            if self.migrate(grain, owner).await == Ok(true) {
+                moved = moved.saturating_add(1);
+            }
+        }
+
+        moved
+    }
+
     /// Move the single activation of `grain`, a grain of a non-owner [`Placement`], to
     /// node `to` (issue #128). Its Shard Owner holds the grain's calls while it moves: the
     /// node running it runs what is queued, hands over the migration context of its

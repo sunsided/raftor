@@ -181,3 +181,14 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     restored from one sees the halves' own Epochs as their assignment Epochs. It then
     voids grants that other nodes keep, which costs a re-placement, never a second
     activation.
+- 2026-12-08: A leaving node moves its placed grains first (issue #171). Before it asks to
+  be drained, `raftor::Server` moves every grain other owners placed on it back to its
+  owner (`Node::evacuate`), with the migration protocol of the 2026-12-07 amendment.
+  The node is still active then, so each move commits at its release answer and needs no
+  wait; the maintainer confirmed that reading. No rule above changes: the wait still
+  guards every grain on a host that stopped being active. A grain that does not move,
+  such as an immovable one or one placed after the evacuation, is retired at the drain
+  and placed anew after the wait, as before. The issue proposed that owners move grains
+  off a host once it turns leaving; that would need grants to outlive the host's active
+  status, which the wait rule and the placement model rest on, and a leaving ephemeral
+  member is removed as soon as it holds no shard.
