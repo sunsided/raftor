@@ -7,7 +7,8 @@ use fjall::Keyspace;
 use fjall::KeyspaceCreateOptions;
 use fjall::PersistMode;
 
-/// The key the snapshot is stored under; there is only ever one.
+/// The key the snapshot is stored under, after the store's prefix; there is only ever one
+/// per store.
 const LAST: &[u8] = b"last";
 
 /// Keeps the last snapshot of a state machine in the `snapshot` keyspace of the log's
@@ -23,17 +24,19 @@ pub struct SnapshotStore {
     db: Database,
     /// The `snapshot` keyspace.
     keyspace: Keyspace,
+    /// The snapshot's key: the log's prefix ([`crate::FjallLogStore::group`]), then [`LAST`].
+    key: Vec<u8>,
     /// Flush without fsync, for deterministic simulation ([`crate::FjallLogStore::inline_io`]).
     inline_io: bool,
 }
 
 impl SnapshotStore {
-    /// The `snapshot` keyspace of `db`, created if absent.
+    /// The `snapshot` keyspace of `db`, created if absent, with the snapshot under `prefix`.
     ///
     /// # Errors
     ///
     /// Fails when fjall cannot open or create the keyspace.
-    pub(crate) fn new(db: Database, inline_io: bool) -> io::Result<Self> {
+    pub(crate) fn new(db: Database, prefix: &[u8], inline_io: bool) -> io::Result<Self> {
         let keyspace = db
             .keyspace("snapshot", KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
@@ -41,6 +44,7 @@ impl SnapshotStore {
         Ok(Self {
             db,
             keyspace,
+            key: [prefix, LAST].concat(),
             inline_io,
         })
     }
@@ -52,7 +56,7 @@ impl SnapshotStore {
     /// Fails when fjall cannot write or sync it.
     pub fn save(&self, snapshot: &[u8]) -> io::Result<()> {
         self.keyspace
-            .insert(LAST, snapshot)
+            .insert(&self.key, snapshot)
             .map_err(io::Error::other)?;
         let mode = if self.inline_io {
             PersistMode::Buffer
@@ -69,7 +73,7 @@ impl SnapshotStore {
     ///
     /// Fails when fjall cannot read it.
     pub fn load(&self) -> io::Result<Option<Vec<u8>>> {
-        let snapshot = self.keyspace.get(LAST).map_err(io::Error::other)?;
+        let snapshot = self.keyspace.get(&self.key).map_err(io::Error::other)?;
 
         Ok(snapshot.map(|bytes| bytes.to_vec()))
     }

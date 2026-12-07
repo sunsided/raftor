@@ -60,6 +60,108 @@ fn test_fjall_log_store() {
     });
 }
 
+/// Builds the store of group 7 in a database whose groups 6 and 8 already hold a vote and
+/// entries, so that a scan leaving group 7's keys would see them.
+struct GroupStoreBuilder {}
+
+impl StoreBuilder<TypeConfig, FjallLogStore<TypeConfig>, Arc<MemStateMachine>, TempDir>
+    for GroupStoreBuilder
+{
+    async fn build(
+        &self,
+    ) -> Result<(TempDir, FjallLogStore<TypeConfig>, Arc<MemStateMachine>), StorageError<TypeConfig>>
+    {
+        let temp_dir =
+            TempDir::new().map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
+        let db = fjall::Database::builder(temp_dir.path())
+            .open()
+            .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
+        for neighbour in [6, 8] {
+            fill(&mut FjallLogStore::group(db.clone(), neighbour).unwrap()).await;
+        }
+
+        let log_store = FjallLogStore::group(db, 7)
+            .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
+        let sm = Arc::new(MemStateMachine::new(BlockConfig::default()));
+
+        Ok((temp_dir, log_store, sm))
+    }
+}
+
+/// Give `store` a vote, a committed log id and entries 1 to 20 of term 9.
+async fn fill(store: &mut FjallLogStore<TypeConfig>) {
+    store.save_vote(&Vote::new(9, 9)).await.unwrap();
+    let (tx, rx) = TypeConfig::oneshot();
+    let entries = (1..=20).map(|index| blank_ent::<TypeConfig>(9, 9, index));
+    store.append(entries, IOFlushed::signal(tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    store
+        .save_committed(Some(log_id::<TypeConfig>(9, 9, 20)))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_group_passes_the_suite_among_other_groups() {
+    TypeConfig::run(async {
+        Suite::test_all(GroupStoreBuilder {}).await.unwrap();
+    });
+}
+
+#[test]
+fn a_group_leaves_other_groups_alone() {
+    TypeConfig::run(async {
+        let temp_dir = TempDir::new().unwrap();
+        let db = fjall::Database::builder(temp_dir.path()).open().unwrap();
+        let mut groups = [6, 7, 8].map(|group| FjallLogStore::group(db.clone(), group).unwrap());
+        for store in &mut groups {
+            fill(store).await;
+            store.snapshots().unwrap().save(b"before").unwrap();
+        }
+
+        let [low, middle, high] = &mut groups;
+        middle.purge(log_id::<TypeConfig>(9, 9, 5)).await.unwrap();
+        middle
+            .truncate_after(Some(log_id::<TypeConfig>(9, 9, 10)))
+            .await
+            .unwrap();
+        middle.save_vote(&Vote::new(10, 1)).await.unwrap();
+        middle.snapshots().unwrap().save(b"after").unwrap();
+
+        let indexes = |entries: Vec<_>| entries.iter().map(RaftEntry::index).collect::<Vec<_>>();
+        assert_eq!(
+            (6..=10).collect::<Vec<_>>(),
+            indexes(middle.try_get_log_entries(..).await.unwrap())
+        );
+        assert_eq!(
+            Some(log_id::<TypeConfig>(9, 9, 10)),
+            middle.get_log_state().await.unwrap().last_log_id
+        );
+        // A group between and beside filled ones that never wrote reads back as empty.
+        let mut empty = FjallLogStore::<TypeConfig>::group(db.clone(), 9).unwrap();
+        let state = empty.get_log_state().await.unwrap();
+        assert_eq!((None, None), (state.last_purged_log_id, state.last_log_id));
+        assert!(empty.try_get_log_entries(..).await.unwrap().is_empty());
+        assert_eq!(None, empty.read_vote().await.unwrap());
+        assert_eq!(None, empty.snapshots().unwrap().load().unwrap());
+
+        for other in [low, high] {
+            assert_eq!(
+                (1..=20).collect::<Vec<_>>(),
+                indexes(other.try_get_log_entries(..).await.unwrap())
+            );
+            let state = other.get_log_state().await.unwrap();
+            assert_eq!(None, state.last_purged_log_id);
+            assert_eq!(Some(log_id::<TypeConfig>(9, 9, 20)), state.last_log_id);
+            assert_eq!(Some(Vote::new(9, 9)), other.read_vote().await.unwrap());
+            assert_eq!(
+                Some(b"before".to_vec()),
+                other.snapshots().unwrap().load().unwrap()
+            );
+        }
+    });
+}
+
 #[test]
 fn test_reopen_reads_back_vote_and_logs() {
     TypeConfig::run(async {

@@ -11,6 +11,12 @@
 //! log id in the `meta` keyspace. [`SnapshotStore`] keeps a state machine's last snapshot in
 //! the `snapshot` keyspace of the same database.
 //!
+//! One database can hold the logs of many Raft groups ([`FjallLogStore::group`]): each
+//! group's keys then start with its 8-byte id, so the groups share the keyspaces and the
+//! journal, and every scan stays within one group. A database holds either one store made
+//! with [`FjallLogStore::new`] or any number made with [`FjallLogStore::group`], never both:
+//! an ungrouped store's scans would see the groups' keys.
+//!
 //! Every stored value is one [`FORMAT_VERSION`] byte followed by its postcard encoding
 //! (ADR 0008). The byte makes a value in another encoding, such as JSON from an earlier
 //! build, or a corrupt value, fail with `InvalidData` instead of decoding into the wrong data.
@@ -26,6 +32,7 @@ mod test;
 use std::fmt::Debug;
 use std::io;
 use std::marker::PhantomData;
+use std::ops::Bound;
 use std::ops::RangeBounds;
 use std::path::Path;
 
@@ -66,8 +73,12 @@ where
     /// The vote, the committed log id and the last purged log id.
     meta: Keyspace,
 
-    /// Log entries, keyed by the big-endian log index so that key order is index order.
+    /// Log entries, keyed by [`Self::prefix`] and the big-endian log index, so that key
+    /// order is index order.
     logs: Keyspace,
+
+    /// What every key of this store starts with: empty, or the group's 8-byte big-endian id.
+    prefix: Vec<u8>,
 
     /// Complete writes on the calling task instead of another thread; see
     /// [`FjallLogStore::inline_io`].
@@ -105,6 +116,21 @@ where
     ///
     /// Fails when fjall cannot open or create the keyspaces.
     pub fn new(db: Database) -> Result<Self, io::Error> {
+        Self::with_prefix(db, Vec::new())
+    }
+
+    /// Store the log of Raft group `group` in the `meta` and `logs` keyspaces of `db`, among
+    /// the logs of other groups, under keys that start with the group's id.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fjall cannot open or create the keyspaces.
+    pub fn group(db: Database, group: u64) -> Result<Self, io::Error> {
+        Self::with_prefix(db, group.to_be_bytes().to_vec())
+    }
+
+    /// Store the log under keys that start with `prefix`.
+    fn with_prefix(db: Database, prefix: Vec<u8>) -> Result<Self, io::Error> {
         let meta = db
             .keyspace("meta", KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
@@ -116,6 +142,7 @@ where
             db,
             meta,
             logs,
+            prefix,
             inline_io: false,
             _p: PhantomData,
         })
@@ -127,7 +154,7 @@ where
     ///
     /// Fails when fjall cannot open or create its keyspace.
     pub fn snapshots(&self) -> Result<SnapshotStore, io::Error> {
-        SnapshotStore::new(self.db.clone(), self.inline_io)
+        SnapshotStore::new(self.db.clone(), &self.prefix, self.inline_io)
     }
 
     /// Complete every write on the calling task and flush it to the operating system without
@@ -148,7 +175,10 @@ where
     where
         M: StoreMeta<C>,
     {
-        let bytes = self.meta.get(M::KEY).map_err(io::Error::other)?;
+        let bytes = self
+            .meta
+            .get(self.key(M::KEY.as_bytes()))
+            .map_err(io::Error::other)?;
         bytes.map(|bytes| deserialize(&bytes)).transpose()
     }
 
@@ -157,8 +187,41 @@ where
     where
         M: StoreMeta<C>,
     {
-        batch.insert(&self.meta, M::KEY, serialize(value)?);
+        batch.insert(&self.meta, self.key(M::KEY.as_bytes()), serialize(value)?);
         Ok(())
+    }
+
+    /// `suffix` under this store's prefix.
+    fn key(&self, suffix: &[u8]) -> Vec<u8> {
+        [self.prefix.as_slice(), suffix].concat()
+    }
+
+    /// The key of the log entry at `index`.
+    fn log_key(&self, index: u64) -> Vec<u8> {
+        self.key(&index_key(index))
+    }
+
+    /// The keys of the log entries from `start` to `end`. An open bound stops at this
+    /// store's first or last possible index, so the range never leaves its prefix.
+    fn log_keys(&self, start: Bound<u64>, end: Bound<u64>) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+        let start = match start {
+            Bound::Unbounded => Bound::Included(self.log_key(0)),
+            bound => bound.map(|index| self.log_key(index)),
+        };
+        let end = match end {
+            Bound::Unbounded => Bound::Included(self.log_key(u64::MAX)),
+            bound => bound.map(|index| self.log_key(index)),
+        };
+
+        (start, end)
+    }
+
+    /// The log index of `key`, a key of this store's logs.
+    fn index_of(&self, key: &[u8]) -> Result<u64, io::Error> {
+        let index = key
+            .strip_prefix(self.prefix.as_slice())
+            .ok_or_else(|| invalid_data(format!("log key {key:?} is not this group's")))?;
+        key_index(index)
     }
 }
 
@@ -174,14 +237,13 @@ where
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
-        let start = range.start_bound().map(|index| index_key(*index));
-        let end = range.end_bound().map(|index| index_key(*index));
+        let keys = self.log_keys(range.start_bound().cloned(), range.end_bound().cloned());
 
         // Scan a database snapshot, so that writes made during the scan are not seen.
         let mut entries = Vec::<EntryOf<C>>::new();
-        for item in self.db.snapshot().range(&self.logs, (start, end)) {
+        for item in self.db.snapshot().range(&self.logs, keys) {
             let (key, value) = item.into_inner().map_err(io::Error::other)?;
-            let index = key_index(&key)?;
+            let index = self.index_of(&key)?;
             let entry: EntryOf<C> = deserialize(&value)?;
 
             if entry.index() != index {
@@ -226,7 +288,8 @@ where
     async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
         let last_purged_log_id = self.get_meta::<meta::LastPurged>()?;
 
-        let last_log_id = match self.logs.last_key_value() {
+        let all = self.log_keys(Bound::Unbounded, Bound::Unbounded);
+        let last_log_id = match self.logs.range(all).next_back() {
             Some(item) => {
                 let value = item.value().map_err(io::Error::other)?;
                 Some(deserialize::<EntryOf<C>>(&value)?.log_id())
@@ -280,7 +343,7 @@ where
     {
         let mut batch = self.db.batch();
         for entry in entries {
-            batch.insert(&self.logs, index_key(entry.index()), serialize(&entry)?);
+            batch.insert(&self.logs, self.log_key(entry.index()), serialize(&entry)?);
         }
 
         // Commit before returning: the entries must be readable when this method returns.
@@ -319,7 +382,10 @@ where
         // one atomic batch: removing entries one by one from `start` would leave a hole in the
         // logs if the process crashed halfway.
         let mut batch = self.db.batch();
-        for item in self.logs.range(index_key(start)..) {
+        for item in self
+            .logs
+            .range(self.log_keys(Bound::Included(start), Bound::Unbounded))
+        {
             batch.remove(&self.logs, item.key().map_err(io::Error::other)?);
         }
         batch.commit().map_err(io::Error::other)?;
@@ -347,7 +413,8 @@ where
         if let Some(start) = start
             && start <= end
         {
-            for item in self.logs.range(index_key(start)..=index_key(end)) {
+            let keys = self.log_keys(Bound::Included(start), Bound::Included(end));
+            for item in self.logs.range(keys) {
                 batch.remove(&self.logs, item.key().map_err(io::Error::other)?);
             }
         }
@@ -373,7 +440,7 @@ mod meta {
     where
         C: RaftTypeConfig,
     {
-        /// The key used to store in the `meta` keyspace
+        /// The key used to store in the `meta` keyspace, after the store's prefix.
         const KEY: &'static str;
 
         /// The type of the value to store
