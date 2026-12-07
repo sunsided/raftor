@@ -7,9 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use std::time::Duration;
+use std::time::Instant;
+
 use raftor::CallError;
 use raftor::Client;
+use raftor::Config;
 use raftor::ControlView;
+use raftor::ExclusiveContext;
 use raftor::Server;
 use raftor::ServerConfig;
 use raftor::security::ClientSecurity;
@@ -31,6 +36,27 @@ use crate::tcp::Scratch;
 use crate::tcp::authority;
 use crate::tcp::cluster_with;
 use crate::tcp::sign;
+
+/// How long a call may take on the test nodes; shorter than a client's own timeout.
+const NODE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A grain with a one-way method and a slow one.
+#[derive(Default)]
+pub struct Courier;
+
+#[raftor::grain(type_id = 100)]
+impl Courier {
+    /// Take a note; callers do not wait.
+    #[method(id = 1, one_way)]
+    fn note(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {}
+
+    /// Wait `millis`, then answer.
+    #[method(id = 2)]
+    async fn stall(&mut self, _ctx: &mut ExclusiveContext<'_, Self>, millis: u64) -> bool {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        true
+    }
+}
 
 /// The files of a test: the members' CA and certificate for [`NAME`], and the client CA
 /// and a client's certificate.
@@ -76,7 +102,14 @@ async fn gateways(pki: &Pki) -> (Vec<Running>, Vec<(JoinHandle<()>, String)>) {
     };
     let security = resolve(&settings, 3).unwrap();
     let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 3)]));
-    let nodes = cluster_with(&view, &security, |builder, _| builder.grain::<Account>()).await;
+    let config = Config {
+        call_timeout: NODE_TIMEOUT,
+        ..Config::default()
+    };
+    let nodes = cluster_with(&view, &security, |builder, _| {
+        builder.config(config).grain::<Account>().grain::<Courier>()
+    })
+    .await;
 
     let gateway = GatewaySecurity::load(&pki.member, &pki.client_ca).unwrap();
     let mut served = Vec::new();
@@ -141,6 +174,66 @@ async fn a_client_calls_through_a_gateway_and_moves_on() {
     assert_eq!(account.balance().await, Ok(deposited));
 }
 
+/// A client of the cluster's gateways, with the client's certificate.
+fn client(pki: &Pki, gateways: Vec<String>) -> Client {
+    Client::builder(gateways, ClientSecurity::load(&pki.client).unwrap())
+        .grain::<Account>()
+        .grain::<Courier>()
+        .build()
+}
+
+/// A gateway that never answers, first in the list, is passed over: the call that waited
+/// on it times out, and the next goes through the other gateway.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_gateway_is_passed_over() {
+    let pki = pki();
+    let (_nodes, served) = gateways(&pki).await;
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_address = format!("{NAME}@{}", silent.local_addr().unwrap());
+    let client = Client::builder(
+        vec![silent_address, served[1].1.clone()],
+        ClientSecurity::load(&pki.client).unwrap(),
+    )
+    .config(Config {
+        call_timeout: Duration::from_millis(500),
+        ..Config::default()
+    })
+    .grain::<Account>()
+    .build();
+
+    let account: AccountRef = client.get(5);
+    assert_eq!(account.deposit(1).await, Err(CallError::Timeout));
+    assert_eq!(account.deposit(1).await, Ok(1));
+}
+
+/// A one-way message fails at once on a client, and a call runs at most for the gateway
+/// node's call timeout, however long the client waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_answers_calls_within_its_timeout() {
+    let pki = pki();
+    let (_nodes, served) = gateways(&pki).await;
+    let client = client(&pki, vec![served[0].1.clone()]);
+    let courier: CourierRef = client.get(1);
+    assert_eq!(courier.note(), Err(CallError::Unavailable));
+
+    let started = Instant::now();
+    assert_eq!(courier.stall(20_000).await, Err(CallError::Timeout));
+    assert!(
+        started.elapsed() < NODE_TIMEOUT * 5,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A local grain type cannot be registered on a client.
+#[test]
+#[should_panic(expected = "is local")]
+fn a_client_refuses_local_grains() {
+    let _client = Client::builder(Vec::new(), ClientSecurity::Plain)
+        .grain::<crate::one_way::Inbox>()
+        .build();
+}
+
 /// A member's certificate opens no client connection, a client's opens no member
 /// connection, and a gateway refuses a client CA that signs members too.
 #[tokio::test(flavor = "multi_thread")]
@@ -192,5 +285,28 @@ async fn a_server_serves_its_gateway() {
     let account: AccountRef = client.get("alice");
     assert_eq!(account.deposit(5).await, Ok(5));
     assert_eq!(account.balance().await, Ok(5));
+
+    let members = Client::builder(
+        vec![server.grain_address().to_owned()],
+        ClientSecurity::Plain,
+    )
+    .grain::<Account>()
+    .build();
+    let intruder: AccountRef = members.get("alice");
+    assert_eq!(
+        intruder.balance().await,
+        Err(CallError::Unavailable),
+        "the grain port"
+    );
+
     server.stop().await.unwrap();
+    // The gateway's task ends once it sees the stop.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        account.balance().await,
+        Err(CallError::Unavailable),
+        "stopped"
+    );
+    let reopened = tokio::net::TcpStream::connect(gateway).await;
+    assert!(reopened.is_err(), "the gateway still listens");
 }

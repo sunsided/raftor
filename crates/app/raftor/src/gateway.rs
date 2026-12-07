@@ -25,6 +25,7 @@ use raftor_domain::remote::Remote as _;
 use raftor_domain::remote::RemoteCall;
 use raftor_routing::Outbound;
 use raftor_rt::RuntimeRef;
+use raftor_rt::net::TcpListener;
 use raftor_transport::Serves;
 use raftor_transport::gateway::ClientCall;
 use raftor_transport::gateway::Gateway;
@@ -32,7 +33,6 @@ use raftor_transport::gateway::admit;
 use raftor_transport::security::GatewaySecurity;
 use raftor_transport::security::Stream;
 use raftor_transport::serve_exchange;
-use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 /// The most client connections a gateway serves at once.
@@ -96,7 +96,7 @@ pub(crate) async fn serve(listener: TcpListener, routes: Routes, security: Gatew
 
 /// Serve one client on `stream`: protect it, exchange hellos, then answer its calls.
 async fn serve_client(
-    stream: tokio::net::TcpStream,
+    stream: raftor_rt::net::TcpStream,
     routes: Routes,
     security: &GatewaySecurity,
 ) -> io::Result<()> {
@@ -116,7 +116,7 @@ async fn serve_client(
 /// Protect `stream` with `security` and exchange hellos, as the gateway of the cluster
 /// `routes` belongs to.
 async fn set_up(
-    stream: tokio::net::TcpStream,
+    stream: raftor_rt::net::TcpStream,
     routes: &Routes,
     security: &GatewaySecurity,
 ) -> io::Result<Box<dyn Stream>> {

@@ -31,6 +31,8 @@ use raftor_transport::security::ClientSecurity;
 use raftor_transport::security::host_of;
 use raftor_transport::security::socket_of;
 
+use crate::gateway::SETUP_LIMIT;
+
 /// A process that calls grains through gateways, without being a member.
 #[derive(Clone)]
 pub struct Client {
@@ -161,23 +163,31 @@ struct Reach {
 
 impl Reach {
     /// The connection to the gateway in use; opens one, to the first gateway from the one
-    /// in use on that can be reached, if there is none.
+    /// in use on that can be reached, if there is none. Each gateway gets [`SETUP_LIMIT`]
+    /// to answer, and the next one is in use before the attempt starts, so a call that
+    /// gives up on a gateway that hangs leaves the next call to try another.
     async fn connection(&self) -> Result<raftor_transport::Client<Gateway>, CallError> {
         let mut current = self.current.lock().await;
         if let Some(connection) = &current.connection {
             return Ok(connection.clone());
         }
 
-        for offset in 0..self.addresses.len() {
+        for _ in 0..self.addresses.len() {
             let index = current
                 .index
-                .wrapping_add(offset)
                 .checked_rem(self.addresses.len())
                 .unwrap_or_default();
+            current.index = index.wrapping_add(1);
             let Some(address) = self.addresses.get(index) else {
                 continue;
             };
-            match self.open(address).await {
+            let opened = tokio::select! {
+                opened = self.open(address) => opened,
+                () = self.runtime.sleep(SETUP_LIMIT) => {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            };
+            match opened {
                 Ok(connection) => {
                     *current = Current {
                         index,
@@ -194,7 +204,7 @@ impl Reach {
 
     /// Connect to the gateway at `address`, protect the connection and exchange hellos.
     async fn open(&self, address: &str) -> std::io::Result<raftor_transport::Client<Gateway>> {
-        let stream = tokio::net::TcpStream::connect(socket_of(address)).await?;
+        let stream = raftor_rt::net::TcpStream::connect(socket_of(address)).await?;
         let mut stream = self.security.connect(stream, host_of(address)).await?;
         offer(&mut stream).await?;
 

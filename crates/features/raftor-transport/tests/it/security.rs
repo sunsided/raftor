@@ -19,6 +19,7 @@ use raftor_domain::remote::Response;
 use raftor_rt::TokioRuntime;
 use raftor_transport::Client;
 use raftor_transport::Handler;
+use raftor_transport::security::GatewaySecurity;
 use raftor_transport::security::Mode;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Security;
@@ -27,6 +28,7 @@ use raftor_transport::security::Settings;
 use raftor_transport::security::TlsFiles;
 use raftor_transport::security::host_of;
 use raftor_transport::security::resolve;
+use raftor_transport::security::resolve_gateway;
 use raftor_transport::security::socket_of;
 use raftor_transport::serve;
 use rcgen::BasicConstraints;
@@ -282,4 +284,22 @@ fn an_identity_covers_the_hosts_its_certificate_names() {
     assert_eq!(host_of("quic:[::1]:7000"), "::1");
     assert_eq!(socket_of("svc.ns@10.0.0.1:7000"), "10.0.0.1:7000");
     assert_eq!(socket_of("node:7000"), "node:7000");
+}
+
+/// A gateway needs the client CA under `tls`, runs plaintext under `insecure_dev`, and is
+/// refused under `mesh`, where nothing tells its clients from members (issue #125).
+#[test]
+fn a_gateway_needs_its_own_client_ca() {
+    let cluster = cluster_files();
+    let no_client_ca = resolve_gateway(&settings(None, Some(cluster.files.clone())));
+    assert!(
+        matches!(no_client_ca, Err(SecurityError::ClientCaMissing)),
+        "{:?}",
+        no_client_ca.err()
+    );
+
+    let mesh = resolve_gateway(&settings(Some(Mode::Mesh), None));
+    assert!(matches!(mesh, Err(SecurityError::GatewayUnderMesh)));
+    let dev = resolve_gateway(&settings(Some(Mode::InsecureDev), None));
+    assert!(matches!(dev, Ok(GatewaySecurity::Plain)));
 }

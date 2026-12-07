@@ -133,8 +133,9 @@ pub struct Server {
     config: ServerConfig,
     /// Where its admin endpoint listens, if it has one.
     admin: Option<std::net::SocketAddr>,
-    /// Where its gateway listens, with the port it got; `None` without one (issue #125).
-    gateway: Option<std::net::SocketAddr>,
+    /// Where its gateway listens, with the port it got, and what stops it when dropped;
+    /// `None` without one (issue #125).
+    gateway: Option<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)>,
     /// The number it drew at this start, which it renews its shards under (issue #127).
     incarnation: u64,
 }
@@ -200,7 +201,7 @@ impl Server {
         let (listener, cluster_listener, cluster_port) = bind_listeners(config).await?;
         let admin = admin::bind(config.admin_listen.as_deref()).await?;
         let gateway = match &config.gateway_listen {
-            Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+            Some(address) => Some(raftor_rt::net::TcpListener::bind(address).await?),
             None => None,
         };
         let config = &config.with_bound_ports(listener.port()?, cluster_port);
@@ -274,7 +275,7 @@ impl Server {
     /// one (issue #125).
     #[must_use]
     pub fn gateway_address(&self) -> Option<std::net::SocketAddr> {
-        self.gateway
+        self.gateway.as_ref().map(|(address, _)| *address)
     }
 
     /// Where this node serves grain calls.
@@ -296,7 +297,7 @@ impl Server {
     }
 
     /// Leave the cluster: hand off this node's Shards while it still serves, then stop
-    /// Raft. Whether the Shards left before the time limit.
+    /// Raft and the gateway. Whether the Shards left before the time limit.
     ///
     /// # Errors
     ///
@@ -436,28 +437,33 @@ fn serve(
 }
 
 /// Serve `node`'s gateway on `listener`, protected by `security`, on a task of `runtime`;
-/// where it listens. `None` without a listener.
+/// where it listens, and what stops it, with its client connections, when dropped. `None`
+/// without a listener.
 ///
 /// # Errors
 ///
 /// [`ServerError::Io`] when the listener's address cannot be read.
 fn serve_gateway(
     node: &Node,
-    listener: Option<tokio::net::TcpListener>,
+    listener: Option<raftor_rt::net::TcpListener>,
     security: Option<security::GatewaySecurity>,
     runtime: &dyn raftor_rt::Runtime,
-) -> Result<Option<std::net::SocketAddr>, ServerError> {
+) -> Result<Option<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)>, ServerError> {
     let (Some(listener), Some(security)) = (listener, security) else {
         return Ok(None);
     };
 
     let address = listener.local_addr()?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
     let node = node.clone();
     runtime.spawn(Box::pin(async move {
-        node.serve_gateway(listener, security).await;
+        tokio::select! {
+            () = node.serve_gateway(listener, security) => {}
+            _ = stopped => {}
+        }
     }));
 
-    Ok(Some(address))
+    Ok(Some((address, stop)))
 }
 
 /// The security that `config` names, checked to serve every address it gives, and its

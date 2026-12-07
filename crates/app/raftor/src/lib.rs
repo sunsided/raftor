@@ -213,7 +213,7 @@ impl Node {
     /// bounds. A node without a cluster serves none and returns at once.
     pub async fn serve_gateway(
         &self,
-        listener: tokio::net::TcpListener,
+        listener: raftor_rt::net::TcpListener,
         security: security::GatewaySecurity,
     ) {
         let Some(routes) = self.routes.clone() else {
