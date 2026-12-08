@@ -542,6 +542,14 @@ impl Placements {
         refused: u64,
         state: &ControlState,
     ) -> Option<(NodeId, u64)> {
+        // A route read before a table change may name an Epoch the shard left; it must not
+        // seed a directory entry of that Epoch, which never comes back.
+        let current = state
+            .shard_of(grain)
+            .is_some_and(|shard| state.assigned(shard) == route.assigned);
+        if !current {
+            return None;
+        }
         let mut book = self.lock();
         let (node, ..) =
             book.directory
@@ -1614,6 +1622,26 @@ mod tests {
         assert_eq!(replace(&fit), Some((NodeId(2), 1)), "placed anew");
         assert_eq!(replace(&older), None, "an older host");
         assert_eq!(replace(&leaving), None, "a host that leaves");
+
+        let renewed = cluster(&[
+            serve(1, 2),
+            serve(2, 2),
+            Command::Renew {
+                node: NodeId(1),
+                incarnation: 1,
+            },
+        ]);
+        let placements = placements(Placement::PreferLocal, None);
+        let stale = route(&fit);
+        placements
+            .lock()
+            .directory
+            .insert(grain(), (NodeId(2), stale.assigned, 1));
+        assert_eq!(
+            placements.replace(&grain(), stale, 1, &renewed),
+            None,
+            "a route of an Epoch the shard left"
+        );
     }
 
     /// A release that read its route before a table change dropped the Epoch sets no
