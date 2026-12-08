@@ -383,6 +383,9 @@ pub struct NodeBuilder {
     placement_wait: Duration,
     /// The incarnation this node commits at start; see [`Placements::new`].
     incarnation: Option<u64>,
+    /// The most exact release floors a host keeps; see [`Placements::floors`]. `None`
+    /// keeps [`raftor_routing::FLOORS`].
+    placement_floors: Option<usize>,
     /// The grain types whose records live in replica groups (issue #130, ADR 0015).
     replicated: std::collections::BTreeSet<GrainTypeId>,
     /// The replica groups that keep them; [`Server`] sets them.
@@ -544,6 +547,17 @@ impl NodeBuilder {
         self
     }
 
+    /// Keep at most `cap` exact floors of grains this node gave up as a host, instead of
+    /// [`raftor_routing::FLOORS`], before folding them into one watermark per assignment
+    /// Epoch (issue #141); see [`Placements::floors`]. A lower cap uses less memory, but
+    /// refuses more live placements, each of which costs its caller one more round trip to
+    /// the owner. Tests use it to reach those refusals.
+    #[must_use]
+    pub fn placement_floors(mut self, cap: usize) -> Self {
+        self.placement_floors = Some(cap);
+        self
+    }
+
     /// Panic on settings that do not fit together; see [`NodeBuilder::build`].
     fn check(&self) {
         assert!(
@@ -613,7 +627,8 @@ impl NodeBuilder {
                 self.placement_wait,
                 self.incarnation,
                 runtime.clone(),
-            );
+            )
+            .floors(self.placement_floors.unwrap_or(raftor_routing::FLOORS));
             let (receiving, sending) =
                 wire_cluster(cluster, placements, self.config.call_timeout, &runtime);
             builder = builder.remote(sending.outbound.clone());

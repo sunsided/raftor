@@ -18,6 +18,7 @@ use crate::placement::commit;
 use crate::placement::start;
 use crate::placement::trio;
 use crate::placement::trio_on;
+use crate::placement::trio_with;
 
 /// A prefer-local grain that counts its calls in memory and carries the count when it
 /// moves, so a count that keeps rising shows that each call ran once, on one activation.
@@ -130,6 +131,31 @@ async fn a_grain_moves_with_its_context() {
         expected[usize::try_from(to - 1).unwrap()] = 1;
         assert_eq!(activations(&nodes), expected, "only node {to} runs it");
     }
+}
+
+/// A host whose floors folded into a watermark refuses a live placement it never took. The
+/// caller names the refused generation to the owner, which places the grain anew on the
+/// same host: the running activation serves the call, and no second one starts (issue
+/// #141).
+#[tokio::test(start_paused = true)]
+async fn an_over_refused_placement_is_placed_anew_on_its_host() {
+    let storage = Arc::new(MemoryStorage::new());
+    let (_routes, nodes) = trio_with(&MemoryNetwork::new(), &storage, Some(0));
+    let (first, second): (RoamerRef, RoamerRef) = (nodes[1].get(1), nodes[1].get(2));
+    assert_eq!(first.hit().await, Ok(1), "placed on node 2");
+
+    // Placed anew where it runs: node 2 has not taken the new generation yet.
+    let moved = nodes[0].migrate(first.id().clone(), NodeId(2)).await;
+    assert_eq!(moved, Ok(true));
+    // A younger placement on node 2 moves away, which raises its watermark above it.
+    assert_eq!(second.hit().await, Ok(1));
+    let moved = nodes[0].migrate(second.id().clone(), NodeId(3)).await;
+    assert_eq!(moved, Ok(true));
+    assert_eq!(activations(&nodes), [0, 1, 0]);
+
+    let from_third: RoamerRef = nodes[2].get(1);
+    assert_eq!(from_third.hit().await, Ok(2), "the same activation");
+    assert_eq!(activations(&nodes), [0, 1, 0], "no second activation");
 }
 
 /// Callers on every node keep calling while the grain moves around, and while a slow turn

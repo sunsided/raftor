@@ -9,6 +9,7 @@ use raftor::ExclusiveContext;
 use raftor::MemoryNetwork;
 use raftor::MemoryStorage;
 use raftor::Node;
+use raftor::NodeBuilder;
 use raftor::NodeId;
 use raftor::SharedContext;
 use raftor_domain::control::Command;
@@ -109,6 +110,16 @@ pub(crate) fn trio_on(
     network: &MemoryNetwork,
     storage: &Arc<MemoryStorage>,
 ) -> (Arc<View>, Vec<Node>) {
+    trio_with(network, storage, None)
+}
+
+/// [`trio_on`], each node keeping at most `floors` exact release floors if set
+/// ([`NodeBuilder::placement_floors`]).
+pub(crate) fn trio_with(
+    network: &MemoryNetwork,
+    storage: &Arc<MemoryStorage>,
+    floors: Option<usize>,
+) -> (Arc<View>, Vec<Node>) {
     let mut renewed = state(&[]);
     for node_id in 1..=3 {
         let index = renewed.last_applied().saturating_add(1);
@@ -121,7 +132,14 @@ pub(crate) fn trio_on(
 
     let shared = view(renewed);
     let nodes = (1..=3)
-        .map(|node_id| start(&shared, network, storage, node_id, node_id))
+        .map(|node_id| {
+            let builder = builder(&shared, network, storage, node_id, node_id);
+            match floors {
+                Some(cap) => builder.placement_floors(cap),
+                None => builder,
+            }
+            .build()
+        })
         .collect();
 
     (shared, nodes)
@@ -136,6 +154,17 @@ pub(crate) fn start(
     node_id: u64,
     incarnation: u64,
 ) -> Node {
+    builder(shared, network, storage, node_id, incarnation).build()
+}
+
+/// [`start`], not yet built.
+fn builder(
+    shared: &Arc<View>,
+    network: &MemoryNetwork,
+    storage: &Arc<MemoryStorage>,
+    node_id: u64,
+    incarnation: u64,
+) -> NodeBuilder {
     let routes: Arc<dyn raftor::ControlView> = shared.clone();
     node()
         .storage(storage.clone())
@@ -148,7 +177,6 @@ pub(crate) fn start(
         .grain::<Roamer>()
         .grain::<Anchor>()
         .grain::<Brittle>()
-        .build()
 }
 
 /// Commit `command` into `routes` as the next log entry, and let the nodes react.
