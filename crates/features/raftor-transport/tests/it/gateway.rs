@@ -11,12 +11,14 @@ use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::Uuid;
 use raftor_transport::Exchange;
+use raftor_transport::TraceContext;
 use raftor_transport::gateway::ClientCall;
 use raftor_transport::gateway::Gateway;
 use raftor_transport::gateway::admit;
 use raftor_transport::gateway::offer;
 
-/// Any client call, with up to 256 argument bytes and a whole number of microseconds.
+/// Any client call, with up to 256 argument bytes, a whole number of microseconds, and
+/// a trace context or none.
 fn call() -> impl Strategy<Value = ClientCall> {
     (
         any::<u32>(),
@@ -24,15 +26,21 @@ fn call() -> impl Strategy<Value = ClientCall> {
         any::<(u32, u16, u16)>(),
         prop::collection::vec(any::<u8>(), 0..256),
         any::<u64>(),
+        prop::option::of(any::<([u8; 16], [u8; 8], u8)>()),
     )
         .prop_map(
-            |(type_id, key, (interface, version, method), args, micros)| ClientCall {
+            |(type_id, key, (interface, version, method), args, micros, trace)| ClientCall {
                 grain: GrainId::new(GrainTypeId(type_id), GrainKey::from_canonical(key)),
                 interface: InterfaceId(interface),
                 version,
                 method: MethodId(method),
                 args,
                 timeout: Duration::from_micros(micros),
+                trace: trace.map(|(trace_id, span_id, flags)| TraceContext {
+                    trace_id,
+                    span_id,
+                    flags,
+                }),
             },
         )
 }
@@ -73,9 +81,50 @@ fn frames_keep_their_side() {
         method: MethodId(4),
         args: vec![5],
         timeout: Duration::from_secs(1),
+        trace: None,
     };
     let frame = Gateway::encode_call(1, call).unwrap();
     assert!(Gateway::decode_answer(&frame).is_err());
+}
+
+/// A call whose flags byte sets a bit protocol 2 does not define is refused; with the
+/// trace bit alone, the trace context is read before the arguments.
+#[test]
+fn calls_refuse_undefined_flags() {
+    let call = ClientCall {
+        grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
+        interface: InterfaceId(2),
+        version: 3,
+        method: MethodId(4),
+        // Longer than a trace context, so a frame read with one would not run short.
+        args: vec![5; 40],
+        timeout: Duration::from_secs(1),
+        trace: None,
+    };
+    let frame = Gateway::encode_call(1, call.clone()).unwrap();
+    // The flags byte comes before the arguments, which end the frame.
+    let at = frame.len() - call.args.len() - 1;
+    assert_eq!(frame[at], 0);
+
+    for flags in [0x02, 0x03, 0x80, 0xff] {
+        let mut flagged = frame.clone();
+        flagged[at] = flags;
+        assert!(Gateway::decode_call(&flagged).is_err(), "{flags:#04x}");
+    }
+
+    let mut traced = frame.clone();
+    traced[at] = 1;
+    let context = [[7; 16].as_slice(), &[8; 8], &[1]].concat();
+    let after = at + 1;
+    traced.splice(after..after, context);
+    let (_, decoded) = Gateway::decode_call(&traced).unwrap();
+    assert_eq!(decoded.args, call.args);
+    let expected = TraceContext {
+        trace_id: [7; 16],
+        span_id: [8; 8],
+        flags: 1,
+    };
+    assert_eq!(decoded.trace, Some(expected));
 }
 
 /// A client's hello admits it, and it learns the Cluster Id.

@@ -76,3 +76,17 @@ generates typed references for a component.
   would not survive between turns, and instantiation costs on every call.
 - **A shared instance per grain type**: cheaper, but one activation's trap would take down
   every other activation of the type.
+
+## Amendments
+
+- 2026-12-08: Nodes state which code backs a grain type (issue #197). `Component::new`
+  takes the SHA-256 digest of the component's bytes. A `GrainKind` made from the
+  component carries the digest, and compiled-in grain types carry none. At every start a
+  node commits, through the leader, `Command::Code` for each grain type it registers, and
+  it skips a type whose digest the control state already lists. So a cluster of
+  compiled-in grains appends nothing, and a node restarted with another component
+  replaces its digest. The admin endpoint lists the digests at `/api/codes`, as
+  multihashes in hex (`1220…`). After it states a digest, a node logs a warning for each
+  live member that runs the grain type with other code. A difference is not refused:
+  a rolling upgrade of a component runs two side by side, as compiled-in builds may
+  (ADR 0008). The cluster does not distribute components or agree on one.

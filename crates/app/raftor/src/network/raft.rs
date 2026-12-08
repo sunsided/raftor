@@ -57,7 +57,9 @@ use raftor_control::ControlConfig;
 use raftor_control::ControlStateMachine;
 use raftor_control::RaftControlNode;
 use raftor_domain::BoxFuture;
+use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::control::CodeDigest;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlView as _;
 use raftor_domain::control::NodeId;
@@ -113,6 +115,11 @@ pub(crate) enum RpcType {
     /// A node of an older build refuses the code, so the joining node never becomes a
     /// full member by mistake.
     JoinEphemeral,
+    /// Ask the node to commit the code digest of another one's grain type (membership,
+    /// issue #197; members only, each for itself). A node of an older build refuses the
+    /// code, and the asking node retries in the background until a leader of a newer build
+    /// takes it; nothing else waits for the digest.
+    Code,
 }
 
 impl RpcType {
@@ -131,6 +138,7 @@ impl RpcType {
             Self::Renew => 10,
             Self::Replica => 11,
             Self::JoinEphemeral => 12,
+            Self::Code => 13,
         }
     }
 
@@ -149,6 +157,7 @@ impl RpcType {
             10 => Some(Self::Renew),
             11 => Some(Self::Replica),
             12 => Some(Self::JoinEphemeral),
+            13 => Some(Self::Code),
             _ => None,
         }
     }
@@ -436,6 +445,9 @@ pub(crate) type ReplicaAnswer = Result<GroupReply, String>;
 /// The payload of [`RpcType::Serve`]: the node, an interface and the versions it accepts.
 pub(crate) type ServePayload = (u64, InterfaceId, Versions);
 
+/// The payload of [`RpcType::Code`]: the node, a grain type and the digest of its code.
+pub(crate) type CodePayload = (u64, GrainTypeId, Option<CodeDigest>);
+
 /// Who is on the other end of a connection for cluster traffic, as its handshake said.
 #[derive(Clone, Debug)]
 pub(crate) struct ClusterPeer {
@@ -489,6 +501,7 @@ where
             | RpcType::JoinEphemeral
             | RpcType::Drain
             | RpcType::Serve
+            | RpcType::Code
             | RpcType::Renew => {
                 speaks_for_itself(&control, &peer, kind, payload)?;
                 answer_membership(&*control, kind, payload).await?
@@ -627,6 +640,10 @@ fn speaks_for_itself<C: ControlConfig>(
             let (node, _): (u64, u64) = postcard::from_bytes(payload).map_err(invalid_data)?;
             (NodeId(node), None)
         }
+        RpcType::Code => {
+            let (node, _, _): CodePayload = postcard::from_bytes(payload).map_err(invalid_data)?;
+            (NodeId(node), None)
+        }
         _ => return Ok(()),
     };
 
@@ -683,6 +700,7 @@ where
         | RpcType::GrainAddress
         | RpcType::Load
         | RpcType::Serve
+        | RpcType::Code
         | RpcType::Renew
         | RpcType::Replica => {
             return Err(io::Error::new(
@@ -717,6 +735,11 @@ async fn answer_membership(
             let (node, interface, versions): ServePayload =
                 postcard::from_bytes(payload).map_err(invalid_data)?;
             postcard::to_allocvec(&control.serve(NodeId(node), interface, versions).await?)
+        }
+        RpcType::Code => {
+            let (node, grain_type, digest): CodePayload =
+                postcard::from_bytes(payload).map_err(invalid_data)?;
+            postcard::to_allocvec(&control.code(NodeId(node), grain_type, digest).await?)
         }
         RpcType::Renew => {
             let (node, incarnation): (u64, u64) =

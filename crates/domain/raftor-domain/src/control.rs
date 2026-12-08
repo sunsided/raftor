@@ -32,6 +32,7 @@ use serde::Serialize;
 use crate::BoxFuture;
 use crate::Epoch;
 use crate::GrainId;
+use crate::GrainTypeId;
 use crate::InterfaceId;
 use crate::Uuid;
 pub use crate::control::command::Command;
@@ -107,6 +108,34 @@ impl Versions {
     }
 }
 
+/// The digest of the code that backs a grain type on a node, such as a WebAssembly
+/// component's bytes (issue #197). Its text form is a multihash in hex: the algorithm's
+/// code and the digest's length, then the digest, so another algorithm needs no format
+/// change. A new algorithm is a new variant, appended last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CodeDigest {
+    /// SHA2-256, multihash code `0x12`.
+    Sha256([u8; 32]),
+}
+
+impl CodeDigest {
+    /// The multihash bytes: the algorithm's code, the digest's length, the digest.
+    #[must_use]
+    pub fn multihash(&self) -> Vec<u8> {
+        match self {
+            Self::Sha256(digest) => [&[0x12, 0x20][..], digest].concat(),
+        }
+    }
+}
+
+impl std::fmt::Display for CodeDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.multihash()
+            .iter()
+            .try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
 /// The identity of a node, generated on its first start and kept in its data directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
@@ -173,9 +202,13 @@ pub struct ControlState {
     /// Last but one, so that a snapshot without it and [`ControlState::ephemeral`] decodes
     /// with two empty collections appended.
     assigned: BTreeMap<u64, (Epoch, Epoch)>,
-    /// The ephemeral members ([`Command::JoinEphemeral`]). Last, so that a snapshot without
-    /// it decodes with an empty set appended.
+    /// The ephemeral members ([`Command::JoinEphemeral`]). Last but one, so that a snapshot
+    /// without it and [`ControlState::codes`] decodes with two empty collections appended.
     ephemeral: BTreeSet<NodeId>,
+    /// The digest of the code each member stated for its grain types ([`Command::Code`]);
+    /// a grain type without one is not listed. Last, so that a snapshot without it decodes
+    /// with an empty map appended.
+    codes: BTreeMap<NodeId, BTreeMap<GrainTypeId, CodeDigest>>,
 }
 
 impl ControlState {
@@ -230,6 +263,11 @@ impl ControlState {
             } => self.serve(node, interface, versions),
             Command::Renew { node, incarnation } => self.renew(epoch, node, incarnation),
             Command::Replicate { shard, replicas } => self.replicate(shard, replicas),
+            Command::Code {
+                node,
+                grain_type,
+                digest,
+            } => self.record_code(node, grain_type, digest),
         }
     }
 
@@ -360,6 +398,38 @@ impl ControlState {
         self.serves.get(&node)?.get(&interface).copied()
     }
 
+    /// Every digest the members stated, by node and grain type ([`Command::Code`]).
+    pub fn codes(&self) -> impl Iterator<Item = (NodeId, GrainTypeId, CodeDigest)> + '_ {
+        self.codes.iter().flat_map(|(&node, codes)| {
+            codes
+                .iter()
+                .map(move |(&grain_type, &digest)| (node, grain_type, digest))
+        })
+    }
+
+    /// The digest of the code that backs `grain_type` on `node`; `None` when it stated none,
+    /// as a node does for a compiled-in grain type (issue #197).
+    #[must_use]
+    pub fn code(&self, node: NodeId, grain_type: GrainTypeId) -> Option<CodeDigest> {
+        self.codes.get(&node)?.get(&grain_type).copied()
+    }
+
+    /// Every member that still serves and runs `grain_type` with code other than
+    /// `digest`, with its own digest. The members should run the same code, but the
+    /// control state only reports a difference and does not refuse it: a rolling upgrade
+    /// of a component runs two side by side (issue #197).
+    pub fn other_codes(
+        &self,
+        grain_type: GrainTypeId,
+        digest: CodeDigest,
+    ) -> impl Iterator<Item = (NodeId, CodeDigest)> + '_ {
+        self.codes.iter().filter_map(move |(&node, codes)| {
+            let theirs = *codes.get(&grain_type)?;
+            let serving = self.status(node).is_some_and(Status::is_alive);
+            (serving && theirs != digest).then_some((node, theirs))
+        })
+    }
+
     /// Whether shards may move from `from` to `to` without leaving callers behind: for
     /// every interface `from` stated, `to` stated one and accepts every version `from`
     /// accepts. So during a rolling upgrade shards flow toward the new build, which still
@@ -433,6 +503,7 @@ impl ControlState {
 
         self.members.remove(&node);
         self.serves.remove(&node);
+        self.codes.remove(&node);
         self.incarnations.remove(&node);
         self.ephemeral.remove(&node);
 
@@ -470,6 +541,26 @@ impl ControlState {
             .entry(node)
             .or_default()
             .insert(interface, versions);
+
+        Ok(())
+    }
+
+    /// Record the digest of the code that backs `grain_type` on `node`, or forget it.
+    fn record_code(
+        &mut self,
+        node: NodeId,
+        grain_type: GrainTypeId,
+        digest: Option<CodeDigest>,
+    ) -> Result<(), Rejection> {
+        self.require_member(node)?;
+        let codes = self.codes.entry(node).or_default();
+        match digest {
+            Some(digest) => codes.insert(grain_type, digest),
+            None => codes.remove(&grain_type),
+        };
+        if codes.is_empty() {
+            self.codes.remove(&node);
+        }
 
         Ok(())
     }

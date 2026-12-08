@@ -6,8 +6,10 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::GrainTypeId;
 use crate::InterfaceId;
 use crate::Uuid;
+use crate::control::CodeDigest;
 use crate::control::NodeId;
 use crate::control::Settings;
 use crate::control::Versions;
@@ -118,6 +120,18 @@ pub enum Command {
         /// The joining node.
         node: NodeId,
     },
+    /// Record that the code backing `grain_type` on `node` has `digest`, or with `None`
+    /// that it has none to state, as a compiled-in grain type (issue #197). It replaces
+    /// what the node stated before, as a node restarted with another component does.
+    /// Appended last: an older build cannot decode it (ADR 0008).
+    Code {
+        /// The node.
+        node: NodeId,
+        /// The grain type.
+        grain_type: GrainTypeId,
+        /// The digest of its code.
+        digest: Option<CodeDigest>,
+    },
 }
 
 impl fmt::Display for Command {
@@ -151,6 +165,22 @@ impl fmt::Display for Command {
                 node.0, interface.0, versions.min, versions.max
             ),
             Self::Renew { node, .. } => write!(f, "renew the shards of node {}", node.0),
+            Self::Code {
+                node,
+                grain_type,
+                digest: Some(digest),
+            } => write!(
+                f,
+                "node {} runs grain type {} as {digest}",
+                node.0, grain_type.0
+            ),
+            Self::Code {
+                node, grain_type, ..
+            } => write!(
+                f,
+                "node {} states no code for grain type {}",
+                node.0, grain_type.0
+            ),
             Self::Replicate { shard, replicas } => {
                 let nodes: Vec<u64> = replicas.iter().map(|node| node.0).collect();
                 write!(f, "replicate shard {shard:#018x} on nodes {nodes:?}")

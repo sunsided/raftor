@@ -126,6 +126,7 @@ pub use raftor_domain::InterfaceId;
 pub use raftor_domain::MethodId;
 pub use raftor_domain::StorageError;
 pub use raftor_domain::Uuid;
+pub use raftor_domain::control::CodeDigest;
 pub use raftor_domain::control::ControlView;
 pub use raftor_domain::control::NodeId;
 pub use raftor_domain::control::Versions;
@@ -299,9 +300,13 @@ impl Node {
         outbound.migrate(call, to, &runtime).await
     }
 
-    /// The interfaces of the grain types registered here, with the versions each accepts.
-    pub(crate) fn interfaces(&self) -> std::collections::BTreeMap<InterfaceId, Versions> {
-        self.host.interfaces()
+    /// What this node states about itself at every start: the interfaces of the grain types
+    /// registered here with the versions each accepts, and the digest of each one's code.
+    pub(crate) fn statement(&self) -> raftor_membership::Statement {
+        raftor_membership::Statement {
+            serves: self.host.interfaces(),
+            codes: self.host.codes(),
+        }
     }
 
     /// The node's activations, without keeping them alive: for the admin endpoint, which

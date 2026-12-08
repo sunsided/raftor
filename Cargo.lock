@@ -2556,6 +2556,7 @@ dependencies = [
  "raftor-telemetry",
  "raftor-transport",
  "rcgen",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

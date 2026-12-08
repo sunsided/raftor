@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::control::CodeDigest;
 use raftor_domain::control::Versions;
 use raftor_domain::remote::Placement;
 
@@ -27,6 +28,9 @@ pub struct GrainKind<G> {
     placement: Placement,
     /// Builds the grain of a new activation, and again when its rehydrate hook panicked.
     make: Arc<dyn Fn() -> G + Send + Sync>,
+    /// The digest of the code behind it, such as a WebAssembly component's; `None` for a
+    /// compiled-in grain type, whose code the build pins (issue #197).
+    code: Option<CodeDigest>,
 }
 
 impl<G: Grain> GrainKind<G> {
@@ -56,7 +60,21 @@ impl<G: Grain> GrainKind<G> {
             versions,
             placement: Placement::Owner,
             make: Arc::new(make),
+            code: None,
         }
+    }
+
+    /// This grain type, backed by code with `digest`.
+    #[must_use]
+    pub fn code(mut self, digest: CodeDigest) -> Self {
+        self.code = Some(digest);
+        self
+    }
+
+    /// The digest of the code behind it; `None` for a compiled-in grain type.
+    #[must_use]
+    pub fn code_digest(&self) -> Option<CodeDigest> {
+        self.code
     }
 
     /// This grain type, with its activations placed by `placement`.

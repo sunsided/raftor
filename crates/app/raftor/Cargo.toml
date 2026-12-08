@@ -42,6 +42,7 @@ form_urlencoded = { version = "1.2.3", optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "limits"], optional = true }
 wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "async"], optional = true }
 wasmtime-wasi = { version = "51.0.1", default-features = false, optional = true }
+ring = { version = "0.17.14", default-features = false, optional = true }
 
 [features]
 default = ["otlp"]
@@ -54,7 +55,7 @@ quic = ["raftor-rt/quic"]
 # SQL over the admin endpoint's tables, `/api/sql` (issue #126), on an in-memory SQLite.
 sql = ["dep:rusqlite", "dep:form_urlencoded"]
 # Grains compiled to WebAssembly components (issue #132, ADR 0017).
-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:ring"]
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -92,6 +92,7 @@ async fn metrics_carry_the_grain_type_only() {
         "raftor.deadlocks",
         "raftor.poisonings",
         "raftor.turn.duration",
+        "raftor.turn.queue_wait",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 

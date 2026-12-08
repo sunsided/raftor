@@ -24,8 +24,10 @@ use openraft::network::v2::RaftNetworkV2 as _;
 use openraft::raft::VoteRequest;
 use raftor::__private::Grain as _;
 use raftor::CallError;
+use raftor::CodeDigest;
 use raftor::ControlView;
 use raftor::GrainId;
+use raftor::GrainTypeId;
 use raftor::InterfaceId;
 use raftor::Listener;
 use raftor::Node;
@@ -360,12 +362,15 @@ async fn calls_route_by_interface_version() {
     let [first, second, third] = &members;
     let interface = InterfaceId(0x1001);
     for (id, (member, max)) in (1..).zip(members.iter().zip([1, 2, 2])) {
-        let serves = BTreeMap::from([(interface, Versions { min: 1, max })]);
+        let statement = raftor_membership::Statement {
+            serves: BTreeMap::from([(interface, Versions { min: 1, max })]),
+            codes: BTreeMap::new(),
+        };
         let runtime = TokioRuntime::new();
         raftor_membership::announce(
             NodeId(id),
             id,
-            &serves,
+            &statement,
             &member.network,
             &*member.control,
             &runtime,
@@ -410,6 +415,48 @@ async fn calls_route_by_interface_version() {
     let v2: AccountV2Ref = third.node.get(9);
     assert_eq!(v2.deposit(2).await, Ok(7), "a version-2 caller");
     assert_eq!(second.node.activation_count(), 1);
+}
+
+/// A follower states the digest of a grain type's code through the leader (issue #197).
+/// Restarted with another component under the same versions, it replaces the digest, and
+/// restarted with a compiled-in grain type, it clears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_state_their_code() {
+    let (_files, security) = tls();
+    let members = form([
+        start(1, &security).await,
+        start(2, &security).await,
+        start(3, &security).await,
+    ])
+    .await;
+    let grain_type = GrainTypeId(7);
+    let third = &members[2];
+    for digest in [
+        Some(CodeDigest::Sha256([1; 32])),
+        Some(CodeDigest::Sha256([2; 32])),
+        None,
+    ] {
+        let statement = raftor_membership::Statement {
+            serves: BTreeMap::new(),
+            codes: BTreeMap::from([(grain_type, digest)]),
+        };
+        let runtime = TokioRuntime::new();
+        raftor_membership::announce(
+            NodeId(3),
+            3,
+            &statement,
+            &third.network,
+            &*third.control,
+            &runtime,
+        )
+        .await;
+        eventually("every member sees node 3's code", || {
+            members
+                .iter()
+                .all(|m| m.control.current().code(NodeId(3), grain_type) == digest)
+        })
+        .await;
+    }
 }
 
 /// The id of grain `key` of type `G`.
