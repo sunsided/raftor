@@ -192,3 +192,73 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   off a host once it turns leaving; that would need grants to outlive the host's active
   status, which the wait rule and the placement model rest on, and a leaving ephemeral
   member is removed as soon as it holds no shard.
+- 2026-12-08: Bounded release floors (issue #141). Proposed, not yet built. When built, it
+  replaces the per-grain floor of the 2026-12-07 amendments.
+  - **Problem.** A host keeps one floor per grain it gave up until the shard's assignment
+    Epoch changes. A shard can keep its Epoch for a long time, so the floors grow with
+    every grain that goes idle or moves away. A floor cannot expire by time, because a late
+    granted request has no time bound.
+  - **Watermark.** A host keeps one watermark per assignment Epoch: the highest generation
+    it released or forgot under that Epoch. It accepts a granted request only if it holds
+    the grant of that exact generation, or if the generation is above the watermark. A
+    forget that finds the grain active again restores the grant but never lowers the
+    watermark. At every table change the host drops each watermark whose Epoch is no
+    longer the current assignment Epoch of a shard in its table, as `note` drops floors
+    today. An Epoch that a shard left never comes back, so old Epochs do not pile up.
+  - **One counter per watermark.** An Epoch is the log index of the command that set it,
+    and each command assigns its shards to one owner. So an assignment Epoch names one
+    owner and one run of its generation counter, since a restart renews under a new Epoch.
+    The counter belongs to the node, not to a shard: every shard the node owns draws from
+    it. A split keeps the owner and gives the halves the parent's assignment Epoch, so
+    the halves share one watermark, and their generations still come from one counter,
+    which only grows.
+  - **Counter above the watermark.** The owner's counter is above every generation of its
+    Epochs that any host holds. The owner draws a generation under an Epoch only while it
+    owns the shard under that Epoch in its current run. The counter lives in memory, so a
+    restart loses it, but at every start the node renews its shards under new Epochs. A
+    shard that moves away is not renewed, but every node refuses its grants until its
+    Handoff gives it a new Epoch, so the owner draws no generation under the old Epoch
+    after a restart. A host also refuses a granted request from a table older than the
+    owner's renewal.
+  - **Safety.** A watermark is at least every per-grain floor it replaces, so the host
+    refuses every request that a floor refuses today. The only new acceptance is a request
+    for the grant that the host already holds, which starts no activation. A stale
+    placement never comes back.
+  - **Over-refusal.** The host also refuses a live placement that it never took, if it
+    gave up a younger placement since. For example, the owner places grain A under
+    generation 5 and grain B under generation 6, and B goes idle before the first call to
+    A arrives. A directory entry whose first call never reached its host is refused in
+    the same way. Split halves share a watermark, so a release in one half can refuse a
+    live placement in the other.
+  - **Re-placement.** When a host refuses a granted call, the caller asks the owner again
+    and names the refused generation in the call's generation field. If the directory
+    still places the grain under that generation, the grain is not moving, and the host
+    is active, the owner places the grain anew on the same host under a new generation.
+    Otherwise the owner answers as today. The new generation is above every watermark of
+    the Epoch, because the owner drew all of those generations earlier. The host keeps a
+    running activation, as when a failed move keeps a grain on its source. The owner never
+    moves the grain to another host on a refusal: the caller cannot tell a floor refusal
+    from a stale table, so the activation may still run there.
+  - **Liveness.** A refusal costs one more round trip to the owner. It never loops on one
+    generation, because each re-placement draws a new one. A new generation is refused
+    again only if the host gives up a younger placement within that round trip. A refusal
+    of a granted call does not use up the caller's one stale retry. The caller asks the
+    owner again at most three times per call, and then fails with `Unavailable`. A count
+    bounds the retries, because a one-way message has no deadline.
+  - **Migration.** An Adopt is a granted request too. If the target gave up a younger
+    placement during the move, it refuses the Adopt, and the migration context is lost,
+    as for an Adopt that does not arrive. The next call re-places the grain on the target.
+  - **Bound.** A host keeps at most one watermark per current assignment Epoch of the
+    shards in its table. So the count is at most the shard count, never the grain count,
+    and it does not grow with the Epochs a shard went through.
+  - **Formats.** Call frames, the log and snapshots do not change. Watermarks live in
+    memory, as floors do. The generation field of a call (`Op::Call`) that is not granted
+    was always 0, and now names a refused placement. Generations start at 1, so 0 names
+    none. An owner on an older build ignores the field.
+  - **Rollout.** A host with watermarks needs owners that re-place on a refusal. With an
+    older owner, an over-refused call fails with `Unavailable` at its second stale answer.
+    So the re-placement ships first, and the watermark in a later release.
+  - **Model check.** The placement model (issue #163) gets two grains, the watermark,
+    refusals and re-placements. It must reject a watermark that a forget lowers, a
+    re-placement on another host, and an owner that answers a refusal with the same
+    generation.
