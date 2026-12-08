@@ -15,6 +15,7 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 raftor-codec.workspace = true
 raftor-domain.workspace = true
 raftor-rt.workspace = true
+raftor-telemetry.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true

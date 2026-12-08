@@ -124,14 +124,24 @@ pub(crate) fn current_context() -> Option<W3cContext> {
 
 /// Make `span` a child of the remote span `parent`.
 pub(crate) fn follow(span: &tracing::Span, parent: W3cContext) {
-    let remote = SpanContext::new(
-        TraceId::from_bytes(parent.trace_id),
-        SpanId::from_bytes(parent.span_id),
-        TraceFlags::new(parent.flags),
-        true,
-        TraceState::default(),
-    );
-    if let Err(error) = span.set_parent(Context::new().with_remote_span_context(remote)) {
+    if let Err(error) = span.set_parent(Context::new().with_remote_span_context(remote(parent))) {
         tracing::debug!(%error, "the span did not join the caller's trace");
     }
+}
+
+/// See [`crate::link`].
+pub(crate) fn link(span: &tracing::Span, cause: W3cContext) {
+    span.add_link(remote(cause));
+}
+
+/// The span context that `context` names. The context comes from another task or node,
+/// so the span context is remote.
+fn remote(context: W3cContext) -> SpanContext {
+    SpanContext::new(
+        TraceId::from_bytes(context.trace_id),
+        SpanId::from_bytes(context.span_id),
+        TraceFlags::new(context.flags),
+        true,
+        TraceState::default(),
+    )
 }

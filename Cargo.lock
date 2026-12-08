@@ -2578,6 +2578,7 @@ dependencies = [
  "raftor-codec",
  "raftor-domain",
  "raftor-rt",
+ "raftor-telemetry",
  "shuttle",
  "tokio",
  "tokio-util",
