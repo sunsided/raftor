@@ -9,6 +9,8 @@
 //! | node, TCP | `/<ip4\|ip6\|dns>/<host>/tcp/<port>` | `/dns/node-1/tcp/9000` |
 //! | node, QUIC | `/<ip4\|ip6\|dns>/<host>/udp/<port>/quic-v1` | `/ip4/10.0.0.1/udp/9000/quic-v1` |
 //! | node, Unix socket | `/unix/<escaped path>` | `/unix/%2Frun%2Fraftor.sock` |
+//! | node with a TLS name, TCP | `…/tcp/<port>/tls/sni/<name>` | `/ip4/10.0.0.1/tcp/9000/tls/sni/node-1` |
+//! | node with a TLS name, QUIC | `…/udp/<port>/quic-v1/sni/<name>` | `/ip4/10.0.0.1/udp/9000/quic-v1/sni/node-1` |
 //! | shard | `/raftor-shard/<first hash>` | `/raftor-shard/0x8000000000000000` |
 //! | grain | `/raftor-grain/<type id>/<escaped key>` | `/raftor-grain/1/%22alice%22` |
 //!
@@ -50,7 +52,8 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// The multiaddr of the node at `address`: `host:port`, `[v6]:port`, `unix:<path>` or
-/// `quic:host:port`.
+/// `quic:host:port`, each of the last three optionally with a TLS name, `name@host:port`
+/// (ADR 0009), which becomes `/tls/sni/<name>` (QUIC: `/sni/<name>`).
 ///
 /// # Errors
 ///
@@ -68,6 +71,11 @@ pub fn node(address: &str) -> Result<String, ParseError> {
         Some(socket) => (socket, "udp"),
         None => (address, "tcp"),
     };
+    let (name, socket) = match socket.split_once('@') {
+        Some((name, socket)) if !name.is_empty() => (Some(name), socket),
+        Some(_) => return Err(error("has an empty TLS name")),
+        None => (None, socket),
+    };
     let (host, port) = socket.rsplit_once(':').ok_or(error("has no port"))?;
     let port: u16 = port.parse().map_err(|_| error("has an invalid port"))?;
     let host = host
@@ -80,13 +88,20 @@ pub fn node(address: &str) -> Result<String, ParseError> {
         Err(_) => "dns",
     };
     let quic = if transport == "udp" { "/quic-v1" } else { "" };
+    let sni = match (name, transport) {
+        (Some(name), "udp") => format!("/sni/{name}"),
+        (Some(name), _) => format!("/tls/sni/{name}"),
+        (None, _) => String::new(),
+    };
 
-    Ok(format!("/{family}/{host}/{transport}/{port}{quic}"))
+    Ok(format!("/{family}/{host}/{transport}/{port}{quic}{sni}"))
 }
 
 /// The node address that `multiaddr`, a node's multiaddr as [`node`] writes it, names:
-/// `host:port`, `[v6]:port`, `unix:<path>` or `quic:host:port`. Accepts `dns4` and `dns6`
-/// as `dns`.
+/// `host:port`, `[v6]:port`, `unix:<path>` or `quic:host:port`, with a TLS name
+/// (`name@host:port`) when it ends in `/tls/sni/<name>`, or `/sni/<name>` after
+/// `quic-v1`. Accepts `dns4` and `dns6` as `dns`. A bare `/tls` is refused: TLS is chosen
+/// for the whole cluster, not per address.
 ///
 /// # Errors
 ///
@@ -113,11 +128,22 @@ pub fn parse_node(multiaddr: &str) -> Result<String, ParseError> {
                 .ok_or(error("has no port"))?
                 .parse()
                 .map_err(|_| error("has an invalid port"))?;
-            match (transport, parts.next()) {
-                (Some("tcp"), None) => format!("{host}:{port}"),
-                (Some("udp"), Some("quic-v1")) => format!("{QUIC}{host}:{port}"),
+            let (quic, sni) = match (transport, parts.next()) {
+                (Some("tcp"), None) => (false, None),
+                (Some("tcp"), Some("tls")) => (false, Some(parts.next().unwrap_or_default())),
+                (Some("udp"), Some("quic-v1")) => (true, parts.next()),
                 _ => return Err(error("names no tcp or udp/…/quic-v1 transport")),
-            }
+            };
+            let name = match sni {
+                None => String::new(),
+                Some("sni") => match parts.next() {
+                    Some(name) if !name.is_empty() => format!("{name}@"),
+                    _ => return Err(error("has no TLS name after sni")),
+                },
+                Some(_) => return Err(error("has a tls without sni/<name>")),
+            };
+            let quic = if quic { QUIC } else { "" };
+            format!("{quic}{name}{host}:{port}")
         }
         _ => return Err(error("names no node")),
     };
@@ -222,6 +248,14 @@ mod tests {
             ("quic:node-1:9000", "/dns/node-1/udp/9000/quic-v1"),
             ("unix:/run/raftor.sock", "/unix/%2Frun%2Fraftor.sock"),
             ("unix:/tmp/a b%", "/unix/%2Ftmp%2Fa%20b%25"),
+            (
+                "node-1@10.0.0.1:9000",
+                "/ip4/10.0.0.1/tcp/9000/tls/sni/node-1",
+            ),
+            (
+                "quic:node-1@10.0.0.1:9000",
+                "/ip4/10.0.0.1/udp/9000/quic-v1/sni/node-1",
+            ),
         ] {
             assert_eq!(node(address).unwrap(), multiaddr, "{address}");
             assert_eq!(parse_node(multiaddr).unwrap(), address, "{multiaddr}");
@@ -252,6 +286,11 @@ mod tests {
             "/dns/node-1/tcp/9000/tls",
             "/dns/node-1/tcp/9000/quic-v1",
             "/dns/node-1/udp/9000/quic-v1/tls",
+            "/dns/node-1/tcp/9000/tls/sni",
+            "/dns/node-1/tcp/9000/tls/sni/",
+            "/dns/node-1/tcp/9000/tls/sni/a/b",
+            "/dns/node-1/tcp/9000/sni/a",
+            "/dns/node-1/udp/9000/quic-v1/sni",
             "/unix/%2",
             "/unix/%zz",
             "/raftor-grain/1/42",
@@ -265,6 +304,7 @@ mod tests {
     fn a_node_needs_a_port() {
         assert!(node("node-1").is_err());
         assert!(node("node-1:http").is_err());
+        assert!(node("@node-1:1").is_err(), "an empty TLS name");
     }
 
     /// Shards print with the hex form the logs use.
