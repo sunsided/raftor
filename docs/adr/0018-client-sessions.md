@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Grains push to clients through sessions
