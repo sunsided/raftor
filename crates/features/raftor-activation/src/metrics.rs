@@ -90,9 +90,7 @@ impl Metrics {
         self.turns
             .record(elapsed.as_secs_f64() * 1_000.0, &self.attributes);
     }
-}
 
-impl Metrics {
     /// Record a call that waited `wait` in the mailbox (issue #199).
     pub(crate) fn queued(&self, wait: Duration) {
         self.queue_waits

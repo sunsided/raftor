@@ -101,7 +101,7 @@ impl<G: Grain> Activation<G> {
     /// admitted, is not loaded: it would write under the new owner's Epoch. Its calls, `held`
     /// included, fail with [`CallError::Unavailable`], which callers may retry along the new
     /// route, and the grain gets no quarantine strike.
-    async fn ensure_loaded(&mut self, held: Vec<Envelope<G>>) -> Option<Vec<Envelope<G>>> {
+    async fn ensure_loaded(&mut self, mut held: Vec<Envelope<G>>) -> Option<Vec<Envelope<G>>> {
         if self.body.is_some() {
             return Some(held);
         }
@@ -124,7 +124,19 @@ impl<G: Grain> Activation<G> {
             grain = %self.id,
             grain_type = self.id.type_id.0,
         );
-        match load(&self.arena, &self.id, epoch).instrument(span).await {
+        let started = self.arena.runtime().read();
+        let loaded = load(&self.arena, &self.id, epoch).instrument(span).await;
+        let loading = self
+            .arena
+            .runtime()
+            .read()
+            .saturating_duration_since(started);
+        for envelope in &mut held {
+            if let Envelope::Call { queued, .. } = envelope {
+                *queued = queued.checked_add(loading).unwrap_or(*queued);
+            }
+        }
+        match loaded {
             Ok(mut body) => {
                 body.state.generation = generation;
                 self.arena.activation_succeeded(&self.id);
