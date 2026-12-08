@@ -239,8 +239,8 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     its table. This is bounded by the shard count, not by the grain count.
   - **Formats.** Call frames, the log and snapshots do not change. Watermarks live in
     memory, as floors do. The generation field of a call (`Op::Call`) that is not granted
-    was always 0, and now names a refused placement. Generations start at 1, so 0 names none. An owner
-    on an older build ignores the field.
+    was always 0, and now names a refused placement. Generations start at 1, so 0 names
+    none. An owner on an older build ignores the field.
   - **Rollout.** A host with watermarks needs owners that re-place on a refusal. With an
     older owner, an over-refused call fails with `Unavailable` at its second stale answer.
     So the re-placement ships first, and the watermark in a later release.
