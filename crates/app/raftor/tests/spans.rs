@@ -374,16 +374,36 @@ mod gateway {
         let calling = tracing::info_span!("client", name);
         let deposited = async { account.deposit(1).await }.instrument(calling).await;
         assert_eq!(deposited, Ok(1));
+        drop(client);
         server.stop().await.unwrap();
 
-        exporter.get_finished_spans().unwrap()
+        // Spans end as the tasks that hold them finish, which may trail the reply.
+        for _ in 0..100 {
+            let spans = exporter.get_finished_spans().unwrap();
+            if spans.iter().any(|span| is_client(span, name)) {
+                return spans;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let names: Vec<_> = exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .map(|span| span.name)
+            .collect();
+        panic!("the client's span {name} is not exported among {names:?}");
+    }
+
+    /// Whether `span` is the span of the client call named `name`.
+    fn is_client(span: &SpanData, name: &str) -> bool {
+        span.name == "client" && field(span, "name").as_deref() == Some(name)
     }
 
     /// The span of the client call named `name`.
     fn client_span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
         spans
             .iter()
-            .find(|span| span.name == "client" && field(span, "name").as_deref() == Some(name))
+            .find(|span| is_client(span, name))
             .expect("the client's span is exported")
     }
 
