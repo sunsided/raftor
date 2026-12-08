@@ -1,6 +1,6 @@
 //! Baseline for local grain calls: latency of one call, throughput of many concurrent ones.
 
-#[path = "../examples/account/grain.rs"]
+#[path = "../../../../examples/account/grain.rs"]
 #[expect(
     dead_code,
     reason = "the benchmark uses only some of the example's methods"

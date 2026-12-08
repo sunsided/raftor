@@ -2534,7 +2534,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lobbyism-server",
  "openraft",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2596,14 +2595,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "raftor-bin"
-version = "0.1.0"
-dependencies = [
- "raftor-telemetry",
- "tracing",
-]
-
-[[package]]
 name = "raftor-codec"
 version = "0.1.0"
 dependencies = [
@@ -2634,6 +2625,18 @@ dependencies = [
  "stateright",
  "uuid",
  "xxhash-rust",
+]
+
+[[package]]
+name = "raftor-examples"
+version = "0.1.0"
+dependencies = [
+ "lobbyism-server",
+ "raftor",
+ "raftor-telemetry",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

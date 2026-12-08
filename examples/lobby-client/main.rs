@@ -1,7 +1,7 @@
 //! Two players meet in a lobby on `lobby-server`, ready up and start a match, through the
 //! server's gateway.
 //!
-//! Run with `cargo run -p raftor --example lobby-client -- [gateway]` while the server
+//! Run with `cargo run -p raftor-examples --bin lobby-client -- [gateway]` while the server
 //! runs; the gateway defaults to `127.0.0.1:7878`. Prints every message each player sends
 //! and receives, then the tickets of the match.
 

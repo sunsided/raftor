@@ -1,0 +1,43 @@
+[package]
+name = "raftor-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Example grains and servers for Raftor"
+publish = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+# A single-node account grain, called in-process.
+[[bin]]
+name = "account"
+path = "account/main.rs"
+
+# A single-node cluster hosting the lobby grain behind a gateway.
+[[bin]]
+name = "lobby-server"
+path = "lobby-server/main.rs"
+
+# Plays the lobby through the server's gateway.
+[[bin]]
+name = "lobby-client"
+path = "lobby-client/main.rs"
+
+[[test]]
+name = "lobby"
+path = "lobby/test.rs"
+
+[dependencies]
+raftor.workspace = true
+raftor-telemetry.workspace = true
+lobbyism-server.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
+
+[lints]
+workspace = true

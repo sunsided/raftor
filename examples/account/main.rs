@@ -1,6 +1,6 @@
 //! Deposit into and withdraw from an `Account` grain on a single node.
 //!
-//! Run with `cargo run -p raftor --example account`.
+//! Run with `cargo run -p raftor-examples --bin account`.
 
 mod grain;
 

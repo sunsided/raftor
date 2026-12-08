@@ -9,7 +9,7 @@
 //!
 //! Exit codes: 0 after a clean leave, 1 when the node fails, 2 for a bad configuration.
 
-#[path = "../../examples/account/grain.rs"]
+#[path = "../../../../../examples/account/grain.rs"]
 mod grain;
 
 use std::process::ExitCode;

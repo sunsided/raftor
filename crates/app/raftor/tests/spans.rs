@@ -21,7 +21,7 @@ use raftor::NodeBuilder;
 use raftor::SimRuntime;
 use tracing::Instrument as _;
 
-#[path = "../examples/account/grain.rs"]
+#[path = "../../../../examples/account/grain.rs"]
 mod account;
 
 use account::Account;
