@@ -526,6 +526,7 @@ mod tests {
             method: MethodId(1),
             args: Vec::new(),
             timeout: Duration::from_secs(1),
+            trace: None,
         };
         tokio::select! {
             _ = client.exchange(call) => unreachable!("nobody answers"),

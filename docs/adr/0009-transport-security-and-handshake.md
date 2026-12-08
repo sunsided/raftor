@@ -273,3 +273,11 @@ reject mismatches.
     most once. Stopping a gateway closes its client connections. A one-way message
     fails at once on a client, since a gateway answers only calls, and a local grain
     type cannot be registered on a client.
+- 2026-12-08: Gateway protocol 2 carries the client's trace context (issue #198). A call
+  frame has a flags byte before its arguments, and with its trace bit set the client
+  span's W3C trace id, span id and flags follow. Protocol 1 clients and gateways refuse
+  protocol 2 ones at the hello; before 1.0 that is accepted. A client is not a member, so
+  its context is trusted only as far as its connection is: the gateway's `gateway call`
+  span joins the client's trace when mutual TLS checked the client, and only links to it
+  on a plaintext gateway, where anyone could otherwise write into any trace or force
+  export with the sampled flag.
