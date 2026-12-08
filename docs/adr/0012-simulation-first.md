@@ -59,3 +59,9 @@ labelled by Grain Id.
   open until the message's turn ended, and fan-out built one trace without bound. A call's
   caller waits, so a call's turn stays a child of the caller's span. Tests that read
   exported spans run in the `spans` test binary, which installs the subscriber.
+- 2026-12-08: A call's trace shows where its time went (issue #199). Its `turn` span
+  records how long the call waited in the mailbox as `queue_ms`, and the histogram
+  `raftor.turn.queue_wait` collects the same per grain type. Loading an activation runs in
+  an `activate` span under the first call that needed it, so a cold start's storage read
+  is part of that call's trace; a one-way message, timer or reminder that activates a
+  grain still starts a root span. The commit's Output Gate wait is not recorded yet.

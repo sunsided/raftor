@@ -101,7 +101,7 @@ impl<G: Grain> Activation<G> {
     /// admitted, is not loaded: it would write under the new owner's Epoch. Its calls, `held`
     /// included, fail with [`CallError::Unavailable`], which callers may retry along the new
     /// route, and the grain gets no quarantine strike.
-    async fn ensure_loaded(&mut self, held: Vec<Envelope<G>>) -> Option<Vec<Envelope<G>>> {
+    async fn ensure_loaded(&mut self, mut held: Vec<Envelope<G>>) -> Option<Vec<Envelope<G>>> {
         if self.body.is_some() {
             return Some(held);
         }
@@ -112,9 +112,31 @@ impl<G: Grain> Activation<G> {
             return None;
         };
 
-        let span =
-            tracing::debug_span!("activate", grain = %self.id, grain_type = self.id.type_id.0);
-        match load(&self.arena, &self.id, epoch).instrument(span).await {
+        // Under the call that activates the grain, so a cold start's load shows in its trace
+        // (issue #199); a root span for a one-way message, a timer or a reminder.
+        let caller = held.iter().find_map(|envelope| match envelope {
+            Envelope::Call { caller, .. } => Some(caller.clone()),
+            _ => None,
+        });
+        let span = tracing::debug_span!(
+            parent: caller.unwrap_or_else(tracing::Span::none),
+            "activate",
+            grain = %self.id,
+            grain_type = self.id.type_id.0,
+        );
+        let started = self.arena.runtime().read();
+        let loaded = load(&self.arena, &self.id, epoch).instrument(span).await;
+        let loading = self
+            .arena
+            .runtime()
+            .read()
+            .saturating_duration_since(started);
+        for envelope in &mut held {
+            if let Envelope::Call { queued, .. } = envelope {
+                *queued = queued.checked_add(loading).unwrap_or(*queued);
+            }
+        }
+        match loaded {
             Ok(mut body) => {
                 body.state.generation = generation;
                 self.arena.activation_succeeded(&self.id);
@@ -132,7 +154,7 @@ impl<G: Grain> Activation<G> {
 
     /// Run one exclusive turn: the method or timer, then the commit, then the reply.
     async fn exclusive_turn(&mut self, envelope: Envelope<G>) {
-        let span = turn_span::<G>(&self.id, &envelope);
+        let span = turn_span::<G>(&self.arena, &self.id, &envelope);
         let body = Arc::get_mut(self.body.as_mut().expect("loaded before the turn"))
             .expect("no shared turn holds the body during an exclusive turn");
 
@@ -357,7 +379,7 @@ async fn shared_turn<G: Grain>(
     body: &Body<G>,
     envelope: Envelope<G>,
 ) -> bool {
-    let span = turn_span::<G>(&id, &envelope);
+    let span = turn_span::<G>(&arena, &id, &envelope);
     let Envelope::Call {
         request,
         chain,
@@ -476,14 +498,19 @@ async fn overrun(runtime: &RuntimeRef, control: &CallControl, grace: Duration) {
 }
 
 /// The tracing span of one turn. Grain ids appear in spans, never in metric labels.
-fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
+/// A call's turn also records how long it waited in the mailbox, as its `queue_ms` field
+/// and in the arena's metrics (issue #199).
+fn turn_span<G: Grain>(arena: &Arena<G>, id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
     match envelope {
         Envelope::Call {
             request,
             caller,
             cause,
+            queued,
             ..
         } => {
+            let wait = arena.runtime().read().saturating_duration_since(*queued);
+            arena.metrics().queued(wait);
             let span = tracing::debug_span!(
                 parent: caller,
                 "turn",
@@ -491,6 +518,7 @@ fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
                 grain_type = id.type_id.0,
                 method = G::method_id(request).0,
                 kind = ?G::kind(request),
+                queue_ms = wait.as_secs_f64() * 1_000.0,
             );
             if let Some(cause) = *cause {
                 raftor_telemetry::link(&span, cause);

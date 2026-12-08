@@ -30,6 +30,8 @@ pub(crate) struct Metrics {
     deadlocks: Counter<u64>,
     /// How long turns ran, in milliseconds, timers included.
     turns: Histogram<f64>,
+    /// How long calls waited in the mailbox before their turn started, in milliseconds.
+    queue_waits: Histogram<f64>,
 }
 
 impl Metrics {
@@ -53,6 +55,11 @@ impl Metrics {
                 .f64_histogram("raftor.turn.duration")
                 .with_unit("ms")
                 .with_description("How long turns ran, timers included")
+                .build(),
+            queue_waits: meter
+                .f64_histogram("raftor.turn.queue_wait")
+                .with_unit("ms")
+                .with_description("How long calls waited in the mailbox before their turn")
                 .build(),
         }
     }
@@ -82,6 +89,12 @@ impl Metrics {
     pub(crate) fn turn(&self, elapsed: Duration) {
         self.turns
             .record(elapsed.as_secs_f64() * 1_000.0, &self.attributes);
+    }
+
+    /// Record a call that waited `wait` in the mailbox (issue #199).
+    pub(crate) fn queued(&self, wait: Duration) {
+        self.queue_waits
+            .record(wait.as_secs_f64() * 1_000.0, &self.attributes);
     }
 }
 

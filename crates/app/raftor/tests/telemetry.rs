@@ -69,7 +69,14 @@ async fn turns_are_traced() {
         .unwrap()
         .iter()
         .filter(|line| line.starts_with("turn "))
-        .cloned()
+        .map(|line| {
+            // The wait in the mailbox is wall-clock time: only its presence is checked.
+            let (fields, waited) = line
+                .split_once(" queue_ms=")
+                .expect("a turn records its wait");
+            assert!(waited.parse::<f64>().is_ok(), "{line}");
+            fields.to_owned()
+        })
         .collect();
 
     assert_eq!(

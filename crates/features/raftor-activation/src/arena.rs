@@ -73,6 +73,10 @@ pub(crate) enum Envelope<G: Grain> {
         /// For a one-way message, the exported span it was sent in, which its turn links
         /// to instead of joining that trace.
         cause: Option<raftor_telemetry::W3cContext>,
+        /// When the call was queued, to tell its wait in the mailbox from its run. A cold
+        /// start moves it on by the time loading took, so the load shows in the `activate`
+        /// span and not as mailbox wait.
+        queued: Instant,
     },
     /// A timer firing; always an exclusive turn.
     Timer(&'static str),
@@ -317,6 +321,7 @@ impl<G: Grain> Arena<G> {
                 caller,
                 cause,
                 control,
+                queued: now,
             },
         );
 
