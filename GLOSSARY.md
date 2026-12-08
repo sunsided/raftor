@@ -349,8 +349,9 @@ Kind and registered Grain Types.
 **Security Mode** _(planned)_:
 How a node protects its connections: `tls`, `mesh` or `insecure_dev`.
 
-**Gateway** _(planned)_:
-An entry point through which clients outside the cluster call grains.
+**Gateway**:
+An entry point through which clients outside the cluster call grains (issue #125). A node
+serves it on an address of its own, and a `Client` calls through it.
 _Avoid_: Proxy, edge node
 
 **Client Session**:
