@@ -44,9 +44,11 @@ pub struct Client {
 }
 
 impl Client {
-    /// Start configuring a client of the gateways at `gateways` (`host:port`, or
-    /// `name@host:port` for a gateway whose certificate names `name`), protected by
-    /// `security`.
+    /// Start configuring a client of the gateways at `gateways` (`host:port`,
+    /// `name@host:port` for a gateway whose certificate names `name`, or either as a
+    /// multiaddr such as `/dns/gw/tcp/9200/tls/sni/gw`), protected by `security`. A
+    /// gateway serves TCP only: a QUIC, Unix or malformed multiaddr counts as an
+    /// unreachable gateway, and is logged as such.
     #[must_use]
     pub fn builder(gateways: Vec<String>, security: ClientSecurity) -> ClientBuilder {
         ClientBuilder {
@@ -213,6 +215,21 @@ impl Reach {
 
     /// Connect to the gateway at `address`, protect the connection and exchange hellos.
     async fn open(&self, address: &str) -> std::io::Result<raftor_transport::Client<Gateway>> {
+        let parsed;
+        let address = if address.starts_with('/') {
+            parsed = raftor_domain::multiaddr::parse_node(address)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            if parsed.starts_with("quic:") || parsed.starts_with("unix:") {
+                // A gateway serves TCP only.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{address} names no TCP gateway"),
+                ));
+            }
+            parsed.as_str()
+        } else {
+            address
+        };
         let stream = raftor_rt::net::TcpStream::connect(socket_of(address)).await?;
         let mut stream = self.security.connect(stream, host_of(address)).await?;
         offer(&mut stream).await?;
