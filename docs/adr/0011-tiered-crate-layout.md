@@ -65,3 +65,9 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   servers, clients and other grains share, and `examples/lobby-client`, its own package,
   so the client links neither the grain nor `lobbyism-server` (issue #211). Both stay
   outside the tiers, as `examples` does.
+- 2026-12-09: `raftor` has a `server` feature, on by default, which gates `Node`, `Server`
+  and their dependencies: control, routing, membership, balancing, handoff, replica,
+  storage, openraft, fjall and hyper (issue #211). Interface crates and clients build it
+  without, as `lobby-api` and `lobby-client` do; the workspace's `raftor` dependency has
+  default features off, and members that run nodes ask for `server`. CI runs clippy on
+  that build too.

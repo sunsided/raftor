@@ -37,14 +37,13 @@ use raftor_transport::serve_exchange;
 use tokio::sync::Semaphore;
 use tracing::Instrument as _;
 
+use crate::client::SETUP_LIMIT;
+
 /// The most client connections a gateway serves at once.
 pub const MAX_CLIENTS: usize = 256;
 
 /// The most calls in flight on one client connection.
 pub const CLIENT_IN_FLIGHT: usize = 64;
-
-/// How long a client has to finish the TLS handshake and its hello.
-pub const SETUP_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a gateway needs of its node.
 #[derive(Clone)]
