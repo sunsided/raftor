@@ -131,6 +131,10 @@ struct Book {
     /// granted request of that Epoch at or below it is refused, unless this node holds that
     /// exact grant. It never goes down within its Epoch.
     watermarks: HashMap<Epoch, u64>,
+    /// The assignment Epochs of the shards in the table last noted ([`Placements::note`]);
+    /// `None` before. A floor of another Epoch is never set: no request of it is taken any
+    /// more, and an Epoch never comes back.
+    live: Option<HashSet<Epoch>>,
     /// The table version at which this node saw its own renewal; a granted request sent
     /// from an older table may stem from its earlier run and is refused. `None` before.
     renewed_at: Option<u64>,
@@ -522,8 +526,10 @@ impl Placements {
     /// Place `grain` anew on the same host, under a new generation, as its host refused a
     /// call granted under `refused` ([`Response::Stale`]). Node `route.owner` does it only
     /// if its directory still places the grain under `route`'s assignment Epoch and that
-    /// generation on another node, the grain is not moving, and that node is active in
-    /// `state`. The running activation stays there, as for a move to its own source. It
+    /// generation on another node, the grain is not moving, and that node may host it as
+    /// for a new placement ([`may_host`]) and was not seen gone since. Otherwise the owner
+    /// decides as for any call. The running activation stays there, as for a move to its
+    /// own source. It
     /// never places the grain on another node: the refusal may stem from a stale table, so
     /// the activation may still run where it was. Returns the host and the new generation.
     /// `refused` 0 names no placement, as generations start at 1.
@@ -545,8 +551,11 @@ impl Placements {
                     *generation == refused
                         && *epoch == route.assigned
                         && *node != route.owner
-                        && state.status(*node) == Some(Status::Active)
+                        && may_host(state, *node, route.owner)
                 })?;
+        if book.gone.contains_key(&node) {
+            return None;
+        }
         if book.moving.contains(grain) {
             return None;
         }
@@ -670,9 +679,7 @@ impl Placements {
         state: &ControlState,
         book: &Book,
     ) -> NodeId {
-        let may_host = |node: NodeId| {
-            state.status(node) == Some(Status::Active) && state.at_least_as_new(node, local)
-        };
+        let may_host = |node: NodeId| may_host(state, node, local);
 
         match self.of(grain) {
             Placement::PreferLocal if may_host(from) => from,
@@ -709,19 +716,7 @@ impl Placements {
     /// new Epoch voided.
     fn note(&self, state: &ControlState, local: NodeId, now: Instant) {
         let mut book = self.lock();
-        let current = |grain: &GrainId, epoch: Epoch| {
-            state
-                .shard_of(grain)
-                .is_some_and(|shard| state.assigned(shard) == epoch)
-        };
-        book.grants
-            .retain(|grain, (route, _)| current(grain, route.assigned));
-        book.floors
-            .retain(|grain, (epoch, _)| current(grain, *epoch));
-        book.watermarks
-            .retain(|epoch, _| state.shards().any(|shard| state.assigned(shard) == *epoch));
-        book.directory
-            .retain(|grain, (_, epoch, _)| current(grain, *epoch));
+        book.prune(state);
         self.renewed(&mut book, state, local);
 
         for shard in state.shards() {
@@ -798,15 +793,44 @@ impl Placements {
 }
 
 impl Book {
+    /// Drop the grants, floors, watermarks and directory entries of an assignment Epoch
+    /// that no shard in `state` has any more, and note the Epochs that it has.
+    fn prune(&mut self, state: &ControlState) {
+        let current = |grain: &GrainId, epoch: Epoch| {
+            state
+                .shard_of(grain)
+                .is_some_and(|shard| state.assigned(shard) == epoch)
+        };
+        self.grants
+            .retain(|grain, (route, _)| current(grain, route.assigned));
+        self.floors
+            .retain(|grain, (epoch, _)| current(grain, *epoch));
+        self.directory
+            .retain(|grain, (_, epoch, _)| current(grain, *epoch));
+        let live: HashSet<Epoch> = state.shards().map(|shard| state.assigned(shard)).collect();
+        self.watermarks.retain(|epoch, _| live.contains(epoch));
+        self.live = Some(live);
+    }
+
     /// Raise the floor of `grain` to `generation` under assignment Epoch `epoch`; a floor
     /// of another Epoch is replaced. Past `cap` floors, fold them all into watermarks.
-    /// Returns the floor set.
+    /// Returns the floor set. An Epoch the last table change dropped gets no floor: a
+    /// release or forget that read its route before that change would leave one until the
+    /// next change, and a fold would carry it into a watermark. No request of that Epoch
+    /// is taken any more, so the floor would refuse nothing.
     fn raise(&mut self, grain: &GrainId, epoch: Epoch, generation: u64, cap: usize) -> u64 {
         let floor = self
             .floors
             .get(grain)
             .filter(|(floor_epoch, _)| *floor_epoch == epoch)
             .map_or(generation, |(_, floor)| (*floor).max(generation));
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| !live.contains(&epoch))
+        {
+            return floor;
+        }
         self.floors.insert(grain.clone(), (epoch, floor));
         if self.floors.len() > cap {
             self.fold();
@@ -842,6 +866,12 @@ impl Book {
 
         floored || watermarked
     }
+}
+
+/// Whether node `node` may host a grain that node `local` places: it is active in `state`
+/// and at least as new as `local` (issue #123).
+fn may_host(state: &ControlState, node: NodeId, local: NodeId) -> bool {
+    state.status(node) == Some(Status::Active) && state.at_least_as_new(node, local)
 }
 
 /// The node among `local` and the members of `state` that `may_host` that `book`'s
@@ -1556,5 +1586,60 @@ mod tests {
             take(&placements, &renewed, 1, 1),
             "the old Epoch's watermark"
         );
+    }
+
+    /// The owner places a refused grain anew only on a host that may host it as for a new
+    /// placement: active and at least as new as the owner (issue #123). Otherwise the call
+    /// gets the directory's entry as it is.
+    #[test]
+    fn a_refused_grain_is_placed_anew_only_on_a_fit_host() {
+        let serve = |node, min| Command::Serve {
+            node: NodeId(node),
+            interface: raftor_domain::InterfaceId(1),
+            versions: raftor_domain::control::Versions { min, max: 3 },
+        };
+        let fit = cluster(&[serve(1, 2), serve(2, 2)]);
+        let older = cluster(&[serve(1, 2), serve(2, 3)]);
+        let leaving = cluster(&[Command::Drain { node: NodeId(2) }]);
+        let replace = |state: &ControlState| {
+            let placements = placements(Placement::PreferLocal, None);
+            let assigned = route(state).assigned;
+            placements
+                .lock()
+                .directory
+                .insert(grain(), (NodeId(2), assigned, 1));
+            placements.replace(&grain(), route(state), 1, state)
+        };
+
+        assert_eq!(replace(&fit), Some((NodeId(2), 1)), "placed anew");
+        assert_eq!(replace(&older), None, "an older host");
+        assert_eq!(replace(&leaving), None, "a host that leaves");
+    }
+
+    /// A release that read its route before a table change dropped the Epoch sets no
+    /// floor, so a fold carries no watermark of that Epoch, which nothing would prune.
+    #[test]
+    fn a_dropped_epoch_gets_no_floor_and_no_watermark() {
+        let placements = placements(Placement::PreferLocal, None).floors(0);
+        let state = cluster(&[]);
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 1,
+        }]);
+        let now = TokioRuntime::new().read();
+        placements.note(&state, NodeId(2), now);
+        let read_before = route(&state);
+        placements.note(&renewed, NodeId(2), now);
+
+        assert!(placements.release(&grain(), read_before, 3));
+        assert!(placements.lock().floors.is_empty());
+        assert!(
+            placements.lock().watermarks.is_empty(),
+            "no stale watermark"
+        );
+
+        assert!(placements.release(&grain(), route(&renewed), 3));
+        let epoch = route(&renewed).assigned;
+        assert_eq!(placements.lock().watermarks, HashMap::from([(epoch, 3)]));
     }
 }

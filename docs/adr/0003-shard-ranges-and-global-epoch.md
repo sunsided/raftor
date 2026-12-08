@@ -210,7 +210,9 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     restores the grant, and restores the grain's floor only if no fold took it; it never
     lowers a watermark. At every table change the host drops each floor and watermark
     whose Epoch is no longer the current assignment Epoch of a shard in its table, so
-    old Epochs do not pile up.
+    old Epochs do not pile up. A release or forget that read its route before such a
+    change sets no floor for the dropped Epoch, so a fold cannot carry one into a
+    watermark; no request of that Epoch is taken any more.
   - **One counter per watermark.** An Epoch is the log index of the command that set it,
     and each command assigns its shards to one owner. So an assignment Epoch names one
     owner and one run of its generation counter, since a restart renews under a new Epoch.
@@ -239,8 +241,10 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   - **Re-placement.** When a host refuses a granted call, the caller asks the owner again
     and names the refused generation in the call's generation field. If the directory
     still places the grain under that generation, the grain is not moving, and the host
-    is active, the owner places the grain anew on the same host under a new generation
-    (`Placements::replace`). Otherwise the owner answers as before. The new generation is
+    may host it as for a new placement (active, and at least as new as the owner, issue
+    #123) and was not seen gone, the owner places the grain anew on the same host under a
+    new generation (`Placements::replace`). Otherwise the owner answers as before, and a
+    host that stays unfit fails the call once the count below runs out. The new generation is
     above every floor and watermark of the Epoch, because the owner drew all of those
     generations earlier. The host keeps a running activation, as when a move to its own
     source keeps a grain there. The owner never moves the grain to another host on a
