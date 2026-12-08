@@ -1,0 +1,15 @@
+[package]
+name = "lobby-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The interface of the lobby example's grain, shared by its server and clients"
+publish = false
+
+[dependencies]
+raftor.workspace = true
+
+[lints]
+workspace = true

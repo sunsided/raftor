@@ -4,7 +4,10 @@
 #![forbid(unsafe_code)]
 
 mod grain;
+mod interface;
 mod message;
+mod method;
+mod proxy;
 
 use proc_macro::TokenStream;
 
@@ -29,6 +32,19 @@ pub fn grain(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = syn::parse_macro_input!(input as syn::ItemImpl);
 
     grain::expand(args.into(), item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Turn a trait into a grain interface: the request enum and proxy that callers use,
+/// without the grain's implementation, which `#[grain(implements = …)]` provides.
+///
+/// See the `raftor` crate for the full syntax.
+#[proc_macro_attribute]
+pub fn interface(args: TokenStream, input: TokenStream) -> TokenStream {
+    let item = syn::parse_macro_input!(input as syn::ItemTrait);
+
+    interface::expand(args.into(), item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

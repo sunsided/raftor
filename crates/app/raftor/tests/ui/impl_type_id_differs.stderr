@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `type_id` differs from the interface's `grain`
+  --> tests/ui/impl_type_id_differs.rs:14:1
+   |
+14 | #[raftor::grain(implements = Counter, type_id = 91)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

@@ -158,6 +158,7 @@ impl Grain for Counter {
 
     type State = CountState;
     type Request = Request;
+    type Ref = CounterRef;
 
     fn kind(request: &Request) -> TurnKind {
         match request {
@@ -213,12 +214,16 @@ impl Grain for Counter {
 }
 
 /// The proxy `#[raftor::grain]` would generate.
-struct CounterRef(GrainRef<Counter>);
+struct CounterRef(GrainRef<CounterRef>);
 
 impl Reference for CounterRef {
-    type Grain = Counter;
+    const GRAIN_TYPE: GrainTypeId = Counter::TYPE_ID;
+    const INTERFACE_ID: InterfaceId = Counter::INTERFACE_ID;
+    const VERSION: u16 = Counter::VERSION;
 
-    fn from_ref(inner: GrainRef<Counter>) -> Self {
+    type Request = Request;
+
+    fn from_ref(inner: GrainRef<Self>) -> Self {
         Self(inner)
     }
 }

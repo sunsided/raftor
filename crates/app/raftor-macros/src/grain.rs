@@ -2,15 +2,13 @@
 //!
 //! Generates, next to the unchanged `impl` block:
 //!
-//! - `<Name>Request`, one variant per `#[method]`, holding the arguments and reply channel;
-//! - `<Name>Ref`, the proxy, with one method per `#[method]` returning
-//!   `impl Future<Output = Result<T, CallError<E>>> + Send`;
+//! - unless the block `implements` an `#[interface]` trait, the interface it declares
+//!   itself: `<Name>Request` and `<Name>Ref` ([`crate::proxy`]);
 //! - the `Grain` implementation that dispatches requests, timers, reminders and the
-//!   activation hook.
+//!   activation hook. For an implementation, matching the interface's requests checks that
+//!   each method exists, with the interface's argument and reply types.
 
 mod args;
-mod method;
-mod wire;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -21,29 +19,74 @@ use syn::ItemImpl;
 use syn::spanned::Spanned;
 
 use crate::grain::args::Args;
-use crate::grain::method::Delivery;
-use crate::grain::method::Hook;
-use crate::grain::method::Method;
+use crate::grain::args::Declares;
+use crate::method::Delivery;
+use crate::method::Hook;
+use crate::method::Method;
+use crate::method::Source;
+use crate::proxy::Proxy;
+
+/// The request enum and proxy that are the grain's requests and references.
+struct Paths {
+    /// `<Name>Request`.
+    request: syn::Path,
+    /// `<Name>Ref`.
+    proxy: syn::Path,
+}
 
 /// Expand `#[grain(args)]` on `item`.
 pub(crate) fn expand(args: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStream> {
     let args = Args::parse(args)?;
     check_impl(&item)?;
     let name = grain_name(&item)?;
-    let (methods, hooks) = collect(&mut item)?;
 
-    let request = format_ident!("{name}Request");
-    let proxy = format_ident!("{name}Ref");
-    let request_enum = request_enum(&request, &methods);
-    let proxy_type = proxy_type(&name, &proxy, &request, &methods);
-    let grain_impl = grain_impl(&name, &request, &args, &methods, &hooks);
+    let generated = match &args.declares {
+        Declares::Own(ids) => {
+            let (mut methods, hooks) = collect(&mut item, Source::Grain)?;
+            link_docs(&name, &mut methods);
+            let (request, proxy) = (format_ident!("{name}Request"), format_ident!("{name}Ref"));
+            let doc = format!("A Grain Reference to a [`{name}`] grain.");
+            let interface = Proxy {
+                vis: &syn::parse_quote!(pub),
+                request: request.clone(),
+                reference: proxy.clone(),
+                docs: quote!(#[doc = #doc]),
+                ids: ids.clone(),
+                methods: &methods,
+            }
+            .expand();
+            let paths = Paths {
+                request: request.into(),
+                proxy: proxy.into(),
+            };
+            let grain_impl = grain_impl(&name, &paths, &args, &methods, &hooks);
+            quote!(#interface #grain_impl)
+        }
+        Declares::Implements(path) => {
+            let (methods, hooks) = collect(&mut item, Source::Implementation)?;
+            let paths = Paths {
+                request: suffixed(path, "Request"),
+                proxy: suffixed(path, "Ref"),
+            };
+            grain_impl(&name, &paths, &args, &methods, &hooks)
+        }
+    };
 
     Ok(quote! {
         #item
-        #request_enum
-        #proxy_type
-        #grain_impl
+        #generated
     })
+}
+
+/// `path` with `suffix` appended to its last segment: `api::Account` becomes
+/// `api::AccountRef`.
+fn suffixed(path: &syn::Path, suffix: &str) -> syn::Path {
+    let mut path = path.clone();
+    if let Some(last) = path.segments.last_mut() {
+        last.ident = format_ident!("{}{suffix}", last.ident);
+    }
+
+    path
 }
 
 /// Reject `impl` blocks the macro cannot turn into a grain.
@@ -92,14 +135,14 @@ struct Hooks {
 }
 
 /// Take the `#[method]` and hook functions out of `item`'s attributes.
-fn collect(item: &mut ItemImpl) -> syn::Result<(Vec<Method>, Hooks)> {
+fn collect(item: &mut ItemImpl, source: Source) -> syn::Result<(Vec<Method>, Hooks)> {
     let (mut methods, mut hooks) = (Vec::new(), Hooks::default());
     for impl_item in &mut item.items {
         let ImplItem::Fn(function) = impl_item else {
             continue;
         };
-        if let Some(method) = Method::take(function)? {
-            if methods.iter().any(|m: &Method| m.id == method.id) {
+        if let Some(method) = Method::take(function, source)? {
+            if source == Source::Grain && methods.iter().any(|m: &Method| m.id == method.id) {
                 return Err(syn::Error::new(function.sig.span(), "method id used twice"));
             }
             methods.push(method);
@@ -131,175 +174,116 @@ fn set_once(slot: &mut Option<Hook>, hook: Hook, span: Span, kind: &str) -> syn:
     Ok(())
 }
 
-/// `pub enum <Name>Request { Method { args…, __reply: Replier<T, E> }, … }`.
-fn request_enum(request: &syn::Ident, methods: &[Method]) -> TokenStream {
-    let variants = methods.iter().map(|method| {
-        let (variant, names, types) = (&method.variant, &method.arg_names, &method.arg_types);
-        let (ok, err) = (&method.ok, &method.err);
-        quote! {
-            #variant { #( #names: #types, )* __reply: ::raftor::__private::Replier<#ok, #err> }
-        }
-    });
-    let doc = format!(
-        "A call to one of the methods of a [`{}`] grain.",
-        proxy_target(request)
-    );
-
-    quote! {
-        #[doc = #doc]
-        // `allow`, not `expect`: whether the lint fires depends on the user's crate, and an
-        // unfulfilled expectation in generated code would warn there.
-        #[allow(dead_code, reason = "variants are built only by the proxy the user calls")]
-        pub enum #request {
-            #( #[doc(hidden)] #variants, )*
-        }
-    }
-}
-
-/// The grain name a `…Request` or `…Ref` identifier was built from.
-fn proxy_target(ident: &syn::Ident) -> String {
-    let text = ident.to_string();
-
-    text.trim_end_matches("Request")
-        .trim_end_matches("Ref")
-        .to_owned()
-}
-
-/// `pub struct <Name>Ref`, its `Reference` implementation and its methods.
-fn proxy_type(
-    name: &syn::Ident,
-    proxy: &syn::Ident,
-    request: &syn::Ident,
-    methods: &[Method],
-) -> TokenStream {
-    let private = quote!(::raftor::__private);
-    let calls = methods.iter().map(|method| {
-        let (fn_name, variant) = (&method.name, &method.variant);
-        let (names, types) = (&method.arg_names, &method.arg_types);
-        let (ok, err) = (&method.ok, &method.err);
-        if method.delivery == Delivery::OneWay {
-            let doc = format!(
+/// The doc attributes of the proxy methods an impl block that declares its own interface
+/// gets: links to the grain's methods.
+fn link_docs(name: &syn::Ident, methods: &mut [Method]) {
+    for method in methods {
+        let fn_name = &method.name;
+        let doc = if method.delivery == Delivery::OneWay {
+            format!(
                 "Send [`{name}::{fn_name}`] to the grain without waiting for it to run. Sent \
                  from an exclusive turn, it leaves at that turn's commit point."
-            );
-            return quote! {
-                #[doc = #doc]
-                pub fn #fn_name(&self, #( #names: #types ),*)
-                    -> ::core::result::Result<(), #private::CallError>
-                {
-                    self.0.tell(move |__reply| #request::#variant { #( #names, )* __reply })
-                }
-            };
-        }
-
-        let doc = format!("Call [`{name}::{fn_name}`] on the grain.");
-        quote! {
-            #[doc = #doc]
-            pub fn #fn_name(&self, #( #names: #types ),*)
-                -> impl ::core::future::Future<
-                    Output = ::core::result::Result<#ok, #private::CallError<#err>>,
-                > + ::core::marker::Send + 'static
-            {
-                self.0.invoke(move |__reply| #request::#variant { #( #names, )* __reply })
-            }
-        }
-    });
-    let doc = format!("A Grain Reference to a [`{name}`] grain.");
-
-    quote! {
-        #[doc = #doc]
-        #[derive(Clone)]
-        pub struct #proxy(#private::GrainRef<#name>);
-
-        impl #private::Reference for #proxy {
-            type Grain = #name;
-
-            fn from_ref(inner: #private::GrainRef<#name>) -> Self {
-                Self(inner)
-            }
-        }
-
-        #[allow(dead_code, reason = "a grain may not call every method of its proxy")]
-        impl #proxy {
-            /// The grain this reference addresses.
-            pub fn id(&self) -> &#private::GrainId {
-                self.0.id()
-            }
-
-            #( #calls )*
-        }
+            )
+        } else {
+            format!("Call [`{name}::{fn_name}`] on the grain.")
+        };
+        method.docs = vec![syn::parse_quote!(#[doc = #doc])];
     }
 }
 
-/// `impl Grain for <Name>`.
+/// `impl Grain for <Name>`, and the checks of an implementation against its interface.
 fn grain_impl(
     name: &syn::Ident,
-    request: &syn::Ident,
+    paths: &Paths,
     args: &Args,
     methods: &[Method],
     hooks: &Hooks,
 ) -> TokenStream {
     let private = quote!(::raftor::__private);
     let Args {
-        type_id,
-        interface,
-        version,
         min_version,
         state,
         parallel,
         unconfirmed,
-        local,
         placement,
         immovable,
+        ..
     } = args;
+    let Paths { request, proxy } = paths;
     let variants: Vec<_> = methods.iter().map(|m| &m.variant).collect();
     let kinds = methods.iter().map(Method::kind_tokens);
-    let ids = methods.iter().map(|m| m.id);
     let dispatch = dispatch_fns(request, methods);
     let hooks = hook_fns(hooks);
-    let wire = (!local).then(|| wire::wire_fns(request, methods));
+    let reference = quote!(<#proxy as #private::Reference>);
+    let min_version = min_version.map_or_else(|| quote!(Self::VERSION), |min| quote!(#min));
+    let checks = checks(&reference, args);
 
     quote! {
         impl #private::Grain for #name {
-            const TYPE_ID: #private::GrainTypeId = #private::GrainTypeId(#type_id);
-            const INTERFACE_ID: #private::InterfaceId = #private::InterfaceId(#interface);
-            const VERSION: u16 = #version;
+            const TYPE_ID: #private::GrainTypeId = #reference::GRAIN_TYPE;
+            const INTERFACE_ID: #private::InterfaceId = #reference::INTERFACE_ID;
+            const VERSION: u16 = #reference::VERSION;
             const MIN_VERSION: u16 = #min_version;
             const PARALLEL: bool = #parallel;
             const UNCONFIRMED: bool = #unconfirmed;
             const PLACEMENT: #private::Placement = #private::Placement::#placement;
             const IMMOVABLE: bool = #immovable;
-            const LOCAL: bool = #local;
+            const LOCAL: bool = #reference::LOCAL;
 
             type State = #state;
             type Request = #request;
+            type Ref = #proxy;
 
             fn kind(request: &Self::Request) -> #private::TurnKind {
                 match *request {
-                    #( #request::#variants { .. } => #kinds, )*
-                }
-            }
-
-            fn method_id(request: &Self::Request) -> #private::MethodId {
-                match *request {
-                    #( #request::#variants { .. } => #private::MethodId(#ids), )*
-                }
-            }
-
-            fn fail(request: Self::Request, error: #private::CallError) {
-                match request {
-                    #( #request::#variants { __reply, .. } => {
-                        // The caller may have stopped waiting; then nobody needs the error.
-                        __reply.send(::core::result::Result::Err(error.widen())).ok();
-                    } )*
+                    #( #request::#variants(..) => #kinds, )*
                 }
             }
 
             #dispatch
 
             #hooks
-            #wire
         }
+
+        #checks
+    }
+}
+
+/// Compile-time checks of what an implementation states against its interface: its
+/// `type_id`, `min_version`, and the placement of a grain behind a `local` interface. A
+/// grain that declares its own interface was checked while parsing.
+fn checks(reference: &TokenStream, args: &Args) -> TokenStream {
+    let Declares::Implements(_) = args.declares else {
+        return TokenStream::new();
+    };
+    let type_id = args.type_id.map(|type_id| {
+        quote! {
+            ::core::assert!(
+                #reference::GRAIN_TYPE.0 == #type_id,
+                "`type_id` differs from the interface's `grain`"
+            );
+        }
+    });
+    let min_version = args.min_version.map(|min| {
+        quote! {
+            ::core::assert!(
+                #min <= #reference::VERSION,
+                "`min_version` must not be above the interface's `version`"
+            );
+        }
+    });
+    let placed = args.placed;
+
+    quote! {
+        const _: () = {
+            #type_id
+            #min_version
+            ::core::assert!(
+                !(#reference::LOCAL && #placed),
+                "a grain behind a `local` interface cannot be `prefer_local` or \
+                 `least_loaded`: placing it elsewhere needs its calls encoded"
+            );
+        };
     }
 }
 
@@ -321,7 +305,7 @@ fn hook_fns(hooks: &Hooks) -> TokenStream {
 }
 
 /// `Grain::exclusive` and `Grain::shared`: run the method a request names.
-fn dispatch_fns(request: &syn::Ident, methods: &[Method]) -> TokenStream {
+fn dispatch_fns(request: &syn::Path, methods: &[Method]) -> TokenStream {
     let private = quote!(::raftor::__private);
     let exclusive_arms = methods
         .iter()

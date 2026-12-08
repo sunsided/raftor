@@ -1,13 +1,13 @@
-//! `Grain::encode_call` and `Grain::call_encoded`: a grain's calls as bytes, for calls from
-//! other nodes. Not generated for `#[grain(local)]`.
+//! `Reference::encode_call` and `Reference::call_encoded`: a grain type's calls as bytes, for
+//! calls from other nodes and clients. Not generated for `local` grain types.
 
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::grain::method::Delivery;
-use crate::grain::method::Method;
+use crate::method::Delivery;
+use crate::method::Method;
 
-/// Both functions for the grain whose request enum is `request`.
+/// Both functions for the proxy whose request enum is `request`.
 pub(crate) fn wire_fns(request: &syn::Ident, methods: &[Method]) -> TokenStream {
     let private = quote!(::raftor::__private);
     let encode_arms = methods.iter().map(|m| encode_arm(request, m));
@@ -45,7 +45,7 @@ fn encode_arm(request: &syn::Ident, method: &Method) -> TokenStream {
     let indices = (0u32..).take(names.len());
 
     quote! {
-        #request::#variant { #( #names, )* __reply } => {
+        #request::#variant( #( #names, )* __reply ) => {
             let mut args = ::std::vec::Vec::new();
             #( #private::wire::encode_arg(&#names, #indices, &mut args); )*
             #private::wire::EncodedCall::new(#private::MethodId(#id), args, __reply)
@@ -61,7 +61,7 @@ fn call_arm(request: &syn::Ident, method: &Method) -> TokenStream {
     let (names, types) = (&method.arg_names, &method.arg_types);
     let indices: Vec<u32> = (0u32..).take(names.len()).collect();
     let merge = merge_closure(names, &indices);
-    let make = quote!(move |__reply| #request::#variant { #( #names, )* __reply });
+    let make = quote!(move |__reply| #request::#variant( #( #names, )* __reply ));
     let run = run(method.delivery, &make);
 
     quote! {

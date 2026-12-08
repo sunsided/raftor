@@ -13,7 +13,7 @@ mod grain;
 use std::error::Error;
 use std::path::Path;
 
-use grain::Lobbies;
+use grain::LobbiesGrain;
 use raftor::NodeBuilder;
 use raftor::Server;
 use raftor::ServerConfig;
@@ -28,12 +28,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .or_else(|| default(name, data.path()))
     })?;
 
-    let server = Server::start(&config, NodeBuilder::grain::<Lobbies>).await?;
+    let server = Server::start(&config, NodeBuilder::grain::<LobbiesGrain>).await?;
     let gateway = server
         .gateway_address()
         .ok_or("RAFTOR_GATEWAY_LISTEN names no gateway")?;
     println!("node {} serves lobbies at {gateway}", server.id().0);
-    println!("try: cargo run -p raftor-examples --bin lobby-client -- {gateway}");
+    println!("try: cargo run -p lobby-client -- {gateway}");
 
     tokio::signal::ctrl_c().await?;
     let handed_off = server.stop().await?;

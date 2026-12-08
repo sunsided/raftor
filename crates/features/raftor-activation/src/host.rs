@@ -4,6 +4,7 @@ use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::MethodId;
 use raftor_domain::control::CodeDigest;
 use raftor_domain::control::Versions;
 use raftor_domain::lease::Lease;
@@ -73,8 +75,9 @@ impl Default for Config {
 
 /// An arena with its grain type erased, as the host stores it.
 trait ErasedArena: Send + Sync {
-    /// The arena as `Any`, to downcast to `Arena<G>`.
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+    /// The arena as the [`Inbox`] of its grain type's requests, boxed as `Any` so that
+    /// [`Host::get`] can take it back out as `Arc<dyn Inbox<R::Request>>`.
+    fn inbox(self: Arc<Self>) -> Box<dyn Any + Send + Sync>;
 
     /// Start deactivating idle activations.
     fn start_sweeper(self: Arc<Self>);
@@ -128,8 +131,9 @@ trait ErasedArena: Send + Sync {
 }
 
 impl<G: Grain> ErasedArena for Arena<G> {
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
+    fn inbox(self: Arc<Self>) -> Box<dyn Any + Send + Sync> {
+        let inbox: Arc<dyn Inbox<G::Request>> = self;
+        Box::new(inbox)
     }
 
     fn start_sweeper(self: Arc<Self>) {
@@ -221,15 +225,19 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
         let own = self.config().call_timeout;
         let target = GrainRef {
+            runtime: self.runtime().clone(),
+            interface: kind.interface(),
+            version: kind.versions().max,
             id: call.grain,
             chain: call.chain,
             outbox: None,
             remote: None,
             timeout: call.timeout.map_or(own, |timeout| timeout.min(own)),
-            arena: self,
+            inbox: Some(self),
+            reference: PhantomData,
         };
 
-        G::call_encoded(target, call.method, &call.args)
+        G::Ref::call_encoded(target, call.method, &call.args)
     }
 }
 
@@ -249,8 +257,8 @@ pub struct HostBuilder {
     storage: Arc<dyn GrainStorage>,
     /// Shared settings.
     config: Config,
-    /// One factory per registered grain type, with its Rust type when typed references
-    /// reach it ([`HostBuilder::grain`]).
+    /// One factory per registered grain type, with the Rust type of its references when
+    /// typed references reach it ([`HostBuilder::grain`]).
     arenas: Vec<(Option<TypeId>, ArenaFactory)>,
     /// Registered grain type ids, to refuse duplicates.
     type_ids: HashSet<u32>,
@@ -322,7 +330,7 @@ impl HostBuilder {
     /// exactly one grain type (ADR 0008).
     #[must_use]
     pub fn grain<G: Grain>(self) -> Self {
-        self.register(Some(TypeId::of::<G>()), GrainKind::<G>::of())
+        self.register(Some(TypeId::of::<G::Ref>()), GrainKind::<G>::of())
     }
 
     /// Register the grain type `kind` describes, hosted by the Rust type `G`, which may host
@@ -389,6 +397,7 @@ impl HostBuilder {
                 .collect();
 
             Host {
+                runtime: runtime.clone(),
                 arenas,
                 by_grain_type,
                 remote,
@@ -469,7 +478,9 @@ async fn watch_pauses(host: Weak<Host>, lease: Arc<dyn Lease>, runtime: RuntimeR
 
 /// The activations of every registered grain type on one node.
 pub struct Host {
-    /// The arenas typed references reach, by Rust type.
+    /// Time and spawning, for references to grains hosted elsewhere.
+    runtime: RuntimeRef,
+    /// The arenas typed references reach, by the Rust type of the reference.
     arenas: HashMap<TypeId, Arc<dyn ErasedArena>>,
     /// Every arena by grain type id, for encoded calls and everything else.
     by_grain_type: HashMap<GrainTypeId, Arc<dyn ErasedArena>>,
@@ -623,11 +634,13 @@ impl Host {
             .collect()
     }
 
-    /// A reference to grain `key` of type `R::Grain`, for calls from outside any grain.
+    /// A reference to grain `key` of the grain type `R` calls, for calls from outside any
+    /// grain. On a host with a [`Remote`], the type need not be registered here: calls to a
+    /// grain no other node runs then fail with [`CallError::Unavailable`].
     ///
     /// # Panics
     ///
-    /// Panics if `R::Grain` is not registered.
+    /// Panics if the grain type is not registered and the host has no [`Remote`].
     #[must_use]
     pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
         self.get_in_chain(key.into(), CallChain::root(), None)
@@ -635,32 +648,40 @@ impl Host {
 
     /// A reference to grain `key` whose calls carry `chain`, and whose one-way messages wait
     /// in `outbox` if it is given.
-    #[expect(
-        clippy::panic,
-        reason = "an unregistered grain type is a caller bug; `Node::get` documents the panic"
-    )]
+    ///
+    /// # Panics
+    ///
+    /// As [`Host::get`]: an unregistered grain type on a host without a [`Remote`] is a
+    /// caller bug.
     pub(crate) fn get_in_chain<R: Reference>(
         &self,
         key: GrainKey,
         chain: CallChain,
         outbox: Option<Arc<Outbox>>,
     ) -> R {
-        let arena = self
-            .arenas
-            .get(&TypeId::of::<R::Grain>())
-            .unwrap_or_else(|| panic!("grain type {} is not registered", R::Grain::TYPE_ID.0));
-        let arena = Arc::clone(arena)
-            .into_any()
-            .downcast::<Arena<R::Grain>>()
-            .expect("arenas are stored under their grain's TypeId");
+        let inbox = self.arenas.get(&TypeId::of::<R>()).map(|arena| {
+            *Arc::clone(arena)
+                .inbox()
+                .downcast::<Arc<dyn Inbox<R::Request>>>()
+                .expect("arenas are stored under the TypeId of their grain's reference")
+        });
+        assert!(
+            inbox.is_some() || self.remote.is_some(),
+            "grain type {} is not registered",
+            R::GRAIN_TYPE.0
+        );
 
         R::from_ref(GrainRef {
-            timeout: arena.config().call_timeout,
-            arena,
-            id: GrainId::new(R::Grain::TYPE_ID, key),
+            runtime: self.runtime.clone(),
+            interface: R::INTERFACE_ID,
+            version: R::VERSION,
+            timeout: self.config.call_timeout,
+            inbox,
+            id: GrainId::new(R::GRAIN_TYPE, key),
             chain,
             outbox,
             remote: self.remote.clone(),
+            reference: PhantomData,
         })
     }
 
@@ -773,10 +794,43 @@ impl Host {
     }
 }
 
-/// A Grain Reference to a grain of type `G`: the untyped core of every generated proxy.
-pub struct GrainRef<G: Grain> {
-    /// The arena that hosts the grain.
-    arena: Arc<Arena<G>>,
+/// Where a [`GrainRef`] queues calls to grains hosted here: the arena of the grain type.
+pub(crate) trait Inbox<Q>: Send + Sync {
+    /// Queue `request` for `id`; see [`Arena::send`].
+    fn send(
+        self: Arc<Self>,
+        id: GrainId,
+        request: Q,
+        chain: CallChain,
+        control: CallControl,
+    ) -> Result<(), CallError>;
+}
+
+impl<G: Grain> Inbox<G::Request> for Arena<G> {
+    fn send(
+        self: Arc<Self>,
+        id: GrainId,
+        request: G::Request,
+        chain: CallChain,
+        control: CallControl,
+    ) -> Result<(), CallError> {
+        Arena::send(&self, id, request, chain, control)
+    }
+}
+
+/// A Grain Reference through the proxy type `R`: the untyped core of every generated proxy.
+pub struct GrainRef<R: Reference> {
+    /// The arena that hosts the grain type here; `None` where it is not registered, such
+    /// as on a client, so that every call goes to the [`Remote`].
+    inbox: Option<Arc<dyn Inbox<R::Request>>>,
+    /// Time and spawning.
+    runtime: RuntimeRef,
+    /// The interface calls are made against.
+    interface: InterfaceId,
+    /// The interface version calls are made at.
+    version: u16,
+    /// The proxy type, which fixes the requests.
+    reference: PhantomData<fn() -> R>,
     /// The grain.
     id: GrainId,
     /// The grains waiting on calls made through this reference.
@@ -792,10 +846,14 @@ pub struct GrainRef<G: Grain> {
     timeout: Duration,
 }
 
-impl<G: Grain> Clone for GrainRef<G> {
+impl<R: Reference> Clone for GrainRef<R> {
     fn clone(&self) -> Self {
         Self {
-            arena: Arc::clone(&self.arena),
+            inbox: self.inbox.clone(),
+            runtime: self.runtime.clone(),
+            interface: self.interface,
+            version: self.version,
+            reference: PhantomData,
             id: self.id.clone(),
             chain: self.chain.clone(),
             outbox: self.outbox.clone(),
@@ -805,7 +863,7 @@ impl<G: Grain> Clone for GrainRef<G> {
     }
 }
 
-impl<G: Grain> GrainRef<G> {
+impl<R: Reference> GrainRef<R> {
     /// The grain this reference addresses.
     #[must_use]
     pub fn id(&self) -> &GrainId {
@@ -819,7 +877,7 @@ impl<G: Grain> GrainRef<G> {
     /// # Errors
     ///
     /// [`CallError::Quarantined`] and [`CallError::Deadlock`], decided before queueing.
-    fn call(&self, request: G::Request, control: CallControl) -> Result<(), CallError> {
+    fn call(&self, request: R::Request, control: CallControl) -> Result<(), CallError> {
         self.dispatch(request, self.chain.clone(), control)
     }
 
@@ -828,10 +886,11 @@ impl<G: Grain> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// As [`GrainRef::call`]; [`CallError::Unavailable`] for a `local` grain owned elsewhere.
+    /// As [`GrainRef::call`]; [`CallError::Unavailable`] for a `local` grain owned elsewhere,
+    /// or one whose grain type is not registered here and that no other node runs.
     fn dispatch(
         &self,
-        request: G::Request,
+        request: R::Request,
         chain: CallChain,
         control: CallControl,
     ) -> Result<(), CallError> {
@@ -839,7 +898,10 @@ impl<G: Grain> GrainRef<G> {
             Some(remote) if remote.is_remote(&self.id) => {
                 self.send_remote(remote.as_ref(), request, chain, control)
             }
-            _ => self.arena.send(self.id.clone(), request, chain, control),
+            _ => match &self.inbox {
+                Some(inbox) => Arc::clone(inbox).send(self.id.clone(), request, chain, control),
+                None => Err(CallError::Unavailable),
+            },
         }
     }
 
@@ -854,7 +916,7 @@ impl<G: Grain> GrainRef<G> {
     fn send_remote(
         &self,
         remote: &dyn Remote,
-        request: G::Request,
+        request: R::Request,
         chain: CallChain,
         control: CallControl,
     ) -> Result<(), CallError> {
@@ -862,16 +924,15 @@ impl<G: Grain> GrainRef<G> {
             return Err(CallError::Unavailable);
         }
 
-        let encoded = G::encode_call(request).ok_or(CallError::Unavailable)?;
-        let runtime = self.arena.runtime();
+        let encoded = R::encode_call(request).ok_or(CallError::Unavailable)?;
+        let runtime = &self.runtime;
         let timeout = control
             .deadline
             .map(|deadline| deadline.saturating_duration_since(runtime.read()));
-        let kind = self.arena.kind();
         let reply = remote.call(RemoteCall {
             grain: self.id.clone(),
-            interface: kind.interface(),
-            version: kind.versions().max,
+            interface: self.interface,
+            version: self.version,
             method: encoded.method,
             args: encoded.args,
             chain,
@@ -914,13 +975,13 @@ impl<G: Grain> GrainRef<G> {
     /// [`CallError::Quarantined`] or [`CallError::Deadlock`], decided before queueing.
     pub fn invoke<T, E>(
         &self,
-        make: impl FnOnce(Replier<T, E>) -> G::Request,
+        make: impl FnOnce(Replier<T, E>) -> R::Request,
     ) -> impl Future<Output = Result<T, CallError<E>>> + Send + 'static
     where
         T: Send + 'static,
         E: Send + 'static,
     {
-        let runtime = self.arena.runtime().clone();
+        let runtime = self.runtime.clone();
         let timeout = self.timeout;
         let control = CallControl::new(runtime.read().checked_add(timeout));
         let (deadline, token) = (control.deadline, control.token.clone());
@@ -955,7 +1016,7 @@ impl<G: Grain> GrainRef<G> {
     }
 }
 
-impl<G: Grain> GrainRef<G> {
+impl<R: Reference> GrainRef<R> {
     /// Send the one-way message whose request `make` builds around a reply channel nobody
     /// reads. Generated proxy methods of `#[method(one_way)]` methods are this call.
     ///
@@ -971,7 +1032,7 @@ impl<G: Grain> GrainRef<G> {
     /// logged.
     pub fn tell<T, E>(
         &self,
-        make: impl FnOnce(Replier<T, E>) -> G::Request,
+        make: impl FnOnce(Replier<T, E>) -> R::Request,
     ) -> Result<(), CallError>
     where
         T: Send + 'static,
@@ -994,7 +1055,7 @@ impl<G: Grain> GrainRef<G> {
     }
 
     /// Queue a one-way `request`: no deadline, no call chain.
-    fn send_one_way(&self, request: G::Request) -> Result<(), CallError> {
+    fn send_one_way(&self, request: R::Request) -> Result<(), CallError> {
         self.dispatch(request, CallChain::root(), CallControl::none())
     }
 }
@@ -1048,11 +1109,52 @@ async fn sleep_or_forever(runtime: &RuntimeRef, duration: Option<Duration>) {
     }
 }
 
-/// A generated proxy type such as `AccountRef`, wrapping a [`GrainRef`].
-pub trait Reference: Sized {
+/// A generated proxy type such as `AccountRef`, wrapping a [`GrainRef`]: what callers know
+/// of a grain type, its ids and how to encode its calls, without its implementation.
+pub trait Reference: Sized + Send + Sync + 'static {
     /// The grain type the proxy calls.
-    type Grain: Grain;
+    const GRAIN_TYPE: GrainTypeId;
+    /// The interface the proxy calls.
+    const INTERFACE_ID: InterfaceId;
+    /// The interface version the proxy calls at.
+    const VERSION: u16;
+    /// Whether calls never leave their node (`#[grain(local)]`): they are not encoded, so
+    /// no other node and no client can make them.
+    const LOCAL: bool = false;
+
+    /// One variant per method: its arguments and the caller's reply channel.
+    type Request: Send + 'static;
 
     /// Wrap the untyped reference.
-    fn from_ref(inner: GrainRef<Self::Grain>) -> Self;
+    fn from_ref(inner: GrainRef<Self>) -> Self;
+
+    /// The stable method id of `request`, for tracing.
+    fn method_id(request: &Self::Request) -> MethodId;
+
+    /// Answer `request` with `error` without running it, as when the node stops serving.
+    /// By default the request is dropped, which its caller sees as
+    /// [`CallError::Poisoned`]; generated references answer with `error` itself.
+    fn fail(request: Self::Request, error: CallError) {
+        let _ = (request, error);
+    }
+
+    /// Run the call of `method` with encoded `args`, sent by another node, on `target`, and
+    /// encode its reply. A `local` grain type answers [`CallError::Unavailable`].
+    fn call_encoded(
+        target: GrainRef<Self>,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        let _ = (target, method, args);
+        Box::pin(std::future::ready(crate::wire::encode_failure(
+            CallError::Unavailable,
+        )))
+    }
+
+    /// Encode `request` for a call on another node; `None` for a `local` grain type, whose
+    /// calls never leave the node.
+    fn encode_call(request: Self::Request) -> Option<crate::wire::EncodedCall> {
+        let _ = request;
+        None
+    }
 }

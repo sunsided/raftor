@@ -1,15 +1,12 @@
-//! The `Lobbies` example grain: `lobbyism-server`'s lobby and matchmaking state machine,
-//! with a mailbox per player, behind one grain.
-//!
-//! Requests and replies are `lobbyism`'s JSON wire messages, carried as strings. A client
-//! cannot be pushed to, so the messages `lobbyism` addresses to a player wait in that
-//! player's mailbox until the player sends or polls.
+//! The lobby example's grain: `lobbyism-server`'s lobby and matchmaking state machine,
+//! with a mailbox per player, behind the `Lobbies` interface of `lobby-api`.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use lobby_api::Inbox;
 use lobbyism_server::Config;
 use lobbyism_server::Core;
 use lobbyism_server::MatchboxIssuer;
@@ -25,19 +22,11 @@ const SIGNALING: &str = "ws://127.0.0.1:3536";
 /// The most messages a mailbox keeps; the oldest go first.
 const MAILBOX: usize = 64;
 
-/// The messages waiting for a player, as `lobbyism` JSON `ServerMsg`s, oldest first.
-#[derive(Debug, Default, PartialEq, Eq, raftor::Message)]
-pub struct Inbox {
-    /// The messages.
-    #[id(1)]
-    pub messages: Vec<String>,
-}
-
 /// All lobbies and matchmaking queues, and the messages not yet picked up.
 ///
 /// Kept in memory only: `Core` has no encoding, so the lobbies end with the activation.
 #[derive(Default)]
-pub struct Lobbies {
+pub struct LobbiesGrain {
     /// The state machine, created on the first request. Behind a mutex only because a grain
     /// must be `Sync` and `Core` is not; exclusive turns reach it through `get_mut`.
     core: Option<Mutex<Core<MatchboxIssuer>>>,
@@ -47,11 +36,10 @@ pub struct Lobbies {
     mailboxes: HashMap<PlayerId, VecDeque<ServerMsg>>,
 }
 
-#[raftor::grain(type_id = 2, interface = 0x2001, version = 1)]
-impl Lobbies {
-    /// Apply `request`, a JSON `ClientMsg` from `player`, and return the player's mailbox.
-    /// Refused when the JSON is no `ClientMsg`, or no state machine can be created.
-    #[method(id = 1)]
+#[raftor::grain(implements = lobby_api::Lobbies)]
+impl LobbiesGrain {
+    /// [`lobby_api::LobbiesRef::send`].
+    #[method]
     fn send(
         &mut self,
         _ctx: &mut ExclusiveContext<'_, Self>,
@@ -65,8 +53,8 @@ impl Lobbies {
         self.take(player)
     }
 
-    /// Take the messages waiting for `player`.
-    #[method(id = 2)]
+    /// [`lobby_api::LobbiesRef::poll`].
+    #[method]
     fn poll(
         &mut self,
         _ctx: &mut ExclusiveContext<'_, Self>,
@@ -76,7 +64,7 @@ impl Lobbies {
     }
 }
 
-impl Lobbies {
+impl LobbiesGrain {
     /// The state machine, created on first use with `lobbyism`'s default rules.
     fn core(&mut self) -> Result<&mut Core<MatchboxIssuer>, String> {
         let core = if let Some(core) = self.core.take() {

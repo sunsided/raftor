@@ -98,6 +98,37 @@
 //!
 //! The grain type must be `Default + Send + Sync + 'static`. `<Name>Request` and `<Name>Ref`
 //! are `pub`, so argument, return and error types must be visible wherever the grain is.
+//!
+//! # `#[interface]` and `implements`
+//!
+//! A grain that declares its methods with ids, as above, is its own interface: whoever
+//! calls it links its implementation. To call a grain type without it, declare the
+//! interface as a trait, usually in a crate of its own that servers, clients and calling
+//! grains share:
+//!
+//! ```
+//! #[raftor::interface(id = 0x1001, version = 1, grain = 1)]
+//! pub trait Counter {
+//!     /// Add `amount` and return the sum.
+//!     #[method(id = 1)]
+//!     fn add(&self, amount: u64) -> u64;
+//! }
+//! ```
+//!
+//! `#[raftor::interface(id = n, version = n, grain = n, local)]` takes the interface id,
+//! its version (1 by default), the grain type id its calls go to, and `local` as above.
+//! Methods take `&self`, owned arguments and no context, and carry `#[method(id = n)]` or
+//! `#[method(id = n, one_way)]`. The trait becomes `<Trait>Request` and `<Trait>Ref`, with
+//! the trait's visibility; it is not itself implemented.
+//!
+//! The grain implements it with `#[raftor::grain(implements = path::Trait, …)]` on its
+//! `impl` block. Its methods carry a bare `#[method]` and are bound by name; each takes the
+//! context of the turn kind it picks, and arguments of the interface's types in the
+//! interface's order. A missing method, an extra one, or another argument or reply type
+//! does not compile. The grain takes the interface's ids, version and `local`, and accepts
+//! `type_id` (checked against the interface's `grain`), `min_version`, `state` and the
+//! other flags. [`Node::get`], [`Client::get`] and the contexts' `get` hand out
+//! `<Trait>Ref` alike; a client registers nothing.
 
 #![forbid(unsafe_code)]
 
@@ -139,6 +170,7 @@ pub use raftor_domain::remote::RemoteCall;
 pub use raftor_domain::storage::Stored;
 pub use raftor_macros::Message;
 pub use raftor_macros::grain;
+pub use raftor_macros::interface;
 pub use raftor_rt::Runtime;
 pub use raftor_rt::RuntimeRef;
 pub use raftor_rt::SimRuntime;

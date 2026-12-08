@@ -9,12 +9,14 @@ use raftor::GrainKey;
 use raftor::InterfaceId;
 use raftor::MethodId;
 use raftor::Node;
+use raftor::Reference as _;
 use raftor::RemoteCall;
 use raftor_domain::CallChain;
 use tokio::sync::oneshot;
 
 use crate::account::Account;
 use crate::account::AccountError;
+use crate::account::AccountRef;
 use crate::account::AccountRequest;
 use crate::support::node;
 
@@ -43,7 +45,7 @@ async fn remote<T: Send + 'static>(
     request: AccountRequest,
     reply: oneshot::Receiver<Result<T, CallError<AccountError>>>,
 ) -> Result<T, CallError<AccountError>> {
-    let call = Account::encode_call(request).expect("Account is not local");
+    let call = AccountRef::encode_call(request).expect("Account is not local");
     let bytes = node
         .call_encoded(remote_call(id, call.method, call.args))
         .await;
@@ -58,17 +60,11 @@ async fn results_and_errors_round_trip() {
     let node = node().grain::<Account>().build();
 
     let (tx, rx) = oneshot::channel();
-    let deposit = AccountRequest::Deposit {
-        amount: 7,
-        __reply: tx,
-    };
+    let deposit = AccountRequest::Deposit(7, tx);
     assert_eq!(remote(&node, account(1), deposit, rx).await, Ok(7));
 
     let (tx, rx) = oneshot::channel();
-    let withdraw = AccountRequest::Withdraw {
-        amount: 9,
-        __reply: tx,
-    };
+    let withdraw = AccountRequest::Withdraw(9, tx);
     assert_eq!(
         remote(&node, account(1), withdraw, rx).await,
         Err(CallError::Application(AccountError::InsufficientFunds {
@@ -86,10 +82,7 @@ async fn zero_argument_is_sent() {
     let node = node().grain::<Account>().build();
 
     let (tx, rx) = oneshot::channel();
-    let deposit = AccountRequest::Deposit {
-        amount: 0,
-        __reply: tx,
-    };
+    let deposit = AccountRequest::Deposit(0, tx);
 
     assert_eq!(remote(&node, account(2), deposit, rx).await, Ok(0));
 }
@@ -100,11 +93,8 @@ async fn reply_after_caller_left_is_dropped() {
     let node = node().grain::<Account>().build();
 
     let (tx, rx) = oneshot::channel::<Result<u64, CallError<AccountError>>>();
-    let call = Account::encode_call(AccountRequest::Deposit {
-        amount: 1,
-        __reply: tx,
-    })
-    .expect("Account is not local");
+    let call =
+        AccountRef::encode_call(AccountRequest::Deposit(1, tx)).expect("Account is not local");
     drop(rx);
     let bytes = node
         .call_encoded(remote_call(account(4), call.method, call.args))
@@ -145,11 +135,8 @@ async fn another_interface_version_is_refused() {
     let decode = |bytes: Vec<u8>| decode_reply::<u64, AccountError>(&bytes);
     let deposit = |grain| {
         let (tx, _rx) = oneshot::channel::<Result<u64, CallError<AccountError>>>();
-        let call = Account::encode_call(AccountRequest::Deposit {
-            amount: 7,
-            __reply: tx,
-        })
-        .expect("Account is not local");
+        let call =
+            AccountRef::encode_call(AccountRequest::Deposit(7, tx)).expect("Account is not local");
         remote_call(grain, call.method, call.args)
     };
 

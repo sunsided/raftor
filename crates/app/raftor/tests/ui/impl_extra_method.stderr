@@ -1,0 +1,10 @@
+error[E0599]: no variant, associated function, or constant named `Reset` found for enum `CounterRequest` in the current scope
+  --> tests/ui/impl_extra_method.rs:14:1
+   |
+ 3 | #[raftor::interface(id = 90, grain = 90)]
+   | ----------------------------------------- variant, associated function, or constant `Reset` not found for this enum
+...
+14 | #[raftor::grain(implements = Counter)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ variant, associated function, or constant not found in `CounterRequest`
+   |
+   = note: this error originates in the attribute macro `raftor::grain` (in Nightly builds, run with -Z macro-backtrace for more info)
