@@ -1,9 +1,9 @@
 //! The lobby example: the `Lobbies` grain behind a server's gateway, played by the client's
 //! script. A `cfg(test)` module, so helpers may unwrap.
 
-#[path = "../../examples/lobby/grain.rs"]
+#[path = "grain.rs"]
 mod grain;
-#[path = "../../examples/lobby/script.rs"]
+#[path = "script.rs"]
 mod script;
 
 use std::collections::HashMap;

@@ -1,6 +1,6 @@
 //! The `Account` example grain inside a turmoil simulation, on simulated time.
 
-#[path = "../examples/account/grain.rs"]
+#[path = "../../../../examples/account/grain.rs"]
 mod account;
 
 use std::sync::Arc;

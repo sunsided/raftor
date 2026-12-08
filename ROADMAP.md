@@ -7,7 +7,7 @@ and [ADR 0002](docs/adr/0002-raft-for-directory-and-membership.md).
 
 | Part | State |
 |---|---|
-| `bins/raftor` (package `raftor-bin`) | Stub that installs telemetry |
+| `examples` (package `raftor-examples`) | The `account` and lobby examples: `account`, `lobby-server` and `lobby-client` binaries, and a lobby gateway test |
 | `raftor-raft-store` | fjall Raft log storage (vote, committed, purge), ported from openraft's `log-fjall` example; openraft's storage suite, a reopen test and a proptest model test; `inline_io` mode for simulation |
 | `raftor-rt` | `Runtime` interface (time, spawn, randomness) with tokio and simulation adapters |
 | `raftor-codec` | Field-tagged encoding (protobuf wire types) behind `#[derive(raftor::Message)]`; proptest round trips and schema evolution |
@@ -43,7 +43,7 @@ iceoryx2 is deferred (ADR 0014).
 1. ~~**Single-node grain runtime on a thin `Runtime` interface, no Raft.**~~ Done
    2026-12-06. `raftor-rt`, `raftor-codec`, `raftor-domain`, `raftor-activation`,
    `raftor-macros` and `raftor`, with:
-   - the `Account` example grain (`crates/app/raftor/examples/account`) and a
+   - the `Account` example grain (`examples/account`) and a
      `#[grain(parallel)]` grain whose shared turns meet on separate threads;
    - output-gate, `persist`, failed-commit, panic → poison → reload, quarantine, idle
      deactivation and timer tests under tokio's paused clock (`crates/app/raftor/tests/it`);

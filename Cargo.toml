@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "bins/*",
+    "examples",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -9,7 +9,7 @@ members = [
     "tests/sim",
 ]
 default-members = [
-    "bins/raftor",
+    "examples",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",

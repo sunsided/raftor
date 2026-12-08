@@ -1,7 +1,7 @@
 //! A single-node cluster that hosts the `Lobbies` grain, backed by `lobbyism-server`, and
 //! serves a gateway for `lobby-client`.
 //!
-//! Run with `cargo run -p raftor --example lobby-server`, then the client in another
+//! Run with `cargo run -p raftor-examples --bin lobby-server`, then the client in another
 //! terminal. The node reads the `RAFTOR_*` variables through [`ServerConfig::from_vars`],
 //! with defaults for the ones not set: a one-voter development node without TLS
 //! (`insecure_dev`), its gateway on `127.0.0.1:7878`, and a fresh data directory.
@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .gateway_address()
         .ok_or("RAFTOR_GATEWAY_LISTEN names no gateway")?;
     println!("node {} serves lobbies at {gateway}", server.id().0);
-    println!("try: cargo run -p raftor --example lobby-client -- {gateway}");
+    println!("try: cargo run -p raftor-examples --bin lobby-client -- {gateway}");
 
     tokio::signal::ctrl_c().await?;
     let handed_off = server.stop().await?;

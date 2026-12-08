@@ -1,6 +1,6 @@
 //! Behaviour of the single-node grain runtime (ROADMAP step 1).
 
-#[path = "../../examples/account/grain.rs"]
+#[path = "../../../../../examples/account/grain.rs"]
 mod account;
 mod accounts;
 mod cluster;
@@ -13,8 +13,6 @@ mod gate;
 mod gateway;
 mod idle;
 mod lease;
-#[cfg(test)]
-mod lobby;
 mod migration;
 mod one_way;
 mod placement;

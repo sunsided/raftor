@@ -55,3 +55,9 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   identifier in each tiered crate's sources. New tiered crates opt into
   `[workspace.lints]` (pedantic clippy, `missing_docs`, no `mod.rs`); older crates opt in
   when they are reworked.
+- 2026-12-08: The stub `bins/raftor` (`raftor-bin`) is gone: it only installed telemetry,
+  and nodes run as `account-node` or an application's own binary. The examples move from
+  `crates/app/raftor/examples` to a top-level package, `examples` (`raftor-examples`),
+  outside the tiers like `tests/sim`. The `raftor` tests and benches still include the
+  example grains by path, since depending on the examples package would build `raftor`
+  twice.

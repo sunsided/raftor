@@ -5,7 +5,7 @@
 //! interested, and other tests running in parallel threads without a subscriber would race
 //! that cache.
 
-#[path = "../examples/account/grain.rs"]
+#[path = "../../../../examples/account/grain.rs"]
 mod account;
 
 use std::fmt::Debug;
