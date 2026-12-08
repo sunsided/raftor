@@ -21,8 +21,6 @@ applyTo: "**/*.md,docs/**"
   synonym.
 - Tag each code block with its language. Rust blocks in included Markdown run as
   doctests, so they must compile.
-- doctoc generates the tables of contents between `<!-- START doctoc -->` markers. Do not
-  edit them by hand.
 - `REUSE.toml` gives every file a license. Code ported from another project keeps its
   `SPDX-FileCopyrightText` and `SPDX-License-Identifier` header.
 - Write the prose in ASD-STE100 Simplified Technical English (STE). Do not change quoted
