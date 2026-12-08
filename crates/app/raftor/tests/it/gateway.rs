@@ -10,11 +10,15 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use raftor::__private::Grain as _;
+use raftor::__private::wire::decode_reply;
+use raftor::__private::wire::encode_arg;
 use raftor::CallError;
 use raftor::Client;
 use raftor::Config;
 use raftor::ControlView;
 use raftor::ExclusiveContext;
+use raftor::MethodId;
 use raftor::Server;
 use raftor::ServerConfig;
 use raftor::security::ClientSecurity;
@@ -26,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::account::Account;
+use crate::account::AccountError;
 use crate::account::AccountRef;
 use crate::cluster::id;
 use crate::cluster::state;
@@ -172,6 +177,37 @@ async fn a_client_calls_through_a_gateway_and_moves_on() {
         "{failed} calls failed after the gateway stopped"
     );
     assert_eq!(account.balance().await, Ok(deposited));
+}
+
+/// A client with no grain types registered calls a grain through a gateway with encoded
+/// arguments, and decodes the reply, the method's error included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_calls_an_unregistered_grain_type_encoded() {
+    let pki = pki();
+    let (_nodes, served) = gateways(&pki).await;
+    let addresses: Vec<String> = served.iter().map(|(_, address)| address.clone()).collect();
+    let client = Client::builder(addresses, ClientSecurity::load(&pki.client).unwrap()).build();
+    let call = |method, amount: u64| {
+        let mut args = Vec::new();
+        encode_arg(&amount, 0, &mut args);
+        let reply = client.call(
+            id::<Account>(5),
+            Account::INTERFACE_ID,
+            Account::VERSION,
+            MethodId(method),
+            args,
+        );
+        async move { decode_reply::<u64, AccountError>(&reply.await.unwrap()) }
+    };
+
+    assert_eq!(call(1, 4).await, Ok(4), "deposit");
+    assert_eq!(
+        call(2, 9).await,
+        Err(CallError::Application(AccountError::InsufficientFunds {
+            balance: 4
+        })),
+        "withdraw more than the balance"
+    );
 }
 
 /// A client of the cluster's gateways, with the client's certificate.

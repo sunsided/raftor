@@ -4,7 +4,8 @@
 //! A client registers grain types as a node does and hands out the same generated
 //! references, but it never activates a grain: every call goes to a gateway. It keeps one
 //! connection to one gateway, and moves to the next only when it cannot reach the one it
-//! uses: a call once sent is never sent again, so it runs at most once. A one-way message
+//! uses: a call once sent is never sent again, so it runs at most once. [`Client::call`]
+//! calls any grain type with encoded arguments, registered or not. A one-way message
 //! fails at once with [`CallError::Unavailable`], since a gateway answers only calls.
 
 use std::sync::Arc;
@@ -22,6 +23,8 @@ use raftor_domain::CallError;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
 use raftor_domain::GrainKey;
+use raftor_domain::InterfaceId;
+use raftor_domain::MethodId;
 use raftor_domain::remote::Remote;
 use raftor_domain::remote::RemoteCall;
 use raftor_rt::RuntimeRef;
@@ -68,6 +71,37 @@ impl Client {
     #[must_use]
     pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
         self.host.get(key)
+    }
+
+    /// Call `method` of grain `grain` with encoded `args`, as a caller built against
+    /// `interface` at `version`, and return the encoded reply
+    /// ([`crate::__private::wire::decode_reply`]), as [`crate::Node::call`] does on a
+    /// member. The grain type need not be registered here, so this reaches grain types
+    /// without a typed reference, such as WebAssembly grains. Must be called inside the
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when no gateway can be reached, or the connection fails
+    /// after the call was sent; [`CallError::Timeout`] once the call timeout runs out.
+    /// Every other failure, such as the method's own error, is in the encoded reply.
+    pub fn call(
+        &self,
+        grain: GrainId,
+        interface: InterfaceId,
+        version: u16,
+        method: MethodId,
+        args: Vec<u8>,
+    ) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
+        self.host.call(RemoteCall {
+            grain,
+            interface,
+            version,
+            method,
+            args,
+            chain: raftor_domain::CallChain::root(),
+            timeout: None,
+        })
     }
 }
 

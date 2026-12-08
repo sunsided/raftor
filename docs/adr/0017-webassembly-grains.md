@@ -90,3 +90,6 @@ generates typed references for a component.
   live member that runs the grain type with other code. A difference is not refused:
   a rolling upgrade of a component runs two side by side, as compiled-in builds may
   (ADR 0008). The cluster does not distribute components or agree on one.
+- 2026-12-08: `Client::call` sends an encoded call through a gateway, as `Node::call` does on a
+  member, without registering the grain type. Clients can now call a WebAssembly grain too;
+  the limit above no longer holds (issue #211).
