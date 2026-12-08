@@ -34,6 +34,7 @@ mod routing {
     use raftor_routing::ONE_WAY_WAIT;
     use raftor_routing::Outbound;
     use raftor_routing::Placements;
+    use raftor_routing::REFUSALS;
     use raftor_routing::Route;
     use raftor_routing::Router;
     use raftor_rt::SimRuntime;
@@ -383,6 +384,68 @@ mod routing {
         assert_eq!(destinations(&transport), [1, 2, 2, 1, 1]);
     }
 
+    /// A transport on which the owner, node 1, places the grain on node 2 under a new
+    /// generation at every ask, and node 2 refuses every granted call.
+    #[derive(Default)]
+    struct Refusing {
+        /// Each send: the node, whether it was granted, and its generation.
+        sends: Mutex<Vec<(u64, bool, u64)>>,
+    }
+
+    impl Transport for Refusing {
+        fn send(
+            &self,
+            to: NodeId,
+            request: Request,
+        ) -> BoxFuture<'static, Result<Response, CallError>> {
+            let mut sends = self.sends.lock().unwrap();
+            sends.push((to.0, request.granted, request.generation));
+            let answer = if request.granted {
+                Response::Stale { table_version: 2 }
+            } else {
+                let generation = u64::try_from(sends.len()).unwrap();
+                Response::Placed {
+                    node: NodeId(2),
+                    generation,
+                }
+            };
+            Box::pin(std::future::ready(Ok(answer)))
+        }
+    }
+
+    /// A caller whose granted call is refused asks the owner again and names the refused
+    /// generation, at most [`REFUSALS`] times; the next refusal fails the call (issue #141).
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_call_asks_the_owner_again_three_times() {
+        let view = Arc::new(View(watch::Sender::new(Arc::new(founded()))));
+        let transport = Arc::new(Refusing::default());
+        let runtime = Arc::new(SimRuntime::new(1));
+        let types = HashMap::from([(grain().type_id, Placement::PreferLocal)]);
+        let placements = Placements::new(types, Duration::ZERO, None, runtime);
+        let outbound = Outbound::new(
+            Router::placing(view, placements),
+            NodeId(9),
+            transport.clone(),
+        );
+
+        assert_eq!(outbound.call(call(None)).await, Err(CallError::Unavailable));
+        assert_eq!(REFUSALS, 3);
+        assert_eq!(
+            *transport.sends.lock().unwrap(),
+            [
+                (1, false, 0),
+                (2, true, 1),
+                (1, false, 1),
+                (2, true, 3),
+                (1, false, 3),
+                (2, true, 5),
+                (1, false, 5),
+                (2, true, 7),
+            ],
+            "each ask names the generation refused before it"
+        );
+    }
+
     /// An inbound check over `state` for node `local`.
     fn inbound(state: ControlState, local: u64) -> (Inbound, Arc<View>) {
         let view = Arc::new(View(watch::Sender::new(Arc::new(state))));
@@ -454,6 +517,30 @@ mod routing {
             Duration::from_secs(5),
             "the wait started at the first call"
         );
+    }
+
+    /// A call that names the placement its host refused places the grain anew on that
+    /// host, under a new generation; one that names another generation, or none, gets the
+    /// directory's current entry (issue #141).
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_placement_is_placed_anew_on_its_host() {
+        let state = founded();
+        let (owner, _view) = placing(state.clone(), 1, Duration::ZERO, None);
+        let ask = |refused| Request {
+            generation: refused,
+            ..from_two(&state, Duration::from_secs(1), false)
+        };
+        let placed = |generation| {
+            Err(Response::Placed {
+                node: NodeId(2),
+                generation,
+            })
+        };
+
+        assert_eq!(owner.admit(&ask(0)).await, placed(1));
+        assert_eq!(owner.admit(&ask(0)).await, placed(1), "no refusal named");
+        assert_eq!(owner.admit(&ask(1)).await, placed(2), "placed anew");
+        assert_eq!(owner.admit(&ask(1)).await, placed(2), "an old refusal");
     }
 
     /// A restarted owner holds a call until it applied its renewal; that renewal gives the

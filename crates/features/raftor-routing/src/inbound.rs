@@ -71,7 +71,9 @@ impl Inbound {
     ///
     /// The owner of a grain of a non-owner placement runs it only where its directory
     /// places it ([`Placements`](crate::Placements)), waiting within the same time if the
-    /// shard's Epoch is too new to place it yet.
+    /// shard's Epoch is too new to place it yet. A call that names a placement its host
+    /// refused ([`Request::generation`]) places the grain anew on that host, if the
+    /// directory still has that placement.
     ///
     /// # Errors
     ///
@@ -96,6 +98,16 @@ impl Inbound {
 
             if this.router.placements.of(grain) == Placement::Owner {
                 return Ok(());
+            }
+
+            // The caller names a placement its host refused: place it anew on that host.
+            let state = this.router.view.current();
+            let replaced = this
+                .router
+                .placements
+                .replace(grain, route, request.generation, &state);
+            if let Some((node, generation)) = replaced {
+                return Err(Response::Placed { node, generation });
             }
 
             // A one-way message has no deadline; it may wait out a placement too.

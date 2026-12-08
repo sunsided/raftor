@@ -25,9 +25,15 @@
 //! activation goes for being idle, its host tells the owner ([`Op::Idle`]); the owner
 //! holds calls to the grain as for a move, asks the host to give the placement up
 //! ([`Op::Forget`]), and drops the entry once it did. The host refuses while an
-//! activation of the grain runs there. shortcut: the host keeps a floor per grain it gave
-//! up until the shard's Epoch changes, because a late granted request has no time bound
-//! (issue #141).
+//! activation of the grain runs there.
+//!
+//! A host refuses a late granted request of a placement it gave up: a late request has no
+//! time bound, so the refusal cannot expire. The host keeps an exact floor per grain it
+//! gave up, up to [`FLOORS`] of them. Past that, it folds them into one watermark per
+//! assignment Epoch and refuses every generation at or below it, except the grant it holds
+//! (issue #141). A refusal can thus hit a live placement that the host never took; the
+//! caller then names the refused generation to the owner, which places the grain anew on
+//! the same host ([`Placements::replace`]).
 //!
 //! [`Op::Idle`]: raftor_domain::remote::Op::Idle
 //! [`Op::Forget`]: raftor_domain::remote::Op::Forget
@@ -72,12 +78,22 @@ pub struct Placements {
     /// Time, for decisions made without a call; `None` where every type runs on its
     /// owner.
     clock: Option<RuntimeRef>,
+    /// The most exact floors the host keeps; `None` for [`FLOORS`].
+    floor_cap: Option<usize>,
     /// Grants and the directory.
     book: Mutex<Book>,
     /// Where calls from this node last found placed grains of shards it does not own
     /// ([`Placements::hint`]).
     hints: Mutex<HashMap<GrainId, Hint>>,
 }
+
+/// The most exact floors a host keeps before it folds them into watermarks
+/// ([`Placements::floors`] to change it).
+///
+/// A floor costs a grain id and two words, so 4096 of them take a few hundred KiB with
+/// long keys. Below the cap a refusal is exact and costs no extra round trip. A host
+/// passes it only when that many grains go idle or move away under one assignment Epoch.
+pub const FLOORS: usize = 4096;
 
 /// The most placements a node remembers for its calls; when full, it forgets them all.
 ///
@@ -108,8 +124,13 @@ struct Book {
     grants: HashMap<GrainId, (Route, u64)>,
     /// For each grain this node released ([`Placements::release`]), the assignment Epoch and
     /// the generation of that placement: a granted request of that generation or an older one
-    /// is refused, so a caller that learned of the old placement cannot bring it back.
+    /// is refused, so a caller that learned of the old placement cannot bring it back. At
+    /// most the cap; past it, they fold into `watermarks`.
     floors: HashMap<GrainId, (Epoch, u64)>,
+    /// For each assignment Epoch, the highest generation of the floors folded under it: a
+    /// granted request of that Epoch at or below it is refused, unless this node holds that
+    /// exact grant. It never goes down within its Epoch.
+    watermarks: HashMap<Epoch, u64>,
     /// The table version at which this node saw its own renewal; a granted request sent
     /// from an older table may stem from its earlier run and is refused. `None` before.
     renewed_at: Option<u64>,
@@ -236,9 +257,19 @@ impl Placements {
             wait,
             incarnation,
             clock: Some(clock),
+            floor_cap: None,
             book: Mutex::default(),
             hints: Mutex::default(),
         }
+    }
+
+    /// Keep at most `cap` exact floors, instead of [`FLOORS`], before folding them into
+    /// watermarks; 0 keeps watermarks only. A lower cap refuses more live placements, each
+    /// of which costs its caller one more round trip to the owner.
+    #[must_use]
+    pub fn floors(mut self, cap: usize) -> Self {
+        self.floor_cap = Some(cap);
+        self
     }
 
     /// Whether node `local`, owning `grain`'s shard under `route` in `state`, places the
@@ -304,9 +335,9 @@ impl Placements {
 
     /// Record that node `local` runs `grain`, placed under `route` and `generation`, as a
     /// granted request sent from table `table_version` asks, unless that placement is
-    /// stale: this node released `grain` under that generation or a newer one, or the
-    /// request may stem from before this node restarted, as `state` tells. Returns whether
-    /// it holds the grant now.
+    /// stale: the request may stem from before this node restarted, as `state` tells, or
+    /// this node does not hold that exact grant and its floor or watermark refuses the
+    /// generation ([`Book::refuses`]). Returns whether it holds the grant now.
     pub(crate) fn accept(
         &self,
         grain: &GrainId,
@@ -322,20 +353,17 @@ impl Placements {
             && book
                 .renewed_at
                 .is_none_or(|renewed| table_version < renewed);
-        let released = book
-            .floors
+        let held = book
+            .grants
             .get(grain)
-            .is_some_and(|(epoch, floor)| *epoch == route.assigned && generation <= *floor);
-        if restarted || released {
+            .filter(|(held, _)| held.assigned == route.assigned)
+            .map(|(_, held_generation)| *held_generation);
+        let refused = held != Some(generation) && book.refuses(grain, route.assigned, generation);
+        if restarted || refused {
             return false;
         }
 
-        let newer = book
-            .grants
-            .get(grain)
-            .is_some_and(|(held, held_generation)| {
-                held.assigned == route.assigned && *held_generation > generation
-            });
+        let newer = held.is_some_and(|held| held > generation);
         if !newer {
             book.grants.insert(grain.clone(), (route, generation));
         }
@@ -349,14 +377,7 @@ impl Placements {
     /// stop.
     pub(crate) fn release(&self, grain: &GrainId, route: Route, generation: u64) -> bool {
         let mut book = self.lock();
-        let floor = book
-            .floors
-            .entry(grain.clone())
-            .or_insert((route.assigned, 0));
-        if floor.0 != route.assigned {
-            *floor = (route.assigned, 0);
-        }
-        floor.1 = floor.1.max(generation);
+        book.raise(grain, route.assigned, generation, self.floor_cap());
         let held = book.grants.get(grain).map(|(_, held)| *held);
         if held.is_some_and(|held| held > generation) {
             return false;
@@ -452,10 +473,7 @@ impl Placements {
             }
 
             let prior = book.floors.get(grain).copied();
-            let floor = prior
-                .filter(|(epoch, _)| *epoch == route.assigned)
-                .map_or(generation, |(_, floor)| floor.max(generation));
-            book.floors.insert(grain.clone(), (route.assigned, floor));
+            let floor = book.raise(grain, route.assigned, generation, self.floor_cap());
             book.grants.remove(grain);
             (prior, held, floor)
         };
@@ -466,6 +484,7 @@ impl Placements {
 
         let (prior, held, floor) = prior;
         let mut book = self.lock();
+        // A floor folded in the meantime stays in its watermark, which never goes down.
         if book.floors.get(grain) == Some(&(route.assigned, floor)) {
             match prior {
                 Some(prior) => book.floors.insert(grain.clone(), prior),
@@ -498,6 +517,45 @@ impl Placements {
             generation,
             done: false,
         })
+    }
+
+    /// Place `grain` anew on the same host, under a new generation, as its host refused a
+    /// call granted under `refused` ([`Response::Stale`]). Node `route.owner` does it only
+    /// if its directory still places the grain under `route`'s assignment Epoch and that
+    /// generation on another node, the grain is not moving, and that node is active in
+    /// `state`. The running activation stays there, as for a move to its own source. It
+    /// never places the grain on another node: the refusal may stem from a stale table, so
+    /// the activation may still run where it was. Returns the host and the new generation.
+    /// `refused` 0 names no placement, as generations start at 1.
+    ///
+    /// [`Response::Stale`]: raftor_domain::remote::Response::Stale
+    pub(crate) fn replace(
+        &self,
+        grain: &GrainId,
+        route: Route,
+        refused: u64,
+        state: &ControlState,
+    ) -> Option<(NodeId, u64)> {
+        let mut book = self.lock();
+        let (node, ..) =
+            book.directory
+                .get(grain)
+                .copied()
+                .filter(|(node, epoch, generation)| {
+                    *generation == refused
+                        && *epoch == route.assigned
+                        && *node != route.owner
+                        && state.status(*node) == Some(Status::Active)
+                })?;
+        if book.moving.contains(grain) {
+            return None;
+        }
+
+        let generation = Self::generation(&mut book);
+        book.directory
+            .insert(grain.clone(), (node, route.assigned, generation));
+
+        Some((node, generation))
     }
 
     /// A generation newer than every placement so far, for a move to announce before it
@@ -660,6 +718,8 @@ impl Placements {
             .retain(|grain, (route, _)| current(grain, route.assigned));
         book.floors
             .retain(|grain, (epoch, _)| current(grain, *epoch));
+        book.watermarks
+            .retain(|epoch, _| state.shards().any(|shard| state.assigned(shard) == *epoch));
         book.directory
             .retain(|grain, (_, epoch, _)| current(grain, *epoch));
         self.renewed(&mut book, state, local);
@@ -729,6 +789,58 @@ impl Placements {
     /// is.
     fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The most exact floors the host keeps.
+    fn floor_cap(&self) -> usize {
+        self.floor_cap.unwrap_or(FLOORS)
+    }
+}
+
+impl Book {
+    /// Raise the floor of `grain` to `generation` under assignment Epoch `epoch`; a floor
+    /// of another Epoch is replaced. Past `cap` floors, fold them all into watermarks.
+    /// Returns the floor set.
+    fn raise(&mut self, grain: &GrainId, epoch: Epoch, generation: u64, cap: usize) -> u64 {
+        let floor = self
+            .floors
+            .get(grain)
+            .filter(|(floor_epoch, _)| *floor_epoch == epoch)
+            .map_or(generation, |(_, floor)| (*floor).max(generation));
+        self.floors.insert(grain.clone(), (epoch, floor));
+        if self.floors.len() > cap {
+            self.fold();
+        }
+
+        floor
+    }
+
+    /// Fold every floor into the watermark of its Epoch, and drop the floors.
+    ///
+    /// Folding all at once needs no order among the floors, and each floor folds once, so
+    /// the cost per floor stays constant. A watermark is at least each floor it took, so
+    /// the host refuses all it refused before. It also refuses placements at or below it
+    /// that it never took; their callers ask the owner to place them anew.
+    fn fold(&mut self) {
+        for (_, (epoch, floor)) in self.floors.drain() {
+            let watermark = self.watermarks.entry(epoch).or_insert(0);
+            *watermark = (*watermark).max(floor);
+        }
+    }
+
+    /// Whether a granted request for `grain` under assignment Epoch `epoch` and
+    /// `generation` is at or below the grain's floor or the Epoch's watermark.
+    fn refuses(&self, grain: &GrainId, epoch: Epoch, generation: u64) -> bool {
+        let floored = self
+            .floors
+            .get(grain)
+            .is_some_and(|(floor_epoch, floor)| *floor_epoch == epoch && generation <= *floor);
+        let watermarked = self
+            .watermarks
+            .get(&epoch)
+            .is_some_and(|watermark| generation <= *watermark);
+
+        floored || watermarked
     }
 }
 
@@ -1322,6 +1434,127 @@ mod tests {
             placements.decide(&grain(), route(&state), NodeId(2), &state, later),
             Decision::Here,
             "a move dropped after the release places the grain on its target"
+        );
+    }
+
+    /// Grain `key` of type 9.
+    fn keyed(key: u64) -> GrainId {
+        GrainId::new(GrainTypeId(9), GrainKey::from_u64(key))
+    }
+
+    /// Whether node 2 of `placements` accepts a granted request for grain `key` under
+    /// `generation` in `state`.
+    fn take(placements: &Placements, state: &ControlState, key: u64, generation: u64) -> bool {
+        let grain = keyed(key);
+        let route = Route::new(state, state.shard_of(&grain).unwrap());
+        placements.accept(&grain, route, generation, 0, state, NodeId(2))
+    }
+
+    /// Let node 2 of `placements` give up grain `key` under `generation` in `state`, for a
+    /// migration.
+    fn give_up(placements: &Placements, state: &ControlState, key: u64, generation: u64) {
+        let grain = keyed(key);
+        let route = Route::new(state, state.shard_of(&grain).unwrap());
+        assert!(placements.release(&grain, route, generation), "released");
+    }
+
+    /// Past the cap, a host folds its floors into one watermark per assignment Epoch: the
+    /// highest generation it gave up.
+    #[test]
+    fn floors_past_the_cap_fold_into_a_watermark() {
+        let placements = placements(Placement::PreferLocal, None).floors(2);
+        let state = cluster(&[]);
+        let epoch = state.assigned(state.shard_of(&keyed(1)).unwrap());
+        for (key, generation) in [(1, 4), (2, 2)] {
+            assert!(take(&placements, &state, key, generation));
+            give_up(&placements, &state, key, generation);
+        }
+        assert_eq!(placements.lock().floors.len(), 2, "at the cap");
+        assert!(placements.lock().watermarks.is_empty());
+
+        assert!(take(&placements, &state, 3, 3));
+        give_up(&placements, &state, 3, 3);
+        let book = placements.lock();
+        assert!(book.floors.is_empty(), "all folded");
+        assert_eq!(book.watermarks, HashMap::from([(epoch, 4)]));
+    }
+
+    /// A folded grain's released placement, and older ones, are refused; so is a live
+    /// placement the host never took at or below the watermark. A newer one is accepted.
+    #[test]
+    fn a_folded_floor_refuses_its_stale_generation() {
+        let placements = placements(Placement::PreferLocal, None).floors(0);
+        let state = cluster(&[]);
+        assert!(take(&placements, &state, 1, 3));
+        give_up(&placements, &state, 1, 3);
+        assert!(placements.lock().floors.is_empty(), "folded at once");
+
+        assert!(!take(&placements, &state, 1, 3), "the released placement");
+        assert!(!take(&placements, &state, 1, 2), "an older one");
+        assert!(
+            !take(&placements, &state, 2, 2),
+            "over-refused, never taken"
+        );
+        assert!(take(&placements, &state, 2, 4), "a newer placement");
+    }
+
+    /// A host accepts the grant it holds again, though its generation is at or below the
+    /// watermark: it starts no second activation.
+    #[test]
+    fn a_held_grant_passes_the_watermark() {
+        let placements = placements(Placement::PreferLocal, None).floors(0);
+        let state = cluster(&[]);
+        assert!(take(&placements, &state, 1, 2));
+        assert!(take(&placements, &state, 2, 5));
+        give_up(&placements, &state, 2, 5);
+
+        assert!(take(&placements, &state, 1, 2), "the held grant");
+        assert!(!take(&placements, &state, 1, 3), "another generation");
+    }
+
+    /// A forget that finds the grain active again restores its grant, but a watermark that
+    /// took its floor in the meantime stays: a stale placement of another grain is still
+    /// refused.
+    #[test]
+    fn undoing_a_forget_never_lowers_a_watermark() {
+        let placements = placements(Placement::PreferLocal, None).floors(1);
+        let state = cluster(&[]);
+        let epoch = state.assigned(state.shard_of(&keyed(1)).unwrap());
+        assert!(take(&placements, &state, 1, 6));
+        assert!(take(&placements, &state, 2, 2));
+        let grain = keyed(1);
+        let route = Route::new(&state, state.shard_of(&grain).unwrap());
+
+        let forgot = placements.forget(&grain, route, 6, || {
+            // A release of another grain folds the forgotten floor, 6, into the watermark.
+            give_up(&placements, &state, 2, 2);
+            true
+        });
+        assert!(!forgot, "the grain runs again");
+        assert_eq!(placements.lock().watermarks.get(&epoch), Some(&6));
+        assert!(take(&placements, &state, 1, 6), "the restored grant");
+        assert!(!take(&placements, &state, 3, 5), "below the watermark");
+    }
+
+    /// A new assignment Epoch drops the watermarks of the old one, as it drops floors.
+    #[test]
+    fn a_new_epoch_drops_the_watermark() {
+        let placements = placements(Placement::PreferLocal, None).floors(0);
+        let state = cluster(&[]);
+        assert!(take(&placements, &state, 1, 3));
+        give_up(&placements, &state, 1, 3);
+        placements.note(&state, NodeId(2), TokioRuntime::new().read());
+        assert_eq!(placements.lock().watermarks.len(), 1, "same Epoch, kept");
+
+        let renewed = cluster(&[Command::Renew {
+            node: NodeId(1),
+            incarnation: 1,
+        }]);
+        placements.note(&renewed, NodeId(2), TokioRuntime::new().read());
+        assert!(placements.lock().watermarks.is_empty());
+        assert!(
+            take(&placements, &renewed, 1, 1),
+            "the old Epoch's watermark"
         );
     }
 }
