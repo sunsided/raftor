@@ -195,8 +195,9 @@ tasks:
       # the diagrams rendered are the repo's own.
       MMDC_NO_SANDBOX: "1"
     cmds:
-      # Set MMDC to override the mermaid-cli command.
-      - python3 scripts/lint-mermaid.py
+      # Set MMDC to override the mermaid-cli command. Paths after `--` limit the check to
+      # those files; without any, every tracked file is checked.
+      - python3 scripts/lint-mermaid.py {{.CLI_ARGS}}
 
   lint:review:
     desc: Check that docs/review/ index and generated Copilot instructions are current
