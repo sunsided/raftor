@@ -353,6 +353,12 @@ How a node protects its connections: `tls`, `mesh` or `insecure_dev`.
 An entry point through which clients outside the cluster call grains.
 _Avoid_: Proxy, edge node
 
+**Client Session**:
+A grain that queues messages for one connected client, which fetches them with long polls
+through a Gateway (issue #190, ADR 0018). Grains push to it; it expires once its client
+stops polling.
+_Avoid_: Subscription, channel
+
 **Multiaddr** _(planned, idea only)_:
 A self-describing address for a node, a shard or a grain, so that the address of a thing and
 its route compose (issue #87).
