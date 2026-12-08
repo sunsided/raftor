@@ -87,7 +87,9 @@ pub struct Request {
     /// it does not own the shard ([`Response::Placed`]).
     pub granted: bool,
     /// The generation of the placement a granted request or an [`Op`] other than a call
-    /// acts on (issue #128); 0 otherwise.
+    /// acts on (issue #128). On a call to the Shard Owner that is not granted, the
+    /// generation of a placement whose node refused the call, so that the owner places
+    /// the grain anew on that node (issue #141). Generations start at 1, so 0 names none.
     pub generation: u64,
     /// What the request asks for.
     pub op: Op,

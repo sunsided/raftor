@@ -36,6 +36,8 @@ mod placement;
 pub use crate::inbound::Inbound;
 pub use crate::inbound::ONE_WAY_WAIT;
 pub use crate::outbound::Outbound;
+pub use crate::outbound::REFUSALS;
+pub use crate::placement::FLOORS;
 pub use crate::placement::Placements;
 
 /// Where a call to a grain goes.

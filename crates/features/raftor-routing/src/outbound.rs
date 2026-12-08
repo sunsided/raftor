@@ -163,19 +163,6 @@ impl Remote for Outbound {
             })
     }
 
-    /// Send `call` along the current route.
-    ///
-    /// - On [`Response::Stale`], wait until this node has applied the receiver's table
-    ///   version and send again along the route read then; a second stale answer is
-    ///   [`CallError::Unavailable`].
-    /// - On [`Response::Moving`], or when this node's own table shows the shard moving, wait
-    ///   for this node's next table and try again, as often as it takes.
-    /// - On [`Response::Placed`], send the call, granted, to the node the owner placed the
-    ///   grain on, under the same route; that node may be this one.
-    ///
-    /// The waits have no bound of their own: the caller's deadline cancels them. A call of
-    /// an interface version the owner does not accept fails with
-    /// [`CallError::VersionMismatch`] before it is sent (issue #123).
     /// Report a placed grain whose activation here went for being idle to its owner
     /// ([`Op::Idle`]), once, if this node holds a grant of it.
     fn idle(&self, grain: &GrainId) -> BoxFuture<'static, ()> {
@@ -214,62 +201,130 @@ impl Remote for Outbound {
         })
     }
 
+    /// Send `call` along the current route.
+    ///
+    /// - On [`Response::Stale`] from the owner, wait until this node has applied the
+    ///   receiver's table version and send again along the route read then; a second stale
+    ///   answer is [`CallError::Unavailable`].
+    /// - On [`Response::Stale`] from the node the owner placed the grain on, ask the owner
+    ///   again the same way, naming the refused generation, so that it places the grain
+    ///   anew on that node (issue #141). After [`REFUSALS`] such asks, the next refusal is
+    ///   [`CallError::Unavailable`]. A count bounds them, as a one-way message has no
+    ///   deadline.
+    /// - On [`Response::Moving`], or when this node's own table shows the shard moving, wait
+    ///   for this node's next table and try again, as often as it takes.
+    /// - On [`Response::Placed`], send the call, granted, to the node the owner placed the
+    ///   grain on, under the same route; that node may be this one.
+    ///
+    /// The waits have no bound of their own: the caller's deadline cancels them. A call of
+    /// an interface version the owner does not accept fails with
+    /// [`CallError::VersionMismatch`] before it is sent (issue #123).
     fn call(&self, call: RemoteCall) -> BoxFuture<'static, Result<Vec<u8>, CallError>> {
         let (router, transport) = (self.router.clone(), Arc::clone(&self.transport));
         let local = self.local;
 
         Box::pin(async move {
-            let mut route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
+            let route = router.route(&call.grain).ok_or(CallError::Unavailable)?;
             if let Some(reply) = try_hint(&router, transport.as_ref(), local, &call, route).await? {
                 return Ok(reply);
             }
 
-            let mut retried = false;
-            let mut placed = None;
-            loop {
-                if route.moving_to.is_some() {
-                    route = next_table(&router, &call.grain, route).await?;
-                    continue;
-                }
-
-                if !router.accepts(route.owner, call.interface, call.version) {
-                    return Err(CallError::VersionMismatch);
-                }
-
-                let to = Target {
-                    route,
-                    local,
-                    placed,
-                };
-                match send(transport.as_ref(), to, call.clone()).await? {
-                    Response::Reply(reply) => return Ok(reply),
-                    Response::Placed { node, generation } if placed.is_none() => {
-                        if node != local {
-                            router
-                                .placements
-                                .remember(&call.grain, &route, node, generation);
-                        }
-                        placed = Some((node, generation));
-                    }
-                    Response::Placed { .. } => return Err(CallError::Unavailable),
-                    Response::Moving { to } => {
-                        tracing::debug!(grain = %call.grain, ?to, "shard moving, waiting");
-                        placed = None;
-                        route = next_table(&router, &call.grain, route).await?;
-                    }
-                    Response::Stale { .. } if retried => return Err(CallError::Unavailable),
-                    Response::Stale { table_version } => {
-                        tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
-                        retried = true;
-                        placed = None;
-                        route = router
-                            .refresh(&call.grain, table_version)
-                            .await
-                            .ok_or(CallError::Unavailable)?;
-                    }
-                }
-            }
+            deliver(&router, transport.as_ref(), local, &call, route).await
         })
+    }
+}
+
+/// How often a call asks the owner again after the node it placed the grain on refused
+/// the granted call ([`Remote::call`]).
+pub const REFUSALS: u8 = 3;
+
+/// What a call learned so far on its way ([`deliver`]).
+#[derive(Default)]
+struct Progress {
+    /// Whether the owner answered stale once already.
+    retried: bool,
+    /// How often a placed node refused the granted call.
+    refusals: u8,
+    /// Where the owner placed the grain, under which generation, for the next send.
+    placed: Option<(NodeId, u64)>,
+    /// The generation of the placement last refused, which the next ask names; 0 for none.
+    refused: u64,
+}
+
+/// [`Remote::call`] of `call` from node `local` along `route`, past the hint.
+async fn deliver(
+    router: &Router,
+    transport: &dyn Transport,
+    local: NodeId,
+    call: &RemoteCall,
+    mut route: Route,
+) -> Result<Vec<u8>, CallError> {
+    let mut at = Progress::default();
+    loop {
+        if route.moving_to.is_some() {
+            route = next_table(router, &call.grain, route).await?;
+            continue;
+        }
+
+        if !router.accepts(route.owner, call.interface, call.version) {
+            return Err(CallError::VersionMismatch);
+        }
+
+        let to = Target {
+            route,
+            local,
+            placed: at.placed,
+            refused: at.refused,
+        };
+        let table_version = match send(transport, to, call.clone()).await? {
+            Response::Reply(reply) => return Ok(reply),
+            Response::Placed { node, generation } if at.placed.is_none() => {
+                if node != local {
+                    router
+                        .placements
+                        .remember(&call.grain, &route, node, generation);
+                }
+                at.placed = Some((node, generation));
+                continue;
+            }
+            Response::Placed { .. } => return Err(CallError::Unavailable),
+            Response::Moving { to } => {
+                tracing::debug!(grain = %call.grain, ?to, "shard moving, waiting");
+                at.placed = None;
+                route = next_table(router, &call.grain, route).await?;
+                continue;
+            }
+            Response::Stale { table_version } => table_version,
+        };
+
+        at.stale()?;
+        tracing::debug!(grain = %call.grain, stale = ?route, table_version, "retrying");
+        route = router
+            .refresh(&call.grain, table_version)
+            .await
+            .ok_or(CallError::Unavailable)?;
+    }
+}
+
+impl Progress {
+    /// Note a stale answer to the last send: a refusal of the granted call by the placed
+    /// node, or a stale route at the owner. The next send goes to the owner.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Unavailable`] when the owner was stale twice, or the placed node
+    /// refused more than [`REFUSALS`] times.
+    fn stale(&mut self) -> Result<(), CallError> {
+        match self.placed.take() {
+            Some((_, generation)) if self.refusals < REFUSALS => {
+                self.refusals = self.refusals.saturating_add(1);
+                self.refused = generation;
+            }
+            None if !self.retried => self.retried = true,
+            _ => return Err(CallError::Unavailable),
+        }
+
+        Ok(())
     }
 }
 
@@ -308,6 +363,7 @@ async fn try_hint(
         },
         local,
         placed: Some((hint.node, hint.generation)),
+        refused: 0,
     };
     let answer = send(transport, to, call.clone()).await;
     if !matches!(answer, Ok(Response::Reply(_))) {
@@ -338,6 +394,9 @@ struct Target {
     /// The node the owner placed the grain on, and the generation of that placement;
     /// `None` to send to the owner.
     placed: Option<(NodeId, u64)>,
+    /// For a send to the owner, the generation of a placement the placed node refused;
+    /// 0 for none.
+    refused: u64,
 }
 
 /// Send `call` to `to`'s placed node, granted, or else to its owner, stamped with its route.
@@ -354,7 +413,7 @@ async fn send(
         table_version: route.table_version,
         from: to.local,
         granted: to.placed.is_some(),
-        generation: to.placed.map_or(0, |(_, generation)| generation),
+        generation: to.placed.map_or(to.refused, |(_, generation)| generation),
         op: Op::Call,
     };
 
