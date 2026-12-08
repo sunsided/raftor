@@ -391,10 +391,10 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 }
 
 /// The [`Applied`] state in `bytes`, written by [`encode`] in this format or an older one.
-/// The older formats lack the control state's last maps, of served versions, of
-/// incarnations, of replicas, of assignment Epochs, of ephemeral members and of code
-/// digests: an empty
-/// collection is one zero byte, its length, which is appended per collection.
+/// The older formats lack some of the control state's last collections: served versions,
+/// incarnations, replicas, assignment Epochs, ephemeral members and code digests. An empty
+/// collection is one zero byte, its length, so one zero byte is appended per missing
+/// collection.
 fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
     let missing = match bytes.first() {
         Some(&FORMAT_BEFORE_VERSIONS) => 6,

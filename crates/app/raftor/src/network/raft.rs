@@ -116,7 +116,9 @@ pub(crate) enum RpcType {
     /// full member by mistake.
     JoinEphemeral,
     /// Ask the node to commit the code digest of another one's grain type (membership,
-    /// issue #197; members only, each for itself).
+    /// issue #197; members only, each for itself). A node of an older build refuses the
+    /// code, and the asking node retries in the background until a leader of a newer build
+    /// takes it; nothing else waits for the digest.
     Code,
 }
 

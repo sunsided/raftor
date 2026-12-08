@@ -301,6 +301,8 @@ fn codes(state: &ControlState) -> Vec<CodeRow> {
             digest: digest.to_string(),
         })
         .collect();
+    // Stable, so each grain type keeps the numeric node order `codes` gives; the node's
+    // decimal text would sort "10" before "2".
     rows.sort_by_key(|row| row.grain_type);
     rows
 }
