@@ -77,10 +77,11 @@ repos:
 
       - id: mermaid
         name: mermaid diagrams render
-        entry: task lint:mermaid
+        # Only the staged files: rendering every diagram takes most of a commit's wait.
+        # CI's `task lint` still renders them all.
+        entry: task lint:mermaid --
         language: system
         types_or: [markdown, rust]
-        pass_filenames: false
 
       - id: clippy
         name: clippy (pedantic)
