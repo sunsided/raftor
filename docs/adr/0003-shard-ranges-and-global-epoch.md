@@ -229,16 +229,17 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   - **Liveness.** A refusal costs one more round trip to the owner. It never loops on one
     generation, because each re-placement draws a new one. A new generation is refused
     again only if the host gives up a younger placement within that round trip. A refusal
-    of a granted call does not use up the caller's one stale retry, so the caller retries
-    until its deadline.
+    of a granted call does not use up the caller's one stale retry. The caller asks the
+    owner again at most three times per call, and then fails with `Unavailable`. A count
+    bounds the retries, because a one-way message has no deadline.
   - **Migration.** An Adopt is a granted request too. If the target gave up a younger
     placement during the move, it refuses the Adopt, and the migration context is lost,
     as for an Adopt that does not arrive. The next call re-places the grain on the target.
   - **Bound.** A host keeps at most one watermark per assignment Epoch of the shards in
     its table. This is bounded by the shard count, not by the grain count.
   - **Formats.** Call frames, the log and snapshots do not change. Watermarks live in
-    memory, as floors do. The generation field of a call that is not granted was always 0,
-    and now names a refused placement. Generations start at 1, so 0 names none. An owner
+    memory, as floors do. The generation field of a call (`Op::Call`) that is not granted
+    was always 0, and now names a refused placement. Generations start at 1, so 0 names none. An owner
     on an older build ignores the field.
   - **Rollout.** A host with watermarks needs owners that re-place on a refusal. With an
     older owner, an over-refused call fails with `Unavailable` at its second stale answer.
