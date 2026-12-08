@@ -546,9 +546,15 @@ mod floors {
         }
 
         /// Whether `host` takes `grain` under `generation` and `epoch`: it holds that
-        /// grant, or the generation is above the grain's floor and the watermark.
+        /// grant, or the generation passes the floors ([`Floors::passes`]).
         fn admits(&self, host: &Host, grain: usize, generation: u8, epoch: u8) -> bool {
             let held = host.held.get(grain).copied().flatten() == Some((generation, epoch));
+            held || self.passes(host, grain, generation, epoch)
+        }
+
+        /// Whether `generation` of `grain` under `epoch` is above the grain's floor on
+        /// `host` and the watermark that holds for `epoch` there.
+        fn passes(&self, host: &Host, grain: usize, generation: u8, epoch: u8) -> bool {
             let floored = host
                 .floors
                 .get(grain)
@@ -557,7 +563,7 @@ mod floors {
                 .is_some_and(|(floor_epoch, floor)| floor_epoch == epoch && generation <= floor);
             let marked = generation <= self.watermark(host, epoch);
 
-            held || !(floored || marked)
+            !(floored || marked)
         }
 
         /// Raise the floor of `grain` on `host` to `generation` under `epoch`, and fold
@@ -678,12 +684,12 @@ mod floors {
                     state.answer = Some((grain, target, generation));
                     Caller::Sent(generation)
                 }
-                Some((host, generation)) => {
-                    if redraw && !self.has(Fault::SameGeneration) {
-                        state.answer = Some((grain, host, generation));
-                    }
-                    Caller::Sent(generation)
+                Some((host, _)) if redraw => {
+                    // The fault: the refused generation again, instead of a new one.
+                    state.answer = Some((grain, host, refused));
+                    Caller::Sent(refused)
                 }
+                Some((_, generation)) => Caller::Sent(generation),
                 None => Caller::Idle,
             };
             *state.callers.get_mut(grain)? = caller;
@@ -881,30 +887,30 @@ mod floors {
     }
 
     /// Whether, while the owner is renewed, its last generation is at least every floor
-    /// and watermark that holds for its Epoch in `state`, so that a fresh draw passes
-    /// them.
-    fn counter_above_floors(model: &Floors, state: &State) -> bool {
-        let owner = &state.owner;
-        !owner.renewed
+    /// and every watermark a host keeps, of any Epoch, in `state`, so that a fresh draw
+    /// passes them. A host must have dropped those of earlier Epochs, whose counter ran
+    /// higher.
+    fn counter_above_floors(_: &Floors, state: &State) -> bool {
+        let generation = state.owner.generation;
+        !state.owner.renewed
             || state.hosts.iter().all(|host| {
-                let floors = host
-                    .floors
-                    .iter()
-                    .flatten()
-                    .filter(|(epoch, _)| *epoch == state.epoch)
-                    .all(|(_, floor)| *floor <= owner.generation);
-                floors && model.watermark(host, state.epoch) <= owner.generation
+                let floors = host.floors.iter().flatten().map(|(_, floor)| floor);
+                floors
+                    .chain(&host.watermarks)
+                    .all(|floor| *floor <= generation)
             })
     }
 
     /// Whether the generation the owner answered a refusal with in the last step, if
-    /// any, passes the floors of its host in `state`.
+    /// any, is above the grain's floor and the Epoch's watermark on the answered host, as
+    /// they stand right after the answer. A held grant does not count: the refused
+    /// placement is one the host does not hold.
     fn answer_accepted(model: &Floors, state: &State) -> bool {
         state.answer.is_none_or(|(grain, host, generation)| {
             state
                 .hosts
                 .get(host)
-                .is_some_and(|host| model.admits(host, grain, generation, state.epoch))
+                .is_some_and(|host| model.passes(host, grain, generation, state.epoch))
         })
     }
 
