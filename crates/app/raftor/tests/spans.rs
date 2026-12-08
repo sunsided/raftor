@@ -4,6 +4,8 @@
 //! A test binary of its own: it installs the global tracing subscriber, and tracing caches
 //! callsite interest across threads, which would change what other tests' spans do
 //! (docs/review/simulation.md). Its tests share the one exporter that subscriber feeds.
+//! Each test calls `spans()` before it starts the code under test: a span opened before the
+//! subscriber is installed is never exported.
 #![cfg(feature = "otlp")]
 
 use std::sync::Arc;

@@ -87,6 +87,46 @@ fn frames_keep_their_side() {
     assert!(Gateway::decode_answer(&frame).is_err());
 }
 
+/// A call whose flags byte sets a bit protocol 2 does not define is refused; with the
+/// trace bit alone, the trace context is read before the arguments.
+#[test]
+fn calls_refuse_undefined_flags() {
+    let call = ClientCall {
+        grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
+        interface: InterfaceId(2),
+        version: 3,
+        method: MethodId(4),
+        // Longer than a trace context, so a frame read with one would not run short.
+        args: vec![5; 40],
+        timeout: Duration::from_secs(1),
+        trace: None,
+    };
+    let frame = Gateway::encode_call(1, call.clone()).unwrap();
+    // The flags byte comes before the arguments, which end the frame.
+    let at = frame.len() - call.args.len() - 1;
+    assert_eq!(frame[at], 0);
+
+    for flags in [0x02, 0x03, 0x80, 0xff] {
+        let mut flagged = frame.clone();
+        flagged[at] = flags;
+        assert!(Gateway::decode_call(&flagged).is_err(), "{flags:#04x}");
+    }
+
+    let mut traced = frame.clone();
+    traced[at] = 1;
+    let context = [[7; 16].as_slice(), &[8; 8], &[1]].concat();
+    let after = at + 1;
+    traced.splice(after..after, context);
+    let (_, decoded) = Gateway::decode_call(&traced).unwrap();
+    assert_eq!(decoded.args, call.args);
+    let expected = TraceContext {
+        trace_id: [7; 16],
+        span_id: [8; 8],
+        flags: 1,
+    };
+    assert_eq!(decoded.trace, Some(expected));
+}
+
 /// A client's hello admits it, and it learns the Cluster Id.
 #[tokio::test]
 async fn hellos_admit_a_client() {

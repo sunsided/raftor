@@ -115,6 +115,8 @@ pub enum DecodeError {
     Op(u8),
     /// A field is too long for its length prefix, when encoding.
     TooLong,
+    /// The flags byte of a call sets a bit the format does not define.
+    Flags(u8),
 }
 
 impl fmt::Display for DecodeError {
@@ -125,6 +127,7 @@ impl fmt::Display for DecodeError {
             Self::Kind(kind) => write!(f, "unknown message kind {kind}"),
             Self::Op(op) => write!(f, "unknown request op {op}"),
             Self::TooLong => f.write_str("a field is too long to encode"),
+            Self::Flags(flags) => write!(f, "undefined flag bits in {flags:#04x}"),
         }
     }
 }

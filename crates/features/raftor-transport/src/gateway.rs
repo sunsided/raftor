@@ -145,7 +145,11 @@ fn read_call(input: &mut Reader<'_>) -> Result<(u64, ClientCall), DecodeError> {
     let version = input.u16()?;
     let method = MethodId(input.u16()?);
     let timeout = Duration::from_micros(input.u64()?);
-    let trace = if input.u8()? & HAS_TRACE == 0 {
+    let flags = input.u8()?;
+    if flags & !HAS_TRACE != 0 {
+        return Err(DecodeError::Flags(flags));
+    }
+    let trace = if flags == 0 {
         None
     } else {
         Some(TraceContext {
