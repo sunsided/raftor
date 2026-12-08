@@ -9,8 +9,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::BoxFuture;
+use crate::GrainTypeId;
 use crate::InterfaceId;
 use crate::Uuid;
+use crate::control::CodeDigest;
 use crate::control::ControlView;
 use crate::control::NodeId;
 use crate::control::Settings;
@@ -82,6 +84,23 @@ pub trait ControlNode: ControlView {
         node: NodeId,
         interface: InterfaceId,
         versions: Versions,
+    ) -> BoxFuture<'_, io::Result<Admission>>;
+
+    /// Commit that the code backing `grain_type` on `node` has `digest`, or none
+    /// ([`Command::Code`], issue #197), replacing what it stated before. Only the leader
+    /// commits; others answer [`Admission::NotLeader`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when Raft fails or rejects the command, such as for a node that is not a
+    /// member.
+    ///
+    /// [`Command::Code`]: crate::control::Command::Code
+    fn code(
+        &self,
+        node: NodeId,
+        grain_type: GrainTypeId,
+        digest: Option<CodeDigest>,
     ) -> BoxFuture<'_, io::Result<Admission>>;
 
     /// Commit that `node` restarted as `incarnation` ([`Command::Renew`]): every shard it

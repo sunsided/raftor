@@ -25,9 +25,11 @@ use std::io;
 use std::time::Duration;
 
 use raftor_domain::BoxFuture;
+use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::Uuid;
 use raftor_domain::control::Admission;
+use raftor_domain::control::CodeDigest;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Settings;
@@ -87,6 +89,26 @@ pub trait PeerClient: Send + Sync {
         versions: Versions,
     ) -> BoxFuture<'a, io::Result<Admission>> {
         let _ = (peer, node, interface, versions);
+        Box::pin(std::future::ready(Err(io::Error::from(
+            io::ErrorKind::Unsupported,
+        ))))
+    }
+
+    /// Ask the node at `peer` to commit the digest of the code that backs `grain_type` on
+    /// `node` ([`announce`](crate::announce())). Unsupported unless implemented.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `peer` cannot be reached or fails to commit; by default with
+    /// [`io::ErrorKind::Unsupported`].
+    fn code<'a>(
+        &'a self,
+        peer: &'a str,
+        node: NodeId,
+        grain_type: GrainTypeId,
+        digest: Option<CodeDigest>,
+    ) -> BoxFuture<'a, io::Result<Admission>> {
+        let _ = (peer, node, grain_type, digest);
         Box::pin(std::future::ready(Err(io::Error::from(
             io::ErrorKind::Unsupported,
         ))))

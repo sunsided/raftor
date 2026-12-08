@@ -10,6 +10,7 @@
 //! | `/api/shards` | the shard table: range, owner, Epoch, Handoff target |
 //! | `/api/handoffs` | the shards being handed off |
 //! | `/api/activations` | the activations of each grain type, on this node only |
+//! | `/api/codes` | the digest of the code each member runs a grain type with, such as a WebAssembly component's; compiled-in grain types have none |
 //! | `/api/sql?q=<query>` | with the `sql` feature: a SQL query over those tables (module `sql`) |
 //!
 //! Members, shards and Handoffs are this node's view of the control state, so every node
@@ -76,6 +77,17 @@ struct MemberRow {
     node: String,
     /// `active`, `leaving` or `dead`.
     status: &'static str,
+}
+
+/// The code a member runs a grain type with (issue #197).
+#[derive(Serialize)]
+struct CodeRow {
+    /// The grain type's id.
+    grain_type: u32,
+    /// The member's node id, in decimal.
+    node: String,
+    /// The code's digest, a multihash in hex.
+    digest: String,
 }
 
 /// A shard of the shard table.
@@ -200,6 +212,7 @@ fn respond(
         "/api/shards" => json(&shards(&state)),
         "/api/handoffs" => json(&handoffs(&state)),
         "/api/activations" => json(&activations(host)),
+        "/api/codes" => json(&codes(&state)),
         #[cfg(feature = "sql")]
         "/api/sql" => sql_response(uri.query(), &state, host, runtime),
         _ => plain(StatusCode::NOT_FOUND, "no such page"),
@@ -276,6 +289,20 @@ fn members(state: &ControlState) -> Vec<MemberRow> {
             },
         })
         .collect()
+}
+
+/// Every code digest of `state`, by grain type, then node.
+fn codes(state: &ControlState) -> Vec<CodeRow> {
+    let mut rows: Vec<CodeRow> = state
+        .codes()
+        .map(|(node, grain_type, digest)| CodeRow {
+            grain_type: grain_type.0,
+            node: node.0.to_string(),
+            digest: digest.to_string(),
+        })
+        .collect();
+    rows.sort_by_key(|row| row.grain_type);
+    rows
 }
 
 /// Every shard of `state`, in hash order.
@@ -357,7 +384,9 @@ mod tests {
 
     use http_body_util::BodyExt as _;
     use raftor_domain::BoxFuture;
+    use raftor_domain::GrainTypeId;
     use raftor_domain::Uuid;
+    use raftor_domain::control::CodeDigest;
     use raftor_domain::control::Command;
     use raftor_domain::control::NodeId;
     use raftor_domain::control::Settings;
@@ -397,9 +426,15 @@ mod tests {
             .unwrap();
         state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
         let first = state.shards().next().unwrap().first;
+        let code = Command::Code {
+            node: NodeId(2),
+            grain_type: GrainTypeId(7),
+            digest: Some(CodeDigest::Sha256([0xab; 32])),
+        };
+        state.apply(3, code).unwrap();
         state
             .apply(
-                3,
+                4,
                 Command::BeginHandoff {
                     shard: first,
                     to: NodeId(2),
@@ -442,6 +477,13 @@ mod tests {
         assert_eq!(shards[0]["first"], "0x0000000000000000");
         assert_eq!(shards[0]["moving_to"], "2");
         assert_eq!(shards.last().unwrap()["last"], "0xffffffffffffffff");
+
+        let codes = get("/api/codes").await;
+        let digest = format!("1220{}", "ab".repeat(32));
+        assert_eq!(
+            codes,
+            serde_json::json!([{"grain_type": 7, "node": "2", "digest": digest}])
+        );
 
         let handoffs = get("/api/handoffs").await;
         assert_eq!(

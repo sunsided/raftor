@@ -13,7 +13,9 @@ use std::fmt;
 pub use uuid::Uuid;
 
 /// The explicit, stable numeric id of a grain type, `#[grain(type_id = …)]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct GrainTypeId(pub u32);
 
 /// The explicit, stable numeric id of a grain interface, `#[grain(interface = …)]`.

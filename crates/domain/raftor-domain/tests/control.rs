@@ -12,6 +12,7 @@ mod control {
     use raftor_domain::GrainKey;
     use raftor_domain::GrainTypeId;
     use raftor_domain::Uuid;
+    use raftor_domain::control::CodeDigest;
     use raftor_domain::control::Command;
     use raftor_domain::control::ControlState;
     use raftor_domain::control::INITIAL_SHARDS;
@@ -354,6 +355,45 @@ mod control {
 
         state.apply(7, Command::Leave { node }).unwrap();
         assert!(!state.is_ephemeral(node));
+    }
+
+    /// A member states the digest of a grain type's code, replaces it on restart, clears
+    /// it with none, and loses it when it leaves; members that run other code for the grain
+    /// type are reported, dead ones not (issue #197).
+    #[test]
+    fn members_state_their_code() {
+        let mut state = bootstrapped();
+        let (old, new) = (CodeDigest::Sha256([1; 32]), CodeDigest::Sha256([2; 32]));
+        let grain_type = GrainTypeId(7);
+        let code = |node, digest| Command::Code {
+            node: NodeId(node),
+            grain_type,
+            digest,
+        };
+        state.apply(2, Command::Join { node: NodeId(2) }).unwrap();
+        state.apply(3, Command::Join { node: NodeId(3) }).unwrap();
+        state.apply(4, code(1, Some(old))).unwrap();
+        state.apply(5, code(2, Some(old))).unwrap();
+        state.apply(6, code(3, Some(new))).unwrap();
+        assert_eq!(state.code(NodeId(3), grain_type), Some(new));
+
+        let others: Vec<_> = state.other_codes(grain_type, old).collect();
+        assert_eq!(others, [(NodeId(3), new)]);
+        let others: Vec<_> = state.other_codes(grain_type, new).collect();
+        assert_eq!(others, [(FOUNDER, old), (NodeId(2), old)]);
+
+        state.apply(7, code(2, Some(new))).unwrap();
+        state.apply(8, Command::Dead { node: NodeId(3) }).unwrap();
+        let others: Vec<_> = state.other_codes(grain_type, old).collect();
+        assert_eq!(others, [(NodeId(2), new)], "a dead member runs nothing");
+
+        state.apply(9, code(2, None)).unwrap();
+        assert_eq!(state.code(NodeId(2), grain_type), None);
+        state.apply(10, Command::Drain { node: NodeId(2) }).unwrap();
+        state.apply(11, Command::Leave { node: NodeId(2) }).unwrap();
+        assert_eq!(state.codes().count(), 2);
+        let unknown = state.apply(12, code(9, Some(old)));
+        assert_eq!(unknown, Err(Rejection::UnknownNode(NodeId(9))));
     }
 
     /// A Handoff moves ownership only when it completes, under the completing index.

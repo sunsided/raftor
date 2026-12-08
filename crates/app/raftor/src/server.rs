@@ -475,11 +475,18 @@ impl Server {
     /// leads.
     fn run_background(&self) {
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
-        let (id, serves, network) = (self.id, self.node.interfaces(), self.network.clone());
+        let (id, statement, network) = (self.id, self.node.statement(), self.network.clone());
         let incarnation = self.incarnation;
         self.runtime.spawn(Box::pin(async move {
-            raftor_membership::announce(id, incarnation, &serves, &network, &*control, &*runtime)
-                .await;
+            raftor_membership::announce(
+                id,
+                incarnation,
+                &statement,
+                &network,
+                &*control,
+                &*runtime,
+            )
+            .await;
         }));
         let (control, runtime) = (Arc::clone(&self.control), Arc::clone(&self.runtime));
         let network = self.network.clone();
