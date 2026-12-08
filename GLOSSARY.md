@@ -349,9 +349,16 @@ Kind and registered Grain Types.
 **Security Mode** _(planned)_:
 How a node protects its connections: `tls`, `mesh` or `insecure_dev`.
 
-**Gateway** _(planned)_:
-An entry point through which clients outside the cluster call grains.
+**Gateway**:
+An entry point through which clients outside the cluster call grains (issue #125). A node
+serves it on an address of its own, and a `Client` calls through it.
 _Avoid_: Proxy, edge node
+
+**Client Session**:
+A grain that queues messages for one connected client, which fetches them with long polls
+through a Gateway (issue #190, ADR 0018). Grains push to it; it expires once its client
+stops polling.
+_Avoid_: Subscription, channel
 
 **Multiaddr** _(planned, idea only)_:
 A self-describing address for a node, a shard or a grain, so that the address of a thing and

@@ -29,6 +29,8 @@ mod reminders;
 #[cfg(test)]
 mod replicated;
 #[cfg(test)]
+mod session;
+#[cfg(test)]
 mod storage;
 mod support;
 #[cfg(test)]

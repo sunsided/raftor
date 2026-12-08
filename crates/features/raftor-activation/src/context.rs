@@ -358,6 +358,13 @@ impl<'a, G: Grain> SharedContext<'a, G> {
     pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
         self.env.get(key)
     }
+
+    /// The node's runtime: its clock, and sleeps that follow simulated time in tests. A
+    /// shared turn that waits, as a session's poll does, sleeps through it.
+    #[must_use]
+    pub fn runtime(&self) -> &raftor_rt::RuntimeRef {
+        self.env.arena.runtime()
+    }
 }
 
 /// The value of a [`Staged`] state, for code that reads it outside a turn.
