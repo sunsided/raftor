@@ -479,15 +479,24 @@ async fn overrun(runtime: &RuntimeRef, control: &CallControl, grace: Duration) {
 fn turn_span<G: Grain>(id: &GrainId, envelope: &Envelope<G>) -> tracing::Span {
     match envelope {
         Envelope::Call {
-            request, caller, ..
-        } => tracing::debug_span!(
-            parent: caller,
-            "turn",
-            grain = %id,
-            grain_type = id.type_id.0,
-            method = G::method_id(request).0,
-            kind = ?G::kind(request),
-        ),
+            request,
+            caller,
+            cause,
+            ..
+        } => {
+            let span = tracing::debug_span!(
+                parent: caller,
+                "turn",
+                grain = %id,
+                grain_type = id.type_id.0,
+                method = G::method_id(request).0,
+                kind = ?G::kind(request),
+            );
+            if let Some(cause) = *cause {
+                raftor_telemetry::link(&span, cause);
+            }
+            span
+        }
         Envelope::Timer(name) => tracing::debug_span!(
             "timer",
             grain = %id,

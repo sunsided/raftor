@@ -26,6 +26,7 @@ use raftor_domain::remote::RemoteCall;
 use raftor_routing::Outbound;
 use raftor_rt::RuntimeRef;
 use raftor_rt::net::TcpListener;
+use raftor_telemetry::W3cContext;
 use raftor_transport::Serves;
 use raftor_transport::gateway::ClientCall;
 use raftor_transport::gateway::Gateway;
@@ -34,6 +35,7 @@ use raftor_transport::security::GatewaySecurity;
 use raftor_transport::security::Stream;
 use raftor_transport::serve_exchange;
 use tokio::sync::Semaphore;
+use tracing::Instrument as _;
 
 /// The most client connections a gateway serves at once.
 pub const MAX_CLIENTS: usize = 256;
@@ -109,7 +111,10 @@ async fn serve_client(
         }
     };
 
-    let serves: Serves<Gateway> = Arc::new(move |call| answer(routes.clone(), call));
+    // A client with a certificate the gateway checked may join its calls to the client's
+    // trace; an unchecked one only links to it, so it cannot write into others' traces.
+    let trusted = matches!(security, GatewaySecurity::Tls(_));
+    let serves: Serves<Gateway> = Arc::new(move |call| answer(routes.clone(), call, trusted));
     serve_exchange::<Gateway, _>(stream, serves, &*runtime, CLIENT_IN_FLIGHT).await
 }
 
@@ -135,7 +140,30 @@ async fn set_up(
 /// Run `call` through `routes` and encode its reply: at most for the node's call timeout,
 /// with a call chain of its own. A call without time left fails with
 /// [`CallError::Timeout`].
-fn answer(routes: Routes, call: ClientCall) -> BoxFuture<'static, Vec<u8>> {
+///
+/// The call runs in a `gateway call` span. With the client's trace context, the span joins
+/// the client's trace when the client is `trusted`, and links to it otherwise (issue
+/// #198).
+fn answer(routes: Routes, call: ClientCall, trusted: bool) -> BoxFuture<'static, Vec<u8>> {
+    let span = tracing::debug_span!("gateway call", grain = %call.grain);
+    if let Some(trace) = call.trace {
+        let context = W3cContext {
+            trace_id: trace.trace_id,
+            span_id: trace.span_id,
+            flags: trace.flags,
+        };
+        if trusted {
+            raftor_telemetry::follow(&span, context);
+        } else {
+            raftor_telemetry::link(&span, context);
+        }
+    }
+
+    Box::pin(answer_in(routes, call).instrument(span))
+}
+
+/// [`answer`], inside its span.
+fn answer_in(routes: Routes, call: ClientCall) -> BoxFuture<'static, Vec<u8>> {
     Box::pin(async move {
         let timeout = call.timeout.min(routes.call_timeout);
         if timeout.is_zero() {

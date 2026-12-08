@@ -137,6 +137,18 @@ pub fn follow(span: &tracing::Span, parent: W3cContext) {
     otlp::follow(span, parent);
 }
 
+/// Link `span` to the span that `cause` names, without joining its trace: for work a
+/// one-way message started, which its sender does not wait for (issue #200). Does nothing
+/// when spans are not exported.
+#[cfg_attr(
+    not(feature = "otlp"),
+    expect(unused_variables, reason = "without export there is no span to link")
+)]
+pub fn link(span: &tracing::Span, cause: W3cContext) {
+    #[cfg(feature = "otlp")]
+    otlp::link(span, cause);
+}
+
 /// The layer that prints events to stderr, coloured only when stderr is a terminal, so
 /// that collected logs, such as a Kubernetes pod's, carry no escape codes.
 fn print_layer<S>() -> tracing_subscriber::fmt::Layer<
