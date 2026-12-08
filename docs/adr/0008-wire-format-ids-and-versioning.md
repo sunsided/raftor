@@ -166,3 +166,9 @@ application error from an infrastructure error.
   address. `RAFTOR_ADMIN_LISTEN`, `RAFTOR_GATEWAY_LISTEN` and the gateway list of
   `Client::builder` take multiaddrs too; the two listeners accept TCP only and refuse any
   other form at configuration.
+- 2026-12-08: Code digests (issue #197, ADR 0017) add `Command::Code` last to the log's
+  command enum, `RpcType::Code` (13) to the membership RPCs, and a last map to the
+  control state, which moves snapshots to format 7. An older build cannot decode the
+  command or the RPC; format 6 snapshots still install, with an empty map appended. A
+  node whose leader is on an older build retries its statement in the background, which
+  stalls none of its work.

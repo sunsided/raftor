@@ -70,27 +70,31 @@ impl<C> ControlConfig for C where
 /// The first byte of every snapshot: version 5 is the postcard encoding of [`Applied`]. Raise
 /// it when that encoding changes, and keep reading the old one while snapshots of it may
 /// still exist.
-const SNAPSHOT_FORMAT: u8 = 6;
+const SNAPSHOT_FORMAT: u8 = 7;
+
+/// The format before the control state kept code digests (issue #197). Its encoding of
+/// [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+const FORMAT_BEFORE_CODES: u8 = 6;
 
 /// The format before the control state listed ephemeral members (issue #169). Its encoding
-/// of [`Applied`] lacks only the last field, which [`decode_applied`] appends.
+/// of [`Applied`] lacks the last two fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_EPHEMERAL: u8 = 5;
 
 /// The format before the control state kept the assignment Epochs of split shards (issue
-/// #160). Its encoding of [`Applied`] lacks the last two fields, which [`decode_applied`]
+/// #160). Its encoding of [`Applied`] lacks the last three fields, which [`decode_applied`]
 /// appends.
 const FORMAT_BEFORE_ASSIGNED: u8 = 4;
 
 /// The format before the control state listed the replicas of shards (issue #130). Its
-/// encoding of [`Applied`] lacks the last three fields, which [`decode_applied`] appends.
+/// encoding of [`Applied`] lacks the last four fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_REPLICAS: u8 = 3;
 
 /// The format before the control state listed the incarnations of members (issue #127).
-/// Its encoding of [`Applied`] lacks the last four fields, which [`decode_applied`] appends.
+/// Its encoding of [`Applied`] lacks the last five fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_INCARNATIONS: u8 = 2;
 
 /// The format before the control state listed the versions members serve (issue #123). Its
-/// encoding of [`Applied`] lacks the last five fields, which [`decode_applied`] appends.
+/// encoding of [`Applied`] lacks the last six fields, which [`decode_applied`] appends.
 const FORMAT_BEFORE_VERSIONS: u8 = 1;
 
 /// Everything applied so far; also the snapshot format.
@@ -387,16 +391,18 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 }
 
 /// The [`Applied`] state in `bytes`, written by [`encode`] in this format or an older one.
-/// The older formats lack the control state's last maps, of served versions, of
-/// incarnations, of replicas, of assignment Epochs and of ephemeral members: an empty
-/// collection is one zero byte, its length, which is appended per collection.
+/// The older formats lack some of the control state's last collections: served versions,
+/// incarnations, replicas, assignment Epochs, ephemeral members and code digests. An empty
+/// collection is one zero byte, its length, so one zero byte is appended per missing
+/// collection.
 fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
     let missing = match bytes.first() {
-        Some(&FORMAT_BEFORE_VERSIONS) => 5,
-        Some(&FORMAT_BEFORE_INCARNATIONS) => 4,
-        Some(&FORMAT_BEFORE_REPLICAS) => 3,
-        Some(&FORMAT_BEFORE_ASSIGNED) => 2,
-        Some(&FORMAT_BEFORE_EPHEMERAL) => 1,
+        Some(&FORMAT_BEFORE_VERSIONS) => 6,
+        Some(&FORMAT_BEFORE_INCARNATIONS) => 5,
+        Some(&FORMAT_BEFORE_REPLICAS) => 4,
+        Some(&FORMAT_BEFORE_ASSIGNED) => 3,
+        Some(&FORMAT_BEFORE_EPHEMERAL) => 2,
+        Some(&FORMAT_BEFORE_CODES) => 1,
         _ => return decode(bytes),
     };
 
@@ -413,6 +419,7 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
     match bytes.split_first() {
         Some((
             &(SNAPSHOT_FORMAT
+            | FORMAT_BEFORE_CODES
             | FORMAT_BEFORE_EPHEMERAL
             | FORMAT_BEFORE_ASSIGNED
             | FORMAT_BEFORE_REPLICAS

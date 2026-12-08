@@ -50,6 +50,7 @@ use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
 use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
+use raftor_domain::control::CodeDigest;
 use raftor_domain::control::Versions;
 use wasmtime::Config;
 use wasmtime::Engine;
@@ -119,6 +120,9 @@ impl From<wasmtime::Error> for LoadError {
 pub struct Component {
     /// What every activation of it instantiates.
     loaded: Arc<Loaded>,
+    /// The SHA-256 digest of the component's bytes, which the node states to the cluster so
+    /// that members running other code for a grain type are noticed (issue #197).
+    digest: CodeDigest,
 }
 
 impl Component {
@@ -140,9 +144,16 @@ impl Component {
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         let pre = linker.instantiate_pre(&component)?;
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let digest = sha256
+            .as_ref()
+            .try_into()
+            .map(CodeDigest::Sha256)
+            .map_err(|_| LoadError("SHA-256 gave no 32 bytes".to_owned()))?;
 
         Ok(Self {
             loaded: Arc::new(Loaded { engine, pre }),
+            digest,
         })
     }
 
@@ -162,7 +173,13 @@ impl Component {
             instance: Mutex::default(),
         };
 
-        GrainKind::new(type_id, interface, versions, make)
+        GrainKind::new(type_id, interface, versions, make).code(self.digest)
+    }
+
+    /// The SHA-256 digest of the component's bytes.
+    #[must_use]
+    pub fn digest(&self) -> CodeDigest {
+        self.digest
     }
 }
 

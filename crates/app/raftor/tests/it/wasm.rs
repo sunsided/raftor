@@ -146,6 +146,20 @@ async fn a_failed_call_keeps_the_state() {
     assert_eq!(add(&node, FIRST, "b", 1).await, Ok(6));
 }
 
+/// A component's digest is the SHA-256 multihash of its bytes, the same at every load, and
+/// the grain types made from it carry it (issue #197).
+#[test]
+fn a_component_has_a_digest() {
+    let (first, second) = (component(), component());
+    let digest = first.digest();
+    assert_eq!(digest, second.digest());
+    let text = digest.to_string();
+    assert!(text.starts_with("1220") && text.len() == 68, "{text}");
+    let versions = Versions { min: 1, max: 1 };
+    let kind = first.kind(GrainTypeId(FIRST.0), InterfaceId(FIRST.1), versions);
+    assert_eq!(kind.code_digest(), Some(digest));
+}
+
 /// A component that is not one fails to load.
 #[test]
 fn invalid_bytes_fail_to_load() {

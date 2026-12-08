@@ -17,6 +17,7 @@ use raftor_domain::GrainKey;
 use raftor_domain::GrainStorage;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
+use raftor_domain::control::CodeDigest;
 use raftor_domain::control::Versions;
 use raftor_domain::lease::Lease;
 use raftor_domain::quarantine;
@@ -93,6 +94,9 @@ trait ErasedArena: Send + Sync {
     /// The interface the grain type implements, and the versions it accepts.
     fn interface(&self) -> (InterfaceId, Versions);
 
+    /// The digest of the code behind the grain type; `None` for a compiled-in one.
+    fn code(&self) -> Option<CodeDigest>;
+
     /// Stop serving (`true`) or serve again (`false`); see [`Arena::fence`].
     fn fence(&self, fenced: bool);
 
@@ -146,6 +150,10 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn interface(&self) -> (InterfaceId, Versions) {
         (self.kind().interface(), self.kind().versions())
+    }
+
+    fn code(&self) -> Option<CodeDigest> {
+        self.kind().code_digest()
     }
 
     fn fence(&self, fenced: bool) {
@@ -602,6 +610,16 @@ impl Host {
         self.by_grain_type
             .values()
             .map(|arena| arena.interface())
+            .collect()
+    }
+
+    /// The grain types registered here, with the digest of the code behind each, which a
+    /// node states to the cluster (issue #197); `None` for compiled-in ones.
+    #[must_use]
+    pub fn codes(&self) -> std::collections::BTreeMap<GrainTypeId, Option<CodeDigest>> {
+        self.by_grain_type
+            .iter()
+            .map(|(&grain_type, arena)| (grain_type, arena.code()))
             .collect()
     }
 

@@ -20,6 +20,7 @@ mod join;
 mod leave;
 mod maintain;
 
+pub use crate::announce::Statement;
 pub use crate::announce::announce;
 pub use crate::discovery::Discovery;
 pub use crate::discovery::DnsDiscovery;
