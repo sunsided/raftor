@@ -125,6 +125,17 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
 /// `E`.
 pub type Replier<T, E> = tokio::sync::oneshot::Sender<Result<T, CallError<E>>>;
 
+/// Hold `value`, the result of a method that cannot fail, for `replier` until the output
+/// gate opens. Generated dispatch calls it, so that a method returning another type than
+/// its interface's is refused at this call.
+pub fn reply_ok<T, E>(replier: Replier<T, E>, value: T) -> Reply
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    reply(replier, Ok(value))
+}
+
 /// Hold `result` for `replier` until the output gate opens.
 pub fn reply<T, E>(replier: Replier<T, E>, result: Result<T, CallError<E>>) -> Reply
 where

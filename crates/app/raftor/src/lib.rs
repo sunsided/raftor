@@ -744,6 +744,7 @@ pub mod __private {
     pub use raftor_activation::Reply;
     pub use raftor_activation::SharedContext;
     pub use raftor_activation::reply;
+    pub use raftor_activation::reply_ok;
     pub use raftor_activation::wire;
     pub use raftor_codec as codec;
     pub use raftor_domain::BoxFuture;

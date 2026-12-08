@@ -88,6 +88,9 @@ struct Raw {
     state: Option<TokenStream>,
     /// The [`FLAGS`] given.
     flags: Vec<String>,
+    /// Where `interface`, `version` and `local` were given, which only a grain that
+    /// declares its own interface takes.
+    interface_args: Vec<(String, Span)>,
 }
 
 /// The arguments without a value.
@@ -112,6 +115,12 @@ impl Raw {
     /// Take the argument `meta`.
     fn set(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
         let path = &meta.path;
+        if let Some(name) = ["interface", "version", "local"]
+            .into_iter()
+            .find(|name| path.is_ident(name))
+        {
+            self.interface_args.push((name.to_owned(), path.span()));
+        }
         if path.is_ident("implements") {
             self.implements = Some(meta.value()?.parse()?);
         } else if path.is_ident("type_id") {
@@ -165,10 +174,10 @@ impl Raw {
             return Ok(Declares::Own(ids));
         };
 
-        if self.interface.is_some() || self.version.is_some() || self.has("local") {
+        if let Some((name, span)) = self.interface_args.first() {
             return Err(syn::Error::new(
-                path.span(),
-                "an implementation takes `interface`, `version` and `local` from its interface",
+                *span,
+                format!("an implementation takes `{name}` from its interface"),
             ));
         }
         refuse_conflicts(None, false, placed, self.has("immovable"))?;

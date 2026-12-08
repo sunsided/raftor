@@ -1132,8 +1132,8 @@ pub trait Reference: Sized + Send + Sync + 'static {
     fn method_id(request: &Self::Request) -> MethodId;
 
     /// Answer `request` with `error` without running it, as when the node stops serving.
-    /// By default the request is dropped, which its caller sees as
-    /// [`CallError::Poisoned`]; generated references answer with `error` itself.
+    /// By default the request is dropped, so its caller sees [`CallError::Poisoned`]
+    /// whatever `error` is; generated references answer with `error` itself.
     fn fail(request: Self::Request, error: CallError) {
         let _ = (request, error);
     }

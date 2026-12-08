@@ -155,10 +155,13 @@ impl Method {
         } else {
             quote!(&ctx)
         };
-        let result = if self.fallible {
-            quote!(out.map_err(::raftor::__private::CallError::Application))
+        let held = if self.fallible {
+            quote!(::raftor::__private::reply(
+                __reply,
+                out.map_err(::raftor::__private::CallError::Application),
+            ))
         } else {
-            quote!(::core::result::Result::Ok(out))
+            quote!(::raftor::__private::reply_ok(__reply, out))
         };
 
         let call = awaited(
@@ -169,7 +172,7 @@ impl Method {
         quote! {
             #request::#variant( #( #names, )* __reply ) => ::std::boxed::Box::pin(async move {
                 let out = #call;
-                ::raftor::__private::reply(__reply, #result)
+                #held
             }),
         }
     }
