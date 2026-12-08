@@ -1,8 +1,11 @@
-//! What exported spans show about grain turns (issue #200).
+//! What exported spans show about grain turns and gateway calls (issues #198 and
+//! #200).
 //!
 //! A test binary of its own: it installs the global tracing subscriber, and tracing caches
 //! callsite interest across threads, which would change what other tests' spans do
 //! (docs/review/simulation.md). Its tests share the one exporter that subscriber feeds.
+//! Each test calls `spans()` before it starts the code under test: a span opened before the
+//! subscriber is installed is never exported.
 #![cfg(feature = "otlp")]
 
 use std::sync::Arc;
@@ -16,6 +19,12 @@ use raftor::ExclusiveContext;
 use raftor::Node;
 use raftor::NodeBuilder;
 use raftor::SimRuntime;
+
+#[path = "../examples/account/grain.rs"]
+mod account;
+
+use account::Account;
+use account::AccountRef;
 
 /// The exporter that collects this binary's spans, installed with the global subscriber
 /// on first use, since the subscriber can be set once per process.
@@ -119,4 +128,181 @@ async fn a_one_way_turn_links_to_its_sender() {
         sender.end_time <= receiver.start_time,
         "the sender's turn stayed open for the message's"
     );
+}
+
+/// Gateway calls (issue #198). A `cfg(test)` module, so its helpers may unwrap.
+#[cfg(test)]
+mod gateway {
+    use opentelemetry_sdk::trace::SpanData;
+    use tracing::Instrument as _;
+
+    use super::Account;
+    use super::AccountRef;
+    use super::field;
+    use super::spans;
+
+    /// A new CA, its certificate written to `path`, and its issuer.
+    fn authority(path: &std::path::Path) -> rcgen::Issuer<'static, rcgen::KeyPair> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&key).unwrap();
+        std::fs::write(path, ca.pem()).unwrap();
+
+        rcgen::Issuer::new(params, key)
+    }
+
+    /// A certificate for `name` that `issuer` signed, as `stem.pem` and `stem.key` in `dir`.
+    fn sign(
+        dir: &std::path::Path,
+        stem: &str,
+        name: &str,
+        issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec![name.to_owned()])
+            .unwrap()
+            .signed_by(&key, issuer)
+            .unwrap();
+        let (cert, key_path) = (
+            dir.join(format!("{stem}.pem")),
+            dir.join(format!("{stem}.key")),
+        );
+        std::fs::write(&cert, certificate.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+
+        (cert, key_path)
+    }
+
+    /// A one-node server with a gateway, of mutual TLS with clients when `tls`; its gateway's
+    /// address, and the security a client of it uses.
+    async fn server(
+        dir: &std::path::Path,
+        tls: bool,
+    ) -> (raftor::Server, String, raftor::security::ClientSecurity) {
+        use raftor::security::ClientSecurity;
+        use raftor::security::TlsFiles;
+
+        let mut vars = std::collections::HashMap::from([
+            ("RAFTOR_DATA_DIR", dir.join("data").display().to_string()),
+            ("RAFTOR_LISTEN", "127.0.0.1:0".to_owned()),
+            ("RAFTOR_BOOTSTRAP_VOTERS", "1".to_owned()),
+            ("RAFTOR_GATEWAY_LISTEN", "127.0.0.1:0".to_owned()),
+        ]);
+        let client = if tls {
+            let members = authority(&dir.join("ca.pem"));
+            let (cert, key) = sign(dir, "node", "localhost", &members);
+            let clients = authority(&dir.join("client-ca.pem"));
+            let (client_cert, client_key) = sign(dir, "client", "client", &clients);
+            vars.extend([
+                ("RAFTOR_SECURITY", "tls".to_owned()),
+                ("RAFTOR_TLS_CA", dir.join("ca.pem").display().to_string()),
+                ("RAFTOR_TLS_CERT", cert.display().to_string()),
+                ("RAFTOR_TLS_KEY", key.display().to_string()),
+                (
+                    "RAFTOR_TLS_CLIENT_CA",
+                    dir.join("client-ca.pem").display().to_string(),
+                ),
+            ]);
+            ClientSecurity::load(&TlsFiles {
+                ca: dir.join("ca.pem"),
+                cert: client_cert,
+                key: client_key,
+            })
+            .unwrap()
+        } else {
+            vars.insert("RAFTOR_SECURITY", "insecure_dev".to_owned());
+            ClientSecurity::Plain
+        };
+        let config = raftor::ServerConfig::from_vars(|name| vars.get(name).cloned()).unwrap();
+        let server = raftor::Server::start(&config, raftor::NodeBuilder::grain::<Account>)
+            .await
+            .unwrap();
+        let gateway = server.gateway_address().expect("a gateway listens");
+        let address = if tls {
+            format!("localhost@{gateway}")
+        } else {
+            gateway.to_string()
+        };
+
+        (server, address, client)
+    }
+
+    /// Call grain `key` through a client of `gateway`, inside a span named `name`; the spans
+    /// exported once the server stopped.
+    async fn call_through(
+        server: raftor::Server,
+        gateway: String,
+        security: raftor::security::ClientSecurity,
+        name: &'static str,
+    ) -> Vec<SpanData> {
+        let exporter = spans();
+        let client = raftor::Client::builder(vec![gateway], security)
+            .grain::<Account>()
+            .build();
+        let account: AccountRef = client.get(name);
+        let calling = tracing::info_span!("client", name);
+        let deposited = async { account.deposit(1).await }.instrument(calling).await;
+        assert_eq!(deposited, Ok(1));
+        server.stop().await.unwrap();
+
+        exporter.get_finished_spans().unwrap()
+    }
+
+    /// The span of the client call named `name`.
+    fn client_span<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
+        spans
+            .iter()
+            .find(|span| span.name == "client" && field(span, "name").as_deref() == Some(name))
+            .expect("the client's span is exported")
+    }
+
+    /// A client the gateway checked with mutual TLS joins the gateway's and the owner's spans
+    /// to its trace (issue #198).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_checked_client_call_carries_its_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        // The subscriber must be in place before the server opens its first span.
+        let _installed = spans();
+        let (server, gateway, security) = server(dir.path(), true).await;
+        let spans = call_through(server, gateway, security, "checked").await;
+
+        let trace = client_span(&spans, "checked").span_context.trace_id();
+        for name in ["gateway call", "turn"] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.name == name && span.span_context.trace_id() == trace),
+                "no {name} span in the client's trace"
+            );
+        }
+    }
+
+    /// A plaintext client's trace context is only linked from the gateway's span, which starts
+    /// a trace of its own (issue #198).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plaintext_client_is_only_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        // The subscriber must be in place before the server opens its first span.
+        let _installed = spans();
+        let (server, gateway, security) = server(dir.path(), false).await;
+        let spans = call_through(server, gateway, security, "plain").await;
+
+        let client = client_span(&spans, "plain");
+        let linked = spans
+            .iter()
+            .find(|span| {
+                span.name == "gateway call"
+                    && span
+                        .links
+                        .iter()
+                        .any(|link| link.span_context.span_id() == client.span_context.span_id())
+            })
+            .expect("no gateway call links to the client's span");
+        assert_ne!(
+            linked.span_context.trace_id(),
+            client.span_context.trace_id(),
+            "a plaintext client joined the gateway's trace"
+        );
+    }
 }
