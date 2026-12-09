@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 raftor-domain.workspace = true
 raftor-rt.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tokio-postgres.workspace = true
 tracing.workspace = true
 
