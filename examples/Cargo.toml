@@ -29,7 +29,7 @@ path = "lobby/test.rs"
 [dependencies]
 lobby-api.workspace = true
 lobbyism.workspace = true
-raftor.workspace = true
+raftor = { workspace = true, features = ["otlp", "server"] }
 raftor-telemetry.workspace = true
 lobbyism-server.workspace = true
 serde_json.workspace = true

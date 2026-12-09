@@ -13,7 +13,7 @@ futures-util.workspace = true
 openraft = { workspace = true, features = ["serde", "type-alias"] }
 openraft-rt = "0.10.2"
 openraft-rt-tokio = "0.10.2"
-raftor.workspace = true
+raftor = { workspace = true, features = ["server"] }
 raftor-balancing.workspace = true
 raftor-control.workspace = true
 raftor-handoff.workspace = true

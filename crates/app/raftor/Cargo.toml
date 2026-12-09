@@ -12,32 +12,32 @@ categories = ["concurrency", "asynchronous"]
 publish = false
 
 [dependencies]
-openraft = { workspace = true, features = ["serde", "type-alias"] }
-postcard.workspace = true
+openraft = { workspace = true, features = ["serde", "type-alias"], optional = true }
+postcard = { workspace = true, optional = true }
 raftor-activation.workspace = true
-raftor-balancing.workspace = true
+raftor-balancing = { workspace = true, optional = true }
 raftor-codec.workspace = true
-raftor-control.workspace = true
+raftor-control = { workspace = true, optional = true }
 raftor-domain.workspace = true
-raftor-handoff.workspace = true
-raftor-membership.workspace = true
+raftor-handoff = { workspace = true, optional = true }
+raftor-membership = { workspace = true, optional = true }
 raftor-macros.workspace = true
-raftor-raft-store.workspace = true
-raftor-replica.workspace = true
-fjall.workspace = true
-raftor-routing.workspace = true
-raftor-storage.workspace = true
+raftor-raft-store = { workspace = true, optional = true }
+raftor-replica = { workspace = true, optional = true }
+fjall = { workspace = true, optional = true }
+raftor-routing = { workspace = true, optional = true }
+raftor-storage = { workspace = true, optional = true }
 raftor-storage-postgres = { workspace = true, optional = true }
 raftor-rt.workspace = true
 raftor-telemetry.workspace = true
 raftor-transport.workspace = true
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive"], optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
-hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-http-body-util = "0.1.5"
-serde_json.workspace = true
+hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"], optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+serde_json = { workspace = true, optional = true }
 form_urlencoded = { version = "1.2.3", optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "limits"], optional = true }
 wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "async"], optional = true }
@@ -45,19 +45,41 @@ wasmtime-wasi = { version = "51.0.1", default-features = false, optional = true 
 ring = { version = "0.17.14", default-features = false, optional = true }
 
 [features]
-default = ["otlp"]
+default = ["otlp", "server"]
+# Nodes and servers: `Node`, `Server`, the cluster's control plane, storage, networks and
+# the admin endpoint. Without it, only clients, interfaces and grain definitions remain, as
+# an interface crate or a client needs: `raftor = { default-features = false }`.
+server = [
+    "dep:openraft",
+    "dep:postcard",
+    "dep:raftor-balancing",
+    "dep:raftor-control",
+    "dep:raftor-handoff",
+    "dep:raftor-membership",
+    "dep:raftor-raft-store",
+    "dep:raftor-replica",
+    "dep:fjall",
+    "dep:raftor-routing",
+    "dep:raftor-storage",
+    "dep:serde",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:serde_json",
+]
 # Export spans over OTLP, and carry trace context between nodes (raftor-telemetry).
 otlp = ["raftor-telemetry/otlp"]
 # The Postgres Grain State provider (`PostgresStorage`).
-postgres = ["dep:raftor-storage-postgres"]
+postgres = ["server", "dep:raftor-storage-postgres"]
 # QUIC addresses, `quic:host:port` (issue #103, ADR 0009).
-quic = ["raftor-rt/quic"]
+quic = ["server", "raftor-rt/quic"]
 # SQL over the admin endpoint's tables, `/api/sql` (issue #126), on an in-memory SQLite.
-sql = ["dep:rusqlite", "dep:form_urlencoded"]
+sql = ["server", "dep:rusqlite", "dep:form_urlencoded"]
 # Grains compiled to WebAssembly components (issue #132, ADR 0017).
-wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:ring"]
+wasm = ["server", "dep:wasmtime", "dep:wasmtime-wasi", "dep:ring"]
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 rcgen.workspace = true
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio"] }
@@ -71,10 +93,41 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 [[bench]]
 name = "calls"
 harness = false
+required-features = ["server"]
 
 [[bench]]
 name = "cluster"
 harness = false
+required-features = ["server"]
 
 [lints]
 workspace = true
+
+# Every target but the tier check runs nodes.
+[[bin]]
+name = "account-node"
+required-features = ["server"]
+
+[[test]]
+name = "it"
+required-features = ["server"]
+
+[[test]]
+name = "compile_fail"
+required-features = ["server"]
+
+[[test]]
+name = "metrics"
+required-features = ["server"]
+
+[[test]]
+name = "spans"
+required-features = ["server"]
+
+[[test]]
+name = "telemetry"
+required-features = ["server"]
+
+[[test]]
+name = "turmoil"
+required-features = ["server"]

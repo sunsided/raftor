@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use raftor_activation::Config;
 use raftor_activation::Host;
@@ -37,7 +38,9 @@ use raftor_transport::security::ClientSecurity;
 use raftor_transport::security::host_of;
 use raftor_transport::security::socket_of;
 
-use crate::gateway::SETUP_LIMIT;
+/// How long a client has to finish the TLS handshake and its hello, at the gateway and at
+/// the client alike.
+pub const SETUP_LIMIT: Duration = Duration::from_secs(10);
 
 /// A process that calls grains through gateways, without being a member.
 #[derive(Clone)]
