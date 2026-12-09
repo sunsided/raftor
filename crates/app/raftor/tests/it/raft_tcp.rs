@@ -45,6 +45,7 @@ use raftor_domain::control::ControlNode as _;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
 use raftor_domain::control::ShardLoads as _;
+use raftor_domain::control::Status;
 use raftor_domain::control::Versions;
 use raftor_membership::Discovery;
 use raftor_membership::DnsDiscovery;
@@ -587,6 +588,37 @@ async fn a_fresh_node_may_ask_but_not_vote() {
         .borrow_watched()
         .current_term;
     assert!(term < 99, "the stranger's term reached the leader: {term}");
+}
+
+/// A node declared dead stays out: the leader neither renews nor admits it, and appends
+/// nothing for asking, and the node itself, once it learns it, refuses to count as a
+/// member, so a restart with its disk fails instead of retrying forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_node_stays_out() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let (leader, dead) = (&members[0].control, NodeId(3));
+    leader.declare_dead(dead).await.unwrap();
+    let last_log = || leader.raft().metrics().borrow_watched().last_log_index;
+    let before = last_log();
+
+    assert!(leader.renew(dead, 1).await.is_err(), "renewed a dead node");
+    let address = members[2].address.clone();
+    assert!(
+        leader.admit(dead, address, false).await.is_err(),
+        "admitted a dead node"
+    );
+    assert_eq!(last_log(), before, "refusals appended to the log");
+
+    let zombie = &members[2].control;
+    eventually("node 3 learns it is dead", || {
+        zombie.current().status(dead) == Some(Status::Dead)
+    })
+    .await;
+    assert!(
+        zombie.is_member().await.is_err(),
+        "a dead node counts as a member"
+    );
 }
 
 /// A raw cluster connection to `address` from node `node`, stating `cluster`, past the

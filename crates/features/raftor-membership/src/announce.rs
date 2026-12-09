@@ -24,6 +24,7 @@ use raftor_domain::control::Admission;
 use raftor_domain::control::CodeDigest;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::NodeId;
+use raftor_domain::control::Status;
 use raftor_domain::control::Versions;
 use raftor_rt::Runtime;
 
@@ -45,7 +46,8 @@ pub struct Statement {
 /// each interface in `statement` at its versions, then the digest of each grain type's
 /// code; what the control state already lists is skipped, so a cluster of compiled-in
 /// grains appends no digests. Retries with backoff until every statement is committed,
-/// forever if need be, so run it in the background.
+/// forever if need be, so run it in the background. Stops, with an error logged, once this
+/// node learns it was declared dead, which is final.
 pub async fn announce(
     node: NodeId,
     incarnation: u64,
@@ -57,6 +59,13 @@ pub async fn announce(
     let serves = &statement.serves;
     let mut retry = FIRST_BACKOFF;
     while !renewed(node, incarnation, peers, local).await {
+        if local.current().status(node) == Some(Status::Dead) {
+            tracing::error!(
+                node = node.0,
+                "this node was declared dead; wipe its data directory to rejoin as a new node"
+            );
+            return;
+        }
         runtime.sleep(retry).await;
         retry = retry.saturating_mul(2).min(MAX_BACKOFF);
     }

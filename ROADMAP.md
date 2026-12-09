@@ -151,9 +151,9 @@ iceoryx2 is deferred (ADR 0014).
   - a system lane in the mailbox, which comes with Graceful Handoff (ADR 0013, amended).
 - `raftor-control` has no network of its own: the turmoil network lives in `tests/sim`, and the in-memory transport comes with
   step 4.
-- A node declared dead stays dead: when it comes back, its control state lists it, so it
-  neither rejoins nor regains a vote. Reviving it needs a command of its own. Until then,
-  an operator wipes its data directory so it joins as a new node.
+- A node declared dead stays dead: the leader removes it once it holds nothing, and a node
+  that finds itself listed dead refuses to start. Reviving it needs a command of its own.
+  Until then, an operator wipes its data directory so it joins as a new node.
 - A Handoff's drain period is fixed time, not the owner's confirmation; a turn running
   past it is fenced by Epoch rather than awaited. A call that arrives at an activation
   being retired, because its shard came back meanwhile, runs on the old state and fails

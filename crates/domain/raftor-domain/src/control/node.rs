@@ -29,7 +29,9 @@ pub trait ControlNode: ControlView {
     ///
     /// # Errors
     ///
-    /// Fails when the Raft node has stopped.
+    /// Fails when the Raft node has stopped, or when the control state lists this node as
+    /// dead: dead is final, and the node rejoins only as a new node, from an empty data
+    /// directory.
     fn is_member(&self) -> BoxFuture<'_, io::Result<bool>>;
 
     /// Found a new cluster with this node as its only voter, reachable at `addr`, and commit
@@ -54,7 +56,8 @@ pub trait ControlNode: ControlView {
     ///
     /// # Errors
     ///
-    /// Fails when Raft fails or rejects the join for a reason other than a repeat.
+    /// Fails when Raft fails or rejects the join for a reason other than a repeat, and
+    /// for a node the control state lists as dead, which a repeat would let back in.
     fn admit(
         &self,
         node: NodeId,
@@ -110,7 +113,8 @@ pub trait ControlNode: ControlView {
     /// # Errors
     ///
     /// Fails when Raft fails or rejects the command, such as for a node that is not a
-    /// member.
+    /// member. A node the control state lists as dead, or does not list, is refused
+    /// before anything is proposed.
     ///
     /// [`Command::Renew`]: crate::control::Command::Renew
     fn renew(&self, node: NodeId, incarnation: u64) -> BoxFuture<'_, io::Result<Admission>>;

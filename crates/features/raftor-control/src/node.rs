@@ -27,6 +27,7 @@ use raftor_domain::control::LeaderView;
 use raftor_domain::control::NodeId;
 use raftor_domain::control::Rejection;
 use raftor_domain::control::Settings;
+use raftor_domain::control::Status;
 use raftor_domain::control::Versions;
 
 use crate::ControlConfig;
@@ -129,6 +130,16 @@ impl<C: ControlConfig> RaftControlNode<C> {
         }
     }
 
+    /// Fail when the control state lists `node` as dead. Dead is final, so a command on its
+    /// behalf would only append a rejected entry to the log, again at every retry.
+    fn refuse_dead(&self, node: NodeId) -> io::Result<()> {
+        if self.current().status(node) == Some(Status::Dead) {
+            return Err(io::Error::other(Rejection::DeadNode(node)));
+        }
+
+        Ok(())
+    }
+
     /// Commit `command`; `repeat` is the rejection a repeat of an already committed command
     /// gets, if any, which counts as success. `Err(NotLeader)` when this node does not lead.
     async fn propose(
@@ -189,10 +200,13 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
 
             self.apply_committed().await?;
 
-            Ok(self
-                .current()
-                .members()
-                .any(|(member, _)| member == self.id))
+            match self.current().status(self.id) {
+                Some(Status::Dead) => Err(io::Error::other(format!(
+                    "node {} was declared dead; wipe its data directory to rejoin as a new node",
+                    self.id.0
+                ))),
+                status => Ok(status.is_some()),
+            }
         })
     }
 
@@ -230,6 +244,8 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
     ) -> BoxFuture<'_, io::Result<Admission>> {
         // Join before the learner: the learner then receives a log that holds its Join.
         Box::pin(async move {
+            // A repeated Join counts as success, so a dead node would be let back in.
+            self.refuse_dead(node)?;
             let join = if ephemeral {
                 Command::JoinEphemeral { node }
             } else {
@@ -302,6 +318,11 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
 
     fn renew(&self, node: NodeId, incarnation: u64) -> BoxFuture<'_, io::Result<Admission>> {
         Box::pin(async move {
+            self.refuse_dead(node)?;
+            // So is a dead node the leader removed since: it is no learner and never learns.
+            if self.current().status(node).is_none() {
+                return Err(io::Error::other(Rejection::UnknownNode(node)));
+            }
             match self
                 .propose(Command::Renew { node, incarnation }, None)
                 .await?
