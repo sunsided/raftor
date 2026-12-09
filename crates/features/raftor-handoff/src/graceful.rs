@@ -12,8 +12,8 @@ use tracing::Instrument as _;
 /// The shards of `state` that have been moving for at least `drain`, after counting
 /// `elapsed` more for each moving shard in `moving`, which forgets shards no longer moving.
 ///
-/// `moving` keys each shard by its first hash and Epoch. A completed Handoff gives the
-/// shard a new Epoch, so a Handoff begun right after it, before this runs again, counts
+/// `moving` keys each shard by its first hash and Epoch. A completed Handoff, and an
+/// `Assign` (which cancels a Handoff), gives the shard a new Epoch, so a Handoff begun right after it, before this runs again, counts
 /// from zero instead of inheriting the old count.
 pub(crate) fn due(
     state: &ControlState,

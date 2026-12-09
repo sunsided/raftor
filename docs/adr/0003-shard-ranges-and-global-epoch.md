@@ -279,7 +279,7 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
   choice is the same: every entry counts, void ones until pruned.
 - 2026-12-09: Correction to the migration amendment (2026-12-07). After the release, the
   owner asks the target to adopt again while the target does not answer, with a pause
-  that doubles from 50 ms, each attempt waiting at most 1 s, until the request's time ran
+  that doubles from 50 ms up to 1 s, each attempt waiting at most 1 s (at least 50 ms), until the request's time ran
   out. Only silence is retried: an explicit refusal stays final, as the refusal amendment
   accepts. A target that already holds the Adopt's placement, or a newer one, keeps no
   context from a repeated Adopt, since the grain may have used the first one. Only an

@@ -70,6 +70,7 @@ fn count(load: &mut HashMap<NodeId, usize>, node: NodeId, more: bool) {
     if more {
         *count = count.saturating_add(1);
     } else {
+        debug_assert!(*count > 0, "an entry on {node:?} that was never counted");
         *count = count.saturating_sub(1);
         if *count == 0 {
             load.remove(&node);

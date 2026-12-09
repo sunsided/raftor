@@ -413,7 +413,9 @@ impl Inbound {
     ) -> bool {
         let budget = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
         let left = || budget.saturating_sub(self.runtime.read().saturating_duration_since(started));
-        // The first attempt is made even when the release used up the time.
+        // The first attempt waits what is left, up to ADOPT_ATTEMPT, but at least
+        // ADOPT_PAUSE: the release already happened, so the context is offered once even
+        // when the release used up the request's time.
         let (mut wait, mut pause) = (left().max(ADOPT_PAUSE).min(ADOPT_ATTEMPT), ADOPT_PAUSE);
         loop {
             let mut ask = request.clone();
