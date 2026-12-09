@@ -220,9 +220,11 @@ runs out are reassigned through the crash path.
     hold that entry, so it starts. Before its removal it learns it as a learner and its
     `announce` stops; after it, it never learns, and its `announce` asks for a `Renew` the
     leader refuses, every 5 s, until an operator wipes it.
-  - **Replicas cannot leave.** `Leave` is refused with `HoldsShard` while any replica set
-    names the node, and the leaving path and removal wait for that too: a replica set is
-    given once, so one naming a removed node could not be repaired.
+  - **Replicas stay members.** `Leave` is refused with `HoldsShard` while any replica set
+    names the node, and the leader does not remove such a node, leaving or dead: a
+    replica set is given once (ADR 0015), so one naming a removed node could never be
+    repaired. A leaving replica still exits once it owns and receives nothing; it stays
+    listed as leaving, and a learner, until replica sets can change.
   - **Members without a learner.** The leader admits a node with `Join`, then adds its
     learner. If it falls between the two and the joiner vanishes, the member was never
     tracked. `maintain` now counts an alive member that is no voter, learner or leader as

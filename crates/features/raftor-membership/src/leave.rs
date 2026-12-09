@@ -51,7 +51,9 @@ pub async fn leave(
         let state = local.current();
         match state.status(node) {
             Some(Status::Active) => request_drain(node, peers, local).await?,
-            Some(Status::Leaving) if state.held_by(node).is_none() => {
+            // A replica may go once it owns nothing; the set is fixed (ADR 0015), so the
+            // leader keeps it listed as leaving instead of removing it.
+            Some(Status::Leaving) if !state.shards().any(|shard| shard.involves(node)) => {
                 return Ok(true);
             }
             Some(Status::Leaving) => {}
