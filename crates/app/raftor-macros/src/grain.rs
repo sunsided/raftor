@@ -228,7 +228,6 @@ fn grain_impl(
             const UNCONFIRMED: bool = #unconfirmed;
             const PLACEMENT: #private::Placement = #private::Placement::#placement;
             const IMMOVABLE: bool = #immovable;
-            const LOCAL: bool = #reference::LOCAL;
 
             type State = #state;
             type Request = #request;

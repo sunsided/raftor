@@ -58,3 +58,37 @@ async fn repeated_activation_failures_quarantine() {
 
     assert_eq!(grain.ping().await, Ok(()));
 }
+
+/// A grain whose activation hook always fails.
+#[derive(Default)]
+pub struct Broken;
+
+#[raftor::grain(type_id = 41)]
+impl Broken {
+    /// Fail.
+    #[activate]
+    fn on_activate(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) -> Result<(), String> {
+        Err("always down".into())
+    }
+
+    /// Never runs.
+    #[method(id = 1)]
+    fn ping(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {}
+}
+
+/// Failures older than the idle timeout (10 s) are forgotten by the idle sweep, so a grain
+/// that failed once does not hold a record forever: its next failures count from one.
+#[tokio::test(start_paused = true)]
+async fn old_activation_failures_are_forgotten() {
+    let node = node().grain::<Broken>().build();
+    let grain: BrokenRef = node.get(1);
+    for _ in 0..2 {
+        assert_eq!(grain.ping().await, Err(CallError::Poisoned));
+    }
+
+    tokio::time::sleep(Duration::from_secs(13)).await;
+
+    for _ in 0..2 {
+        assert_eq!(grain.ping().await, Err(CallError::Poisoned), "counted anew");
+    }
+}
