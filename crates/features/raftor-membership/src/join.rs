@@ -7,19 +7,22 @@
 //!     start([start]) --> member{already a member?}
 //!     member -- yes --> done([done])
 //!     member -- no --> discover[ask Discovery for peers]
+//!     discover -- fails --> wait
 //!     discover --> ask[ask each peer for its Cluster Id]
 //!     ask -- a peer has one --> join[ask it, or the leader it names, to admit this node]
 //!     join -- admitted --> done
 //!     join -- not admitted --> wait
-//!     ask -- none has one --> designated{bootstrap node?}
+//!     ask -- a peer does not answer --> wait
+//!     ask -- every peer has none --> designated{bootstrap node?}
 //!     designated -- yes --> found[found the cluster] --> done
 //!     designated -- no --> wait[back off]
 //!     wait --> discover
 //! ```
 //!
-//! Only the designated bootstrap node ever founds a cluster, and only after no peer reported
-//! one, so a bootstrap node with a lost disk joins the cluster its peers run. Every other node
-//! retries until a peer answers, forever if need be.
+//! Only the designated bootstrap node ever founds a cluster, and only in a round where
+//! Discovery answered and every peer it listed answered that it belongs to no cluster, so a
+//! bootstrap node with a lost disk joins the cluster its peers run, even through a DNS or TLS
+//! failure. Every other node retries until a peer answers, forever if need be.
 
 use std::io;
 use std::time::Duration;
@@ -177,7 +180,7 @@ pub async fn join_or_bootstrap(
 }
 
 /// One round: join through the first peer that reports a cluster and admits this node, or
-/// found one if no peer reports a cluster. Returns whether this node is now a member.
+/// found one if every peer reports none. Returns whether this node is now a member.
 async fn attempt(
     startup: &Startup,
     discovery: &dyn Discovery,
@@ -185,22 +188,33 @@ async fn attempt(
     local: &dyn ControlNode,
     runtime: &dyn Runtime,
 ) -> io::Result<bool> {
-    let candidates = discovery.peers().await.unwrap_or_else(|error| {
-        tracing::debug!(%error, "discovery failed");
-        Vec::new()
-    });
-    let mut cluster_seen = false;
+    let candidates = match discovery.peers().await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::debug!(%error, "discovery failed");
+            return Ok(false);
+        }
+    };
+    let mut all_clusterless = true;
     for peer in &candidates {
-        if let Ok(Some(_)) = peers.cluster_id(peer).await {
-            cluster_seen = true;
-            if join_through(startup, peers, peer).await {
-                return Ok(true);
+        match peers.cluster_id(peer).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                all_clusterless = false;
+                if join_through(startup, peers, peer).await {
+                    return Ok(true);
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, peer, "asking for the Cluster Id failed");
+                all_clusterless = false;
             }
         }
     }
 
-    // The bootstrap node founds only in a round where no peer reported a cluster.
-    let Some(settings) = startup.bootstrap.filter(|_| !cluster_seen) else {
+    // The bootstrap node founds only in a round where every peer answered that it belongs
+    // to no cluster: one that did not answer may run the cluster this node lost its disk of.
+    let Some(settings) = startup.bootstrap.filter(|_| all_clusterless) else {
         return Ok(false);
     };
 
