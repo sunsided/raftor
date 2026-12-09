@@ -636,8 +636,8 @@ mod tests {
         let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
         runtime.spawn(Box::pin(async move {
             let runtime = TokioRuntime::new();
-            let served = serve_exchange::<Gateway, _>(stream, serves, &runtime, 8, None);
-            if let Err(error) = served.await {
+            let ended = serve_exchange::<Gateway, _>(stream, serves, &runtime, 8, None);
+            if let Err(error) = ended.await {
                 tracing::debug!(%error, "serving ended");
             }
         }));
@@ -728,9 +728,9 @@ mod tests {
         let idle = Some(Duration::from_millis(30));
         let (_ours, theirs) = tokio::io::duplex(1 << 16);
         let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
-        let served = serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await;
+        let ended = serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await;
         assert_eq!(
-            served.map_err(|error| error.kind()),
+            ended.map_err(|error| error.kind()),
             Err(io::ErrorKind::TimedOut)
         );
 
