@@ -3,6 +3,7 @@
 use proptest::prelude::*;
 use raftor_codec::DecodeError;
 use raftor_codec::Field;
+use raftor_codec::MAX_REPEATED;
 use raftor_codec::Message;
 use raftor_codec::Wire;
 
@@ -160,4 +161,23 @@ fn bytes_round_trip_as_one_value() {
     assert_eq!(buf, [4, 0, 1, 255, 7], "a length, then the bytes");
     assert_eq!(Bytes::decode_value(&mut buf.as_slice()), Ok(bytes));
     assert!(Bytes::default().is_default(), "empty bytes are left out");
+}
+
+/// A repeated field past [`MAX_REPEATED`] elements is refused, so two bytes of input per
+/// element cannot grow into an allocation many times the frame's size.
+#[test]
+fn a_repeated_field_past_its_limit_is_refused() {
+    message!(Many { items: Vec<u64> = 3 });
+
+    let at_limit = Many {
+        items: vec![1; MAX_REPEATED],
+    };
+    assert_eq!(Many::decode(&at_limit.encode()), Ok(at_limit.clone()));
+
+    let mut past = at_limit;
+    past.items.push(1);
+    assert_eq!(
+        Many::decode(&past.encode()),
+        Err(DecodeError::TooManyElements(3))
+    );
 }
