@@ -166,7 +166,7 @@ impl<M: Message> Value for M {
 }
 
 /// Append `bytes` with a varint length prefix.
-fn write_len_prefixed(bytes: &[u8], buf: &mut Vec<u8>) {
+pub(crate) fn write_len_prefixed(bytes: &[u8], buf: &mut Vec<u8>) {
     varint::write(u64::try_from(bytes.len()).expect("usize fits u64"), buf);
     buf.extend_from_slice(bytes);
 }

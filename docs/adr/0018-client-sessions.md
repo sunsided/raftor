@@ -59,3 +59,7 @@ messages instead, and gives up the expiry signal.
 
 - 2026-12-09: Clients no longer register `Session`, or any grain type: a client's
   references go to its gateways without one (issue #211). Nodes still register it.
+- 2026-12-09: A push of more than `MAX_MESSAGE` (1 MiB) fails with an application error,
+  and a poll returns at most `BATCH_BYTES` (4 MiB) of messages, but at least one; the
+  rest come with the next poll. An unbounded batch could exceed the 16 MiB frame limit,
+  and its reply was then dropped on every poll, which jammed the session.

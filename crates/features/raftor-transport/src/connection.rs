@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
@@ -23,8 +25,11 @@ use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 
+use crate::frame::MAX_FRAME;
 use crate::frame::read_frame;
 use crate::frame::write_frame;
 use crate::message::Message;
@@ -154,23 +159,24 @@ fn lock<A>(pending: &Pending<A>) -> std::sync::MutexGuard<'_, Waiting<A>> {
 }
 
 /// What the clones of one [`Client`] share. Dropping it, with the last clone, stops the
-/// task that reads answers, which closes the stream.
+/// tasks that read answers and write calls, which closes the stream.
 struct Shared<E: Exchange> {
-    /// The write side; one frame at a time.
-    writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    /// The encoded calls, for the task that writes them. A caller only enqueues, so one
+    /// that stops waiting cannot leave half a frame on the stream.
+    frames: mpsc::Sender<Vec<u8>>,
     /// The calls waiting for an answer.
     pending: Pending<E::Answer>,
     /// The next call id.
     next_id: AtomicU64,
-    /// Held only to be dropped: that tells the reading task to stop.
-    _stop: oneshot::Sender<()>,
+    /// Held only to be dropped: that tells the reading and writing tasks to stop.
+    _stop: watch::Sender<()>,
 }
 
 /// The calling side of a connection. Cheap to clone; clones share the connection, which
 /// closes when the last clone drops.
 ///
-/// On one stream ([`Client::new`]), a task reads answers and hands each to the call with
-/// its id. When the connection ends, every call in flight, and every later call, fails
+/// On one stream ([`Client::new`]), a task writes the calls, whole, in the order they are
+/// sent, and another reads answers and hands each to the call with its id. When the connection ends, every call in flight, and every later call, fails
 /// with [`CallError::Unavailable`].
 pub struct Client<E: Exchange = Members> {
     /// The connection.
@@ -197,22 +203,30 @@ enum Inner<E: Exchange> {
 }
 
 impl<E: Exchange> Client<E> {
-    /// The calling side of `stream`; spawns the task that reads its answers on `runtime`.
+    /// The calling side of `stream`; spawns the tasks that write its calls and read its
+    /// answers on `runtime`.
     pub fn new<S: AsyncRead + AsyncWrite + Send + 'static>(
         stream: S,
         runtime: &dyn Runtime,
     ) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         let pending = Pending::default();
-        let (stop, stopped) = oneshot::channel();
+        let (stop, stopped) = watch::channel(());
         runtime.spawn(Box::pin(read_answers::<E, S>(
             reader,
+            pending.clone(),
+            stopped.clone(),
+        )));
+        let (frames, queued) = mpsc::channel(WRITE_QUEUE);
+        runtime.spawn(Box::pin(write_calls::<E, S>(
+            writer,
+            queued,
             pending.clone(),
             stopped,
         )));
 
         let shared = Shared {
-            writer: tokio::sync::Mutex::new(Box::new(writer)),
+            frames,
             pending,
             next_id: AtomicU64::new(0),
             _stop: stop,
@@ -241,12 +255,24 @@ impl<E: Exchange> Client<E> {
         }
     }
 
+    /// Whether the connection has ended, so that every call on it would fail with
+    /// [`CallError::Unavailable`]. A client on many streams ([`Client::per_call`]) never
+    /// says so.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match &self.inner {
+            Inner::Pipelined(shared) => lock(&shared.pending).closed,
+            Inner::PerCall(_) => false,
+        }
+    }
+
     /// Send `call` and wait for its answer.
     ///
     /// # Errors
     ///
     /// [`CallError::Unavailable`] when the connection has ended, or fails or ends before
-    /// the answer arrives; [`CallError::Transport`] when the call cannot be encoded.
+    /// the answer arrives; [`CallError::Transport`] when the call cannot be encoded or
+    /// its frame exceeds [`MAX_FRAME`].
     pub async fn exchange(&self, call: E::Call) -> Result<E::Answer, CallError> {
         match &self.inner {
             Inner::Pipelined(shared) => call_pipelined(shared, call).await,
@@ -281,7 +307,7 @@ async fn call_pipelined<E: Exchange>(
     call: E::Call,
 ) -> Result<E::Answer, CallError> {
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-    let bytes = E::encode_call(id, call).map_err(CallError::Transport)?;
+    let bytes = encode_call::<E>(id, call)?;
     let (answer, answered) = oneshot::channel();
     {
         let mut waiting = lock(&shared.pending);
@@ -292,13 +318,30 @@ async fn call_pipelined<E: Exchange>(
     }
     let _waiting = Waits { shared, id };
 
-    let written = write_frame(&mut *shared.writer.lock().await, &bytes).await;
-    if let Err(error) = written {
-        tracing::debug!(%error, "sending a call failed");
+    // Cancel-safe: dropped while waiting for room, the frame was not queued.
+    if shared.frames.send(bytes).await.is_err() {
         return Err(CallError::Unavailable);
     }
 
     answered.await.map_err(|_| CallError::Unavailable)
+}
+
+/// The frame of call `id`.
+///
+/// # Errors
+///
+/// [`CallError::Transport`] when `call` does not encode or its frame exceeds
+/// [`MAX_FRAME`]: the connection is fine, only this call cannot travel on it.
+fn encode_call<E: Exchange>(id: u64, call: E::Call) -> Result<Vec<u8>, CallError> {
+    let bytes = E::encode_call(id, call).map_err(CallError::Transport)?;
+    if bytes.len() > MAX_FRAME {
+        return Err(CallError::Transport(format!(
+            "the call takes {} bytes, more than a frame holds",
+            bytes.len()
+        )));
+    }
+
+    Ok(bytes)
 }
 
 /// A call waiting for its answer on a pipelined connection. Dropping it, once the answer
@@ -327,7 +370,7 @@ async fn call_on_own_stream<E: Exchange>(
     streams: &dyn Streams,
     call: E::Call,
 ) -> Result<E::Answer, CallError> {
-    let bytes = E::encode_call(0, call).map_err(CallError::Transport)?;
+    let bytes = encode_call::<E>(0, call)?;
     let unavailable = |error: io::Error| {
         tracing::debug!(%error, "a call on its own stream failed");
         CallError::Unavailable
@@ -347,16 +390,53 @@ async fn call_on_own_stream<E: Exchange>(
         .map_err(CallError::Transport)
 }
 
+/// How many encoded calls of one connection may wait for the task that writes them;
+/// past it, callers wait for room.
+const WRITE_QUEUE: usize = 64;
+
+/// Write each frame `queued` holds to `writer`, whole, until `stop` fires, which it does
+/// when every [`Client`] clone is gone, even inside a write to a peer that stopped
+/// reading; or until a write fails, which ends the connection for every call waiting on
+/// it, since the stream may hold part of a frame.
+async fn write_calls<E: Exchange, S: AsyncWrite + Send>(
+    writer: WriteHalf<S>,
+    queued: mpsc::Receiver<Vec<u8>>,
+    pending: Pending<E::Answer>,
+    mut stop: watch::Receiver<()>,
+) {
+    tokio::select! {
+        _ = stop.changed() => {}
+        () = write_queued::<E, S>(writer, queued, pending) => {}
+    }
+}
+
+/// The work of [`write_calls`], without its stop.
+async fn write_queued<E: Exchange, S: AsyncWrite + Send>(
+    mut writer: WriteHalf<S>,
+    mut queued: mpsc::Receiver<Vec<u8>>,
+    pending: Pending<E::Answer>,
+) {
+    while let Some(bytes) = queued.recv().await {
+        if let Err(error) = write_frame(&mut writer, &bytes).await {
+            tracing::debug!(%error, "sending a call failed");
+            let mut waiting = lock(&pending);
+            waiting.closed = true;
+            waiting.calls.clear();
+            return;
+        }
+    }
+}
+
 /// Hand each answer on `reader` to its call until the connection ends or `stop` fires,
 /// then fail the calls still waiting and refuse new ones.
 async fn read_answers<E: Exchange, R: AsyncRead + Send>(
     mut reader: ReadHalf<R>,
     pending: Pending<E::Answer>,
-    mut stop: oneshot::Receiver<()>,
+    mut stop: watch::Receiver<()>,
 ) {
     loop {
         let frame = tokio::select! {
-            _ = &mut stop => break,
+            _ = stop.changed() => break,
             frame = read_frame(&mut reader) => frame,
         };
         let frame = match frame {
@@ -414,25 +494,28 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
     runtime: &dyn Runtime,
 ) -> io::Result<()> {
     let serves: Serves<Members> = Arc::new(move |(request, trace)| handler(request, trace));
-    serve_exchange::<Members, S>(stream, serves, runtime, MAX_IN_FLIGHT).await
+    serve_exchange::<Members, S>(stream, serves, runtime, MAX_IN_FLIGHT, None).await
 }
 
 /// Serve the calls of exchange `E` arriving on `stream` with `serves`, as [`serve`] does,
-/// at most `in_flight` at once.
+/// at most `in_flight` at once. With an `idle` limit, the connection ends once that long
+/// passes with no call in flight and no frame read whole.
 ///
 /// # Errors
 ///
-/// As [`serve`].
+/// As [`serve`], and [`io::ErrorKind::TimedOut`] when the connection stays idle too long.
 pub async fn serve_exchange<E: Exchange, S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     serves: Serves<E>,
     runtime: &dyn Runtime,
     in_flight: usize,
+    idle: Option<Duration>,
 ) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let slots = Arc::new(Semaphore::new(in_flight));
-    while let Some(frame) = read_frame(&mut reader).await? {
+    let quiet = || slots.available_permits() == in_flight;
+    while let Some(frame) = next_frame(&mut reader, idle, quiet, runtime).await? {
         let (id, call) = E::decode_call(&frame)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let slot = slots
@@ -445,6 +528,32 @@ pub async fn serve_exchange<E: Exchange, S: AsyncRead + AsyncWrite + Send + 'sta
     }
 
     Ok(())
+}
+
+/// The next frame on `reader`, as [`read_frame`] reads it. With an `idle` limit, fails
+/// once that long passes and `quiet` says no call is in flight; a call in flight re-arms
+/// the limit, since its caller sends nothing while it waits.
+async fn next_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    idle: Option<Duration>,
+    quiet: impl Fn() -> bool,
+    runtime: &dyn Runtime,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(idle) = idle else {
+        return read_frame(reader).await;
+    };
+    // Kept across re-arms: dropping a read mid-frame would lose its bytes.
+    let mut reading = pin!(read_frame(reader));
+    loop {
+        tokio::select! {
+            frame = &mut reading => return frame,
+            () = runtime.sleep(idle) => {
+                if quiet() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the peer stayed idle"));
+                }
+            }
+        }
+    }
 }
 
 /// Serve every stream the peer opens on `streams` as [`serve`] serves one, each on its
@@ -509,6 +618,31 @@ mod tests {
     use crate::gateway::ClientCall;
     use crate::gateway::Gateway;
 
+    /// A gateway call carrying `args`.
+    fn call_with(args: Vec<u8>) -> ClientCall {
+        ClientCall {
+            grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
+            interface: InterfaceId(1),
+            version: 1,
+            method: MethodId(1),
+            args,
+            timeout: Duration::from_secs(1),
+            trace: None,
+        }
+    }
+
+    /// Answer each gateway call on `stream` with its own arguments, on a task of `runtime`.
+    fn echo(stream: tokio::io::DuplexStream, runtime: &TokioRuntime) {
+        let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
+        runtime.spawn(Box::pin(async move {
+            let runtime = TokioRuntime::new();
+            let ended = serve_exchange::<Gateway, _>(stream, serves, &runtime, 8, None);
+            if let Err(error) = ended.await {
+                tracing::debug!(%error, "serving ended");
+            }
+        }));
+    }
+
     /// A call whose caller stops waiting leaves no entry behind, though no answer came.
     #[tokio::test]
     async fn a_call_given_up_leaves_nothing() {
@@ -519,20 +653,108 @@ mod tests {
             unreachable!("a client of one stream pipelines");
         };
 
-        let call = ClientCall {
-            grain: GrainId::new(GrainTypeId(1), GrainKey::from_canonical(vec![1])),
-            interface: InterfaceId(1),
-            version: 1,
-            method: MethodId(1),
-            args: Vec::new(),
-            timeout: Duration::from_secs(1),
-            trace: None,
-        };
         tokio::select! {
-            _ = client.exchange(call) => unreachable!("nobody answers"),
+            _ = client.exchange(call_with(Vec::new())) => unreachable!("nobody answers"),
             () = runtime.sleep(Duration::from_millis(20)) => {}
         }
 
         assert!(lock(&shared.pending).calls.is_empty());
+    }
+
+    /// A call given up while its frame is only partly written does not corrupt the calls
+    /// sent after it on the same connection.
+    #[tokio::test]
+    async fn a_call_given_up_mid_write_leaves_the_stream_whole() {
+        let runtime = TokioRuntime::new();
+        let (ours, theirs) = tokio::io::duplex(64);
+        let client = Client::<Gateway>::new(ours, &runtime);
+        tokio::select! {
+            _ = client.exchange(call_with(vec![7; 4096])) => unreachable!("nobody reads yet"),
+            () = runtime.sleep(Duration::from_millis(20)) => {}
+        }
+
+        echo(theirs, &runtime);
+        let answer = tokio::select! {
+            answer = client.exchange(call_with(vec![9])) => answer,
+            () = runtime.sleep(Duration::from_secs(5)) => panic!("the stream is corrupt"),
+        };
+
+        assert_eq!(answer.ok(), Some(vec![9]));
+    }
+
+    /// A call too large for a frame fails as a transport error, not as an ended
+    /// connection, and the connection keeps carrying calls.
+    #[tokio::test]
+    async fn a_call_too_large_for_a_frame_leaves_the_connection_up() {
+        let runtime = TokioRuntime::new();
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let client = Client::<Gateway>::new(ours, &runtime);
+        echo(theirs, &runtime);
+
+        let too_large = client.exchange(call_with(vec![0; MAX_FRAME])).await;
+        assert!(matches!(too_large, Err(CallError::Transport(_))));
+        assert_eq!(
+            client.exchange(call_with(vec![9])).await.ok(),
+            Some(vec![9])
+        );
+    }
+
+    /// Dropping the last clone of a client closes its stream, though a call is stuck
+    /// half written to a peer that stopped reading.
+    #[tokio::test]
+    async fn dropping_the_client_closes_a_stream_stuck_in_a_write() {
+        let runtime = TokioRuntime::new();
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let client = Client::<Gateway>::new(ours, &runtime);
+        tokio::select! {
+            _ = client.exchange(call_with(vec![7; 4096])) => unreachable!("nobody reads yet"),
+            () = runtime.sleep(Duration::from_millis(20)) => {}
+        }
+        drop(client);
+
+        let mut drained = Vec::new();
+        let read = tokio::select! {
+            read = tokio::io::AsyncReadExt::read_to_end(&mut theirs, &mut drained) => read,
+            () = runtime.sleep(Duration::from_secs(5)) => panic!("the stream stayed open"),
+        };
+        assert!(read.is_ok());
+    }
+
+    /// An idle limit ends a connection that sends nothing, but not one whose call is
+    /// still running.
+    #[tokio::test]
+    async fn an_idle_connection_ends_unless_a_call_runs() {
+        let runtime = TokioRuntime::new();
+        let idle = Some(Duration::from_millis(30));
+        let (_ours, theirs) = tokio::io::duplex(1 << 16);
+        let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
+        let ended = serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await;
+        assert_eq!(
+            ended.map_err(|error| error.kind()),
+            Err(io::ErrorKind::TimedOut)
+        );
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let slow = TokioRuntime::new();
+        let serves: Serves<Gateway> = Arc::new(move |call: ClientCall| {
+            let waits = slow.sleep(Duration::from_millis(200));
+            Box::pin(async move {
+                waits.await;
+                call.args
+            })
+        });
+        runtime.spawn(Box::pin(async move {
+            let runtime = TokioRuntime::new();
+            if let Err(error) =
+                serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await
+            {
+                tracing::debug!(%error, "serving ended");
+            }
+        }));
+        let client = Client::<Gateway>::new(ours, &runtime);
+        assert_eq!(
+            client.exchange(call_with(vec![9])).await.ok(),
+            Some(vec![9])
+        );
     }
 }

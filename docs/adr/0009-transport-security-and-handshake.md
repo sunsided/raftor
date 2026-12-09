@@ -281,3 +281,12 @@ reject mismatches.
   span joins the client's trace when mutual TLS checked the client, and only links to it
   on a plaintext gateway, where anyone could otherwise write into any trace or force
   export with the sampled flag.
+- 2026-12-09: Hardened bounds. A gateway takes one of its 256 client slots only after a
+  connection's TLS handshake and hello; at most `CLIENTS_SETTING_UP` (64) connections set
+  up at once, and a node listener sets up at most 128 at once, closing one past it at
+  once. A gateway closes a client connection with no call in flight that sends no whole
+  frame for `CLIENT_IDLE_LIMIT` (5 min); the client opens a new one for its next call. A
+  frame's buffer grows with the bytes that arrive rather than the announced length.
+  Pipelined calls are written by one task per connection, so a call given up mid-write
+  no longer leaves half a frame; a call whose frame exceeds 16 MiB fails with
+  `CallError::Transport` and the connection stays up.

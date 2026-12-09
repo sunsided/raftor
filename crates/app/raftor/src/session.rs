@@ -13,7 +13,9 @@
 //!   client received, and only those are dropped, so a poll whose reply is lost loses
 //!   nothing: the next poll gets the same messages again.
 //! - **Bounds:** at most [`SESSION_QUEUE`] messages wait; a push past it drops the
-//!   oldest, and the next batch reports how many were dropped.
+//!   oldest, and the next batch reports how many were dropped. A message is at most
+//!   [`MAX_MESSAGE`] bytes, and a batch holds at most [`BATCH_BYTES`] of them, at least
+//!   one message, so a reply always fits a frame; the rest wait for the next poll.
 //! - **Expiry:** a push to a session not polled within [`SESSION_EXPIRY`], or never
 //!   polled, is refused and empties the queue, so a vanished client keeps no messages.
 //!
@@ -49,6 +51,17 @@ pub const POLL_WAIT: Duration = Duration::from_secs(10);
 
 /// The most messages a session keeps; a push past it drops the oldest.
 pub const SESSION_QUEUE: usize = 256;
+
+/// The largest message a push takes; a larger one is refused, since no batch could carry
+/// it.
+pub const MAX_MESSAGE: usize = 1024 * 1024;
+
+/// The most message bytes one batch carries, besides its first message: well below the
+/// frame limit, so a batch fits a frame with the call and gateway envelopes around it.
+pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a message costs a batch on top of its bytes: its field key and length, rounded up.
+const PER_MESSAGE: usize = 16;
 
 /// How long after its last poll a session still takes pushes.
 pub const SESSION_EXPIRY: Duration = Duration::from_secs(30);
@@ -111,11 +124,24 @@ impl Queue {
         }
     }
 
-    /// The waiting messages, as a batch; reports the dropped count once.
+    /// The oldest waiting messages, as a batch of at most [`BATCH_BYTES`] but at least one
+    /// message; reports the dropped count once.
     fn batch(&mut self) -> Batch {
+        let mut bytes = 0_usize;
+        let messages = self
+            .messages
+            .iter()
+            .take_while(|message| {
+                let first = bytes == 0;
+                bytes = bytes.saturating_add(message.0.len().saturating_add(PER_MESSAGE));
+                first || bytes <= BATCH_BYTES
+            })
+            .cloned()
+            .collect();
+
         Batch {
             first: self.first,
-            messages: self.messages.iter().cloned().collect(),
+            messages,
             dropped: std::mem::take(&mut self.dropped),
         }
     }
@@ -128,10 +154,14 @@ impl Queue {
     prefer_local
 )]
 impl Session {
-    /// Queue `message` for the client. Refused when the client has not polled within
-    /// [`SESSION_EXPIRY`], or never has; the queue is emptied then.
+    /// Queue `message` for the client. Refused when it exceeds [`MAX_MESSAGE`], or when
+    /// the client has not polled within [`SESSION_EXPIRY`], or never has; the queue is
+    /// emptied then.
     #[method(id = 1)]
     fn push(&self, ctx: &SharedContext<'_, Self>, message: Bytes) -> Result<(), String> {
+        if message.0.len() > MAX_MESSAGE {
+            return Err(format!("the message exceeds {MAX_MESSAGE} bytes"));
+        }
         let now = ctx.runtime().read();
         {
             let mut queue = self.lock();
@@ -191,5 +221,38 @@ impl Session {
     /// half-way.
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! How a batch is cut.
+
+    use super::*;
+
+    /// A batch stops at [`BATCH_BYTES`], so its reply fits a frame, yet always carries a
+    /// message; the rest come with the next poll.
+    #[test]
+    fn a_batch_stops_at_its_byte_limit() {
+        let mut queue = Queue {
+            first: 1,
+            ..Queue::default()
+        };
+        queue
+            .messages
+            .extend((0..10).map(|_| Bytes(vec![0; MAX_MESSAGE])));
+
+        let batch = queue.batch();
+        let carried = batch.messages.len();
+        assert!((1..10).contains(&carried), "{carried} messages");
+        let bytes: usize = batch.messages.iter().map(|message| message.0.len()).sum();
+        assert!(bytes <= BATCH_BYTES);
+
+        queue.acknowledge(batch.last(0));
+        assert_eq!(queue.batch().first, batch.last(0) + 1);
+
+        let mut huge = Queue::default();
+        huge.messages.push_back(Bytes(vec![0; BATCH_BYTES * 2]));
+        assert_eq!(huge.batch().messages.len(), 1, "never an empty batch");
     }
 }

@@ -228,6 +228,38 @@ async fn a_closed_connection_is_replaced() {
     }
 }
 
+/// Connections that never finish their setup hold at most 128 of a node listener's tasks
+/// (its private `MAX_SETTING_UP`): one past them is closed at once, not after the setup
+/// timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_stuck_in_setup_are_bounded() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (_files, security) = tls();
+    let view: Arc<dyn ControlView> = view(state(&[(id::<Account>(5), 2)]));
+    let nodes = cluster(&view, &security).await;
+    let mut stuck = Vec::new();
+    for _ in 0..128 {
+        stuck.push(
+            tokio::net::TcpStream::connect(nodes[0].address)
+                .await
+                .unwrap(),
+        );
+    }
+    // Until the listener has accepted them all.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let mut extra = tokio::net::TcpStream::connect(nodes[0].address)
+        .await
+        .unwrap();
+    let read =
+        tokio::time::timeout(std::time::Duration::from_secs(2), extra.read(&mut [0; 1])).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "closed at once, got {read:?}"
+    );
+}
+
 /// After a connect to a node fails, calls to it fail at once for a short back-off instead
 /// of each connecting anew, and connect again once it is over (issue #124). On a paused
 /// clock, which the transport's runtime reads, so wall time cannot end the back-off early.

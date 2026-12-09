@@ -8,6 +8,7 @@
 
 use crate::DecodeError;
 use crate::Wire;
+use crate::value::write_len_prefixed;
 use crate::varint;
 
 /// Append variant `id` with the encoded fields `body` as one length-delimited value.
@@ -36,10 +37,4 @@ pub fn decode_variant<'a>(input: &mut &'a [u8]) -> Result<(u32, &'a [u8]), Decod
     }
 
     Ok((id, varint::read_len(&mut content)?))
-}
-
-/// Append `bytes` with a varint length prefix.
-fn write_len_prefixed(bytes: &[u8], buf: &mut Vec<u8>) {
-    varint::write(u64::try_from(bytes.len()).expect("usize fits u64"), buf);
-    buf.extend_from_slice(bytes);
 }

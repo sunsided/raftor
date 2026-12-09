@@ -183,12 +183,14 @@ struct Reach {
 }
 
 impl Reach {
-    /// The connection in use, if any.
+    /// The connection in use, if any and still open: a gateway closes one left idle, and
+    /// the next call then opens another rather than fail.
     fn current(&self) -> Option<raftor_transport::Client<Gateway>> {
         self.connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+            .filter(|connection| !connection.is_closed())
     }
 
     /// The connection in use; opens one, to the first gateway from the next on that can

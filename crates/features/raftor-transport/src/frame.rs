@@ -45,12 +45,19 @@ pub async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R) -> io::Result<Opti
     }
     stream.read_exact(rest).await?;
 
-    let len = usize::try_from(u32::from_be_bytes(len))
-        .ok()
-        .filter(|len| *len <= MAX_FRAME)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too long"))?;
-    let mut bytes = vec![0; len];
-    stream.read_exact(&mut bytes).await?;
+    let len = u32::from_be_bytes(len);
+    if usize::try_from(len).map_or(true, |len| len > MAX_FRAME) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too long"));
+    }
+    // Grows with the bytes that arrive, so a length alone reserves no memory.
+    let mut bytes = Vec::new();
+    (&mut *stream)
+        .take(u64::from(len))
+        .read_to_end(&mut bytes)
+        .await?;
+    if u64::try_from(bytes.len()) != Ok(u64::from(len)) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
 
     Ok(Some(bytes))
 }

@@ -277,6 +277,75 @@ async fn a_silent_connection_is_dropped() {
     assert_eq!(accepted.load(Ordering::Relaxed), 2);
 }
 
+/// A connection the gateway closed, as it closes one left idle, is not used again: the
+/// next call opens another instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_the_gateway_closed_is_replaced() {
+    use raftor_transport::Exchange as _;
+    use raftor_transport::gateway::Gateway;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            raftor_transport::gateway::admit(&mut stream, raftor::Uuid::from_bytes([1; 16]))
+                .await
+                .unwrap();
+            // One call answered, then the connection closes.
+            let frame = raftor_transport::read_frame(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            let (id, _) = Gateway::decode_call(&frame).unwrap();
+            let answer = Gateway::encode_answer(id, b"ok".to_vec()).unwrap();
+            raftor_transport::write_frame(&mut stream, &answer)
+                .await
+                .unwrap();
+        }
+    });
+
+    let client = Client::builder(vec![address], ClientSecurity::Plain).build();
+    let call = || {
+        client.call(
+            id::<Account>(5),
+            Account::INTERFACE_ID,
+            Account::VERSION,
+            MethodId(1),
+            Vec::new(),
+        )
+    };
+    assert_eq!(call().await, Ok(b"ok".to_vec()));
+    // Long enough for the client to see the connection end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(call().await, Ok(b"ok".to_vec()));
+}
+
+/// Connections that never finish their TLS handshake hold at most
+/// [`CLIENTS_SETTING_UP`](raftor::CLIENTS_SETTING_UP) tasks, and no client slot: one past
+/// them is closed at once, not after its setup limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_stuck_in_setup_are_bounded() {
+    use tokio::io::AsyncReadExt as _;
+
+    let pki = pki();
+    let (_nodes, served) = gateways(&pki).await;
+    let (_, socket) = served[0].1.split_once('@').unwrap();
+    let mut stuck = Vec::new();
+    for _ in 0..raftor::CLIENTS_SETTING_UP {
+        stuck.push(tokio::net::TcpStream::connect(socket).await.unwrap());
+    }
+    // Until the gateway has accepted them all.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut extra = tokio::net::TcpStream::connect(socket).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut [0; 1])).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "closed at once, got {read:?}"
+    );
+}
+
 /// A one-way message fails at once on a client, and a call runs at most for the gateway
 /// node's call timeout, however long the client waits.
 #[tokio::test(flavor = "multi_thread")]

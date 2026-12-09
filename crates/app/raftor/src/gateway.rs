@@ -6,11 +6,15 @@
 //! [`Outbound`], the path a call made on the node takes, with a fresh call chain and at most
 //! the node's call timeout. Its bounds:
 //!
-//! - at most [`MAX_CLIENTS`] connections at once; one past it is closed at once;
+//! - at most [`CLIENTS_SETTING_UP`] connections in their TLS handshake and hello at once,
+//!   each for at most [`SETUP_LIMIT`]; one past it is closed at once;
+//! - at most [`MAX_CLIENTS`] connections past their hello at once; one past it is closed
+//!   once its hello is done, so connections that never finish one cannot take the slots;
 //! - at most [`CLIENT_IN_FLIGHT`] calls in flight per connection; past it the gateway stops
 //!   reading that connection until a call ends;
-//! - a frame of at most [`MAX_FRAME`](raftor_transport::MAX_FRAME) bytes;
-//! - [`SETUP_LIMIT`] for the TLS handshake and the hello.
+//! - a connection with no call in flight that sends no whole frame for [`CLIENT_IDLE_LIMIT`]
+//!   is closed; the client opens a new one for its next call;
+//! - a frame of at most [`MAX_FRAME`](raftor_transport::MAX_FRAME) bytes.
 
 use std::io;
 use std::sync::Arc;
@@ -34,6 +38,7 @@ use raftor_transport::gateway::admit;
 use raftor_transport::security::GatewaySecurity;
 use raftor_transport::security::Stream;
 use raftor_transport::serve_exchange;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tracing::Instrument as _;
 
@@ -44,6 +49,14 @@ pub const MAX_CLIENTS: usize = 256;
 
 /// The most calls in flight on one client connection.
 pub const CLIENT_IN_FLIGHT: usize = 64;
+
+/// The most client connections in their TLS handshake and hello at once.
+pub const CLIENTS_SETTING_UP: usize = 64;
+
+/// How long a client connection with no call in flight may send no whole frame before the
+/// gateway closes it. A client whose connection was closed opens a new one for its next
+/// call.
+pub const CLIENT_IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 /// What a gateway needs of its node.
 #[derive(Clone)]
@@ -62,7 +75,10 @@ pub(crate) struct Routes {
 /// for as long as the listener accepts. Dropping the returned future stops the gateway:
 /// every client connection closes with it, so its clients move to another gateway.
 pub(crate) async fn serve(listener: TcpListener, routes: Routes, security: GatewaySecurity) {
-    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let slots = Slots {
+        setting_up: Arc::new(Semaphore::new(CLIENTS_SETTING_UP)),
+        clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
+    };
     // Held, never sent on: its drop, with this future's, ends every connection.
     let (_serving, stopped) = tokio::sync::watch::channel(());
     loop {
@@ -73,33 +89,46 @@ pub(crate) async fn serve(listener: TcpListener, routes: Routes, security: Gatew
                 continue;
             }
         };
-        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-            tracing::warn!(limit = MAX_CLIENTS, "too many clients, connection closed");
+        let Ok(setting_up) = Arc::clone(&slots.setting_up).try_acquire_owned() else {
+            tracing::warn!(
+                limit = CLIENTS_SETTING_UP,
+                "too many clients setting up, connection closed"
+            );
             continue;
         };
 
         let (routes, security) = (routes.clone(), security.clone());
-        let mut stopped = stopped.clone();
+        let (mut stopped, clients) = (stopped.clone(), Arc::clone(&slots.clients));
         let runtime = Arc::clone(&routes.runtime);
         runtime.spawn(Box::pin(async move {
             tokio::select! {
-                served = serve_client(stream, routes, &security) => {
+                served = serve_client(stream, routes, &security, setting_up, &clients) => {
                     if let Err(error) = served {
                         tracing::debug!(%error, "a client connection ended");
                     }
                 }
                 _ = stopped.changed() => tracing::debug!("the gateway stopped"),
             }
-            drop(slot);
         }));
     }
 }
 
-/// Serve one client on `stream`: protect it, exchange hellos, then answer its calls.
+/// The bounds a gateway's connections share.
+struct Slots {
+    /// One per connection in its TLS handshake and hello.
+    setting_up: Arc<Semaphore>,
+    /// One per connection past its hello.
+    clients: Arc<Semaphore>,
+}
+
+/// Serve one client on `stream`: protect it and exchange hellos, holding `setting_up`,
+/// then take a slot of `clients` and answer its calls.
 async fn serve_client(
     stream: raftor_rt::net::TcpStream,
     routes: Routes,
     security: &GatewaySecurity,
+    setting_up: OwnedSemaphorePermit,
+    clients: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let runtime = Arc::clone(&routes.runtime);
     let setup = set_up(stream, &routes, security);
@@ -109,12 +138,18 @@ async fn serve_client(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "client setup took too long"));
         }
     };
+    drop(setting_up);
+    let Ok(_client) = Arc::clone(clients).try_acquire_owned() else {
+        tracing::warn!(limit = MAX_CLIENTS, "too many clients, connection closed");
+        return Ok(());
+    };
 
     // A client with a certificate the gateway checked may join its calls to the client's
     // trace; an unchecked one only links to it, so it cannot write into others' traces.
     let trusted = matches!(security, GatewaySecurity::Tls(_));
     let serves: Serves<Gateway> = Arc::new(move |call| answer(routes.clone(), call, trusted));
-    serve_exchange::<Gateway, _>(stream, serves, &*runtime, CLIENT_IN_FLIGHT).await
+    let idle = Some(CLIENT_IDLE_LIMIT);
+    serve_exchange::<Gateway, _>(stream, serves, &*runtime, CLIENT_IN_FLIGHT, idle).await
 }
 
 /// Protect `stream` with `security` and exchange hellos, as the gateway of the cluster

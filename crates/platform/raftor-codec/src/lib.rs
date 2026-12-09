@@ -75,6 +75,8 @@ pub enum DecodeError {
     UnknownVariant(u32),
     /// A field that must be present, such as a call argument, was missing.
     MissingField(u32),
+    /// A repeated field held more than [`MAX_REPEATED`] elements.
+    TooManyElements(u32),
 }
 
 impl fmt::Display for DecodeError {
@@ -88,6 +90,12 @@ impl fmt::Display for DecodeError {
             Self::InvalidUtf8 => f.write_str("string field is not UTF-8"),
             Self::UnknownVariant(id) => write!(f, "unknown enum variant {id}"),
             Self::MissingField(id) => write!(f, "required field {id} is missing"),
+            Self::TooManyElements(id) => {
+                write!(
+                    f,
+                    "repeated field {id} has more than {MAX_REPEATED} elements"
+                )
+            }
         }
     }
 }
@@ -253,6 +261,12 @@ impl<T: Value> Field for Option<T> {
     }
 }
 
+/// The most elements a repeated field decodes into. An element costs the sender two bytes
+/// but may take many times that in memory (a `String` takes 24), so the frame limit alone
+/// would let a small input grow into a large allocation. Blobs belong in [`Bytes`], which
+/// is one value, not one element per byte.
+pub const MAX_REPEATED: usize = 1 << 16;
+
 impl<T: Value> Field for Vec<T> {
     fn encode_field(&self, id: u32, buf: &mut Vec<u8>) {
         for value in self {
@@ -262,6 +276,9 @@ impl<T: Value> Field for Vec<T> {
     }
 
     fn merge(&mut self, id: u32, wire: Wire, input: &mut &[u8]) -> Result<(), DecodeError> {
+        if self.len() >= MAX_REPEATED {
+            return Err(DecodeError::TooManyElements(id));
+        }
         self.push(value::decode_checked(id, wire, input)?);
 
         Ok(())
