@@ -57,17 +57,8 @@ pub async fn announce(
     runtime: &dyn Runtime,
 ) {
     let serves = &statement.serves;
-    let mut retry = FIRST_BACKOFF;
-    while !renewed(node, incarnation, peers, local).await {
-        if local.current().status(node) == Some(Status::Dead) {
-            tracing::error!(
-                node = node.0,
-                "this node was declared dead; wipe its data directory to rejoin as a new node"
-            );
-            return;
-        }
-        runtime.sleep(retry).await;
-        retry = retry.saturating_mul(2).min(MAX_BACKOFF);
+    if !renew(node, incarnation, peers, local, runtime).await {
+        return;
     }
 
     for (&interface, &versions) in serves {
@@ -94,6 +85,31 @@ pub async fn announce(
         interfaces = serves.len(),
         "stated served versions"
     );
+}
+
+/// Commit that `node` restarted as `incarnation`, retrying with backoff. Returns `false`,
+/// with an error logged, once this node learns it was declared dead: no retry can succeed.
+async fn renew(
+    node: NodeId,
+    incarnation: u64,
+    peers: &dyn PeerClient,
+    local: &dyn ControlNode,
+    runtime: &dyn Runtime,
+) -> bool {
+    let mut retry = FIRST_BACKOFF;
+    while !renewed(node, incarnation, peers, local).await {
+        if local.current().status(node) == Some(Status::Dead) {
+            tracing::error!(
+                node = node.0,
+                "this node was declared dead; wipe its data directory to rejoin as a new node"
+            );
+            return false;
+        }
+        runtime.sleep(retry).await;
+        retry = retry.saturating_mul(2).min(MAX_BACKOFF);
+    }
+
+    true
 }
 
 /// Whether the control state lists `digest` for `grain_type` on `node`, after asking this
