@@ -206,3 +206,6 @@ runs out are reassigned through the crash path.
   Handoff gives the shard a new Epoch, so a Handoff begun right after it, as a leaving
   target hands the shard on, waits the full drain period again instead of inheriting the
   count of the first one.
+- 2026-12-09: The crash path gives a dead owner's moving shard to the Handoff's target
+  only if that target is active. A leaving target counts as alive but takes no shard, and
+  `Assign` refuses it, so the shard goes to the active node owning the fewest instead.
