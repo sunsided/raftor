@@ -10,12 +10,12 @@ use raftor_domain::GrainId;
 use raftor_domain::storage::Epoch;
 use raftor_domain::storage::Etag;
 use raftor_domain::storage::GrainStorage;
+use raftor_domain::storage::RECORD_HEADER;
 use raftor_domain::storage::StorageError;
 use raftor_domain::storage::Stored;
 use raftor_domain::storage::check_write;
-
-/// The bytes before a record's data: its Epoch and version, each a big-endian `u64`.
-const HEADER: usize = 16;
+use raftor_domain::storage::decode_record;
+use raftor_domain::storage::encode_record;
 
 /// The largest value FoundationDB stores, in bytes.
 const VALUE_LIMIT: usize = 100_000;
@@ -68,7 +68,7 @@ impl FoundationDbStorage {
             .await
             .map_err(|error| unavailable(&error))?;
 
-        value.map(|value| decode(&value)).transpose()
+        value.map(|value| decode_record(&value)).transpose()
     }
 
     /// Store `data` for `id` if the conditional write rule allows it.
@@ -79,7 +79,7 @@ impl FoundationDbStorage {
         expected: Option<Etag>,
         epoch: Epoch,
     ) -> Result<Etag, StorageError> {
-        if data.len() > VALUE_LIMIT.saturating_sub(HEADER) {
+        if data.len() > VALUE_LIMIT.saturating_sub(RECORD_HEADER) {
             return Err(StorageError::Unavailable(format!(
                 "a record of {} bytes exceeds FoundationDB's value limit",
                 data.len()
@@ -92,7 +92,7 @@ impl FoundationDbStorage {
                 let key = &key;
                 async move {
                     let stored = match trx.get(key, false).await? {
-                        Some(value) => match decode(&value) {
+                        Some(value) => match decode_record(&value) {
                             Ok(stored) => Some(stored),
                             Err(error) => return Ok(Err(error)),
                         },
@@ -102,7 +102,7 @@ impl FoundationDbStorage {
                     let etag = stored.as_ref().map(|stored| stored.etag);
                     match check_write(etag, expected, epoch) {
                         Ok(next) => {
-                            trx.set(key, &encode(next, data));
+                            trx.set(key, &encode_record(next, data));
                             Ok(Ok(next))
                         }
                         Err(conflict) => {
@@ -126,7 +126,7 @@ impl FoundationDbStorage {
                 let key = &key;
                 async move {
                     let stored = match trx.get(key, false).await? {
-                        Some(value) => match decode(&value) {
+                        Some(value) => match decode_record(&value) {
                             Ok(stored) => Some(stored.etag),
                             Err(error) => return Ok(Err(error)),
                         },
@@ -195,34 +195,6 @@ fn ours(
     committed.then_some(would)
 }
 
-/// The value that stores `data` under `etag`.
-fn encode(etag: Etag, data: &[u8]) -> Vec<u8> {
-    let mut value = Vec::with_capacity(HEADER.saturating_add(data.len()));
-    value.extend_from_slice(&etag.epoch.0.to_be_bytes());
-    value.extend_from_slice(&etag.version.to_be_bytes());
-    value.extend_from_slice(data);
-    value
-}
-
-/// The record in `value`, as [`encode`] wrote it.
-///
-/// # Errors
-///
-/// [`StorageError::Unavailable`] for a value shorter than its header.
-fn decode(value: &[u8]) -> Result<Stored, StorageError> {
-    let missing = || StorageError::Unavailable("a record without its version".to_owned());
-    let (epoch, rest) = value.split_first_chunk().ok_or_else(missing)?;
-    let (version, data) = rest.split_first_chunk().ok_or_else(missing)?;
-
-    Ok(Stored {
-        data: data.to_vec(),
-        etag: Etag {
-            epoch: Epoch(u64::from_be_bytes(*epoch)),
-            version: u64::from_be_bytes(*version),
-        },
-    })
-}
-
 /// A failed transaction as [`StorageError::Unavailable`].
 fn unavailable(error: &FdbBindingError) -> StorageError {
     StorageError::Unavailable(error.to_string())
@@ -239,20 +211,6 @@ mod tests {
     use raftor_domain::storage::conformance;
 
     use super::FoundationDbStorage;
-    use super::decode;
-    use super::encode;
-
-    /// A record survives its encoding, and a value without a header is refused.
-    #[test]
-    fn records_round_trip() {
-        let etag = raftor_domain::storage::Etag {
-            epoch: raftor_domain::storage::Epoch(7),
-            version: 3,
-        };
-        let stored = decode(&encode(etag, b"state")).unwrap();
-        assert_eq!((stored.etag, stored.data.as_slice()), (etag, &b"state"[..]));
-        assert!(decode(b"short").is_err(), "a value without a header");
-    }
 
     /// The provider passes the conformance suite (E7 AC-3).
     #[test]

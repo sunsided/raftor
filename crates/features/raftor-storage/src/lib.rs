@@ -32,16 +32,14 @@ use raftor_domain::storage::GrainStorage;
 use raftor_domain::storage::StorageError;
 use raftor_domain::storage::Stored;
 use raftor_domain::storage::check_write;
+use raftor_domain::storage::decode_record;
+use raftor_domain::storage::encode_record;
 
 /// The keyspace that holds the records.
 const KEYSPACE: &str = "grains";
 
 /// The keyspace that holds the reminders.
 const REMINDERS: &str = "reminders";
-
-/// The bytes of an [`Etag`] at the start of a stored value: epoch, then version, both
-/// big-endian.
-const ETAG_LEN: usize = 16;
 
 /// A [`GrainStorage`] backed by a fjall database: one record per grain, in the `grains`
 /// keyspace.
@@ -101,7 +99,7 @@ impl FjallStorage {
             return Ok(None);
         };
 
-        decode(&value).map(Some)
+        decode_record(&value).map(Some)
     }
 
     /// The writer's lock. A panic while it was held cannot leave a record half written,
@@ -130,7 +128,7 @@ impl FjallStorage {
             let stored = self.get(id)?.map(|record| record.etag);
             let etag = check_write(stored, expected, epoch)?;
             self.grains
-                .insert(key(id), encode(etag, data))
+                .insert(key(id), encode_record(etag, data))
                 .map_err(unavailable)?;
             etag
         };
@@ -395,40 +393,6 @@ fn decode_reminder(value: &[u8]) -> Result<(u64, u64, Epoch), StorageError> {
     let mut next = || numbers.next().unwrap_or(0);
 
     Ok((next(), next(), Epoch(next())))
-}
-
-/// A stored value: `etag`, then `data`.
-fn encode(etag: Etag, data: &[u8]) -> Vec<u8> {
-    let mut value = Vec::with_capacity(ETAG_LEN.saturating_add(data.len()));
-    value.extend_from_slice(&etag.epoch.0.to_be_bytes());
-    value.extend_from_slice(&etag.version.to_be_bytes());
-    value.extend_from_slice(data);
-    value
-}
-
-/// The record in a stored value.
-///
-/// # Errors
-///
-/// [`StorageError::Unavailable`] when the value is shorter than an [`Etag`].
-fn decode(value: &[u8]) -> Result<Stored, StorageError> {
-    let corrupt = || StorageError::Unavailable("a stored record is shorter than its etag".into());
-    let (etag, data) = value.split_first_chunk::<ETAG_LEN>().ok_or_else(corrupt)?;
-    let (epoch, version) = etag.split_at(ETAG_LEN / 2);
-    let number = |bytes: &[u8]| {
-        bytes
-            .try_into()
-            .map(u64::from_be_bytes)
-            .map_err(|_| corrupt())
-    };
-
-    Ok(Stored {
-        data: data.to_vec(),
-        etag: Etag {
-            epoch: Epoch(number(epoch)?),
-            version: number(version)?,
-        },
-    })
 }
 
 /// A fjall failure as [`StorageError::Unavailable`].

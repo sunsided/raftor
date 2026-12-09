@@ -157,6 +157,40 @@ pub fn check_write(
     })
 }
 
+/// The length of the header that [`encode_record`] writes before a record's data: its
+/// [`Etag`], epoch then version, each a big-endian `u64`.
+pub const RECORD_HEADER: usize = 16;
+
+/// The value that stores `data` under `etag` in a key-value provider: the
+/// [`RECORD_HEADER`], then `data`.
+#[must_use]
+pub fn encode_record(etag: Etag, data: &[u8]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(RECORD_HEADER.saturating_add(data.len()));
+    value.extend_from_slice(&etag.epoch.0.to_be_bytes());
+    value.extend_from_slice(&etag.version.to_be_bytes());
+    value.extend_from_slice(data);
+    value
+}
+
+/// The record in `value`, as [`encode_record`] wrote it.
+///
+/// # Errors
+///
+/// [`StorageError::Unavailable`] for a value shorter than its header.
+pub fn decode_record(value: &[u8]) -> Result<Stored, StorageError> {
+    let missing = || StorageError::Unavailable("a stored record is shorter than its etag".into());
+    let (epoch, rest) = value.split_first_chunk().ok_or_else(missing)?;
+    let (version, data) = rest.split_first_chunk().ok_or_else(missing)?;
+
+    Ok(Stored {
+        data: data.to_vec(),
+        etag: Etag {
+            epoch: Epoch(u64::from_be_bytes(*epoch)),
+            version: u64::from_be_bytes(*version),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! The conditional write rule.
@@ -178,6 +212,21 @@ mod tests {
         assert_eq!(
             check_write(Some(etag(3, 1)), Some(etag(3, 1)), Epoch(4)),
             Ok(etag(4, 2))
+        );
+    }
+
+    /// A record survives its encoding, and a value without a header is refused.
+    #[test]
+    fn records_round_trip() {
+        let stored = decode_record(&encode_record(etag(7, 3), b"state")).unwrap();
+        assert_eq!(
+            (stored.etag, stored.data.as_slice()),
+            (etag(7, 3), &b"state"[..])
+        );
+        assert!(decode_record(b"short").is_err(), "a value without a header");
+        assert!(
+            decode_record(&[0; 15]).is_err(),
+            "a value without a version"
         );
     }
 
