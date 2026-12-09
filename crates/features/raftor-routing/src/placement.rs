@@ -378,6 +378,17 @@ impl Placements {
         true
     }
 
+    /// Whether this node holds the grant of `grain` under `route`'s assignment Epoch, placed
+    /// under `generation` or a newer one.
+    pub(crate) fn holds(&self, grain: &GrainId, route: Route, generation: u64) -> bool {
+        self.lock()
+            .grants
+            .get(grain)
+            .is_some_and(|(held, held_generation)| {
+                held.assigned == route.assigned && *held_generation >= generation
+            })
+    }
+
     /// Give up the grant of `grain` placed under `route` and `generation`, for a migration:
     /// from now on a granted request of that generation or an older one is refused.
     /// Returns `false` when this node holds a newer grant, which a late release must not

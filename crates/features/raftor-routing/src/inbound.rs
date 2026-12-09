@@ -17,6 +17,7 @@ use raftor_domain::remote::REFUSED;
 use raftor_domain::remote::Request;
 use raftor_domain::remote::Response;
 use raftor_domain::remote::Transport;
+use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
 
 use crate::Route;
@@ -27,6 +28,13 @@ use crate::placement::Decision;
 /// table than the receiver's. Long enough for a few rounds of Raft replication, short
 /// enough that a receiver cut off from the leader drops the message soon.
 pub const ONE_WAY_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest an owner waits for the answer to one Adopt before it asks again.
+const ADOPT_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// The first pause before an owner asks again for an unanswered Adopt; it doubles with each
+/// attempt, up to [`ADOPT_ATTEMPT`].
+const ADOPT_PAUSE: Duration = Duration::from_millis(50);
 
 /// Admits requests whose route matches this node's table.
 #[derive(Clone)]
@@ -194,7 +202,9 @@ impl Inbound {
     /// Run `request`'s grain here, moved from another node ([`Op::Adopt`]). `keep(true)`
     /// stores the migration context before this node takes the grant, so that no call
     /// activates the grain without it; `keep(false)` drops it again when the grant is
-    /// refused.
+    /// refused. An Adopt of a placement this node holds already, or an older one, keeps
+    /// no context: it repeats one whose answer was lost, and the grain may have used the
+    /// context since.
     ///
     /// # Errors
     ///
@@ -210,6 +220,15 @@ impl Inbound {
             let route = this.route_of(&request).await?;
             if this.router.view.current().status(this.local) != Some(Status::Active) {
                 return Err(this.stale());
+            }
+
+            let grain = &request.call.grain;
+            if this
+                .router
+                .placements
+                .holds(grain, route, request.generation)
+            {
+                return Ok(());
             }
 
             keep(true);
@@ -301,8 +320,9 @@ impl Inbound {
     ///
     /// The owner holds calls to the grain while it moves. It asks the node running the
     /// grain to release it: that answer is the commit point. Then it hands the migration
-    /// context to `to` and places the grain there under a new generation. Without an
-    /// answer, it keeps the grain where it ran, under a new generation, which that node
+    /// context to `to` and places the grain there under a new generation, asking `to` again
+    /// while it does not answer, within the request's time. Without an answer to the
+    /// release, it keeps the grain where it ran, under a new generation, which that node
     /// accepts again. A grain of [`Placement::Owner`], a target that is not active or older
     /// than this node, and a second move of the same grain are refused.
     pub fn migrate(&self, request: &Request, to: NodeId) -> BoxFuture<'static, Response> {
@@ -321,6 +341,7 @@ impl Inbound {
 
     /// [`Inbound::migrate`] of `request`'s grain under `route` to `to`.
     async fn move_grain(&self, request: &Request, route: Route, to: NodeId) -> u8 {
+        let started = self.runtime.read();
         let (grain, placements) = (&request.call.grain, &self.router.placements);
         let state = self.router.view.current();
         let fits = placements.of(grain) != Placement::Owner
@@ -346,8 +367,8 @@ impl Inbound {
 
         moving.released(to);
         let generation = placements.next_generation();
-        let adopted = self.ask(to, request, route, Op::Adopt, generation, context);
-        if adopted.await.is_none() {
+        let adopted = self.hand_over(to, request, route, (generation, context), started);
+        if !adopted.await {
             tracing::warn!(grain = %grain, ?to, "migration context not delivered");
         }
         moving.finish(to, generation);
@@ -377,6 +398,40 @@ impl Inbound {
         }
     }
 
+    /// Hand the migration `context` of `request`'s grain to node `to` under `route` and
+    /// `generation` ([`Op::Adopt`]). While `to` does not answer, ask again after a pause
+    /// that doubles, until the request's time since `started` ran out; `to` keeps the
+    /// context of a repeated Adopt only once ([`Inbound::adopt`]). An answer ends it.
+    /// Returns whether `to` took the context.
+    async fn hand_over(
+        &self,
+        to: NodeId,
+        request: &Request,
+        route: Route,
+        (generation, context): (u64, Vec<u8>),
+        started: Instant,
+    ) -> bool {
+        let budget = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
+        let left = || budget.saturating_sub(self.runtime.read().saturating_duration_since(started));
+        // The first attempt is made even when the release used up the time.
+        let (mut wait, mut pause) = (left().max(ADOPT_PAUSE).min(ADOPT_ATTEMPT), ADOPT_PAUSE);
+        loop {
+            let mut ask = request.clone();
+            ask.call.timeout = Some(wait);
+            let sent = self.send(to, &ask, route, Op::Adopt, generation, context.clone());
+            if let Some(answer) = sent.await {
+                return matches!(answer, Response::Reply(reply) if reply.first() == Some(&MIGRATED));
+            }
+
+            self.runtime.sleep(pause.min(left())).await;
+            pause = pause.saturating_mul(2).min(ADOPT_ATTEMPT);
+            wait = left().min(ADOPT_ATTEMPT);
+            if wait.is_zero() {
+                return false;
+            }
+        }
+    }
+
     /// [`Inbound::ask`], returning the whole reply; `None` when there was none in time.
     async fn exchange(
         &self,
@@ -387,6 +442,27 @@ impl Inbound {
         generation: u64,
         context: Vec<u8>,
     ) -> Option<Vec<u8>> {
+        match self
+            .send(to, request, route, op, generation, context)
+            .await?
+        {
+            Response::Reply(answer) => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// Send `op` for `request`'s grain under `route` and `generation` to node `to`, with
+    /// `context` as its arguments, within the request's time. Returns the answer; `None`
+    /// when none came in time or the transport failed.
+    async fn send(
+        &self,
+        to: NodeId,
+        request: &Request,
+        route: Route,
+        op: Op,
+        generation: u64,
+        context: Vec<u8>,
+    ) -> Option<Response> {
         let transport = self.transport.as_ref()?.upgrade()?;
         let timeout = request.call.timeout.unwrap_or(ONE_WAY_WAIT);
         let mut call = request.call.clone();
@@ -404,9 +480,7 @@ impl Inbound {
         };
 
         let sent = std::pin::pin!(transport.send(to, ask));
-        let Either::Left((Ok(Response::Reply(answer)), _)) =
-            select(sent, self.runtime.sleep(timeout)).await
-        else {
+        let Either::Left((Ok(answer), _)) = select(sent, self.runtime.sleep(timeout)).await else {
             return None;
         };
 
