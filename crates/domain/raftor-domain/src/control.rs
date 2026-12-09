@@ -361,6 +361,21 @@ impl ControlState {
         self.replicas.get(&first)
     }
 
+    /// The first hash of a shard `node` owns, receives or replicates; `None` when it holds
+    /// none and may leave.
+    #[must_use]
+    pub fn held_by(&self, node: NodeId) -> Option<u64> {
+        let involved = self.shards.values().find(|shard| shard.involves(node));
+        let replicated = || {
+            self.replicas
+                .iter()
+                .find(|(_, replicas)| replicas.contains(&node))
+        };
+        involved
+            .map(|shard| shard.first)
+            .or_else(|| replicated().map(|(&first, _)| first))
+    }
+
     /// Whether `node` is an ephemeral member ([`Command::JoinEphemeral`]): it never votes
     /// and never owns, receives or replicates a shard.
     #[must_use]
@@ -491,14 +506,12 @@ impl ControlState {
         Ok(())
     }
 
-    /// Remove `node`, which must neither own nor be receiving a shard.
+    /// Remove `node`, which must neither own, receive nor replicate a shard: a replica set
+    /// is given once, so one that named a removed node could never be repaired.
     fn leave(&mut self, node: NodeId) -> Result<(), Rejection> {
         self.require_member(node)?;
-        if let Some(shard) = self.shards.values().find(|shard| shard.involves(node)) {
-            return Err(Rejection::HoldsShard {
-                node,
-                shard: shard.first,
-            });
+        if let Some(shard) = self.held_by(node) {
+            return Err(Rejection::HoldsShard { node, shard });
         }
 
         self.members.remove(&node);

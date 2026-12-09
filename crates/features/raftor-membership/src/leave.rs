@@ -51,7 +51,7 @@ pub async fn leave(
         let state = local.current();
         match state.status(node) {
             Some(Status::Active) => request_drain(node, peers, local).await?,
-            Some(Status::Leaving) if !state.shards().any(|shard| shard.involves(node)) => {
+            Some(Status::Leaving) if state.held_by(node).is_none() => {
                 return Ok(true);
             }
             Some(Status::Leaving) => {}
