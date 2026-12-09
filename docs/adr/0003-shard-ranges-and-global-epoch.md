@@ -274,3 +274,6 @@ keyed by Grain Id, never by shard, so splits and Handoffs never move data.
     a watermark that an undo lowers, a re-placement on another host, an owner that
     answers a refusal with the same generation, a watermark that outlives its Epoch, and
     floors that do not fold.
+- 2026-12-09: Least-loaded placement reads counts the owner keeps per host as its
+  directory changes, instead of counting the whole directory at each placement. The
+  choice is the same: every entry counts, void ones until pruned.
