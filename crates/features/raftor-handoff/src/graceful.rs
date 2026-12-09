@@ -4,32 +4,38 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use raftor_domain::Epoch;
 use raftor_domain::control::ControlNode;
 use raftor_domain::control::ControlState;
 use tracing::Instrument as _;
 
 /// The shards of `state` that have been moving for at least `drain`, after counting
 /// `elapsed` more for each moving shard in `moving`, which forgets shards no longer moving.
+///
+/// `moving` keys each shard by its first hash and Epoch. A completed Handoff gives the
+/// shard a new Epoch, so a Handoff begun right after it, before this runs again, counts
+/// from zero instead of inheriting the old count.
 pub(crate) fn due(
     state: &ControlState,
-    moving: &mut BTreeMap<u64, Duration>,
+    moving: &mut BTreeMap<(u64, Epoch), Duration>,
     elapsed: Duration,
     drain: Duration,
 ) -> Vec<u64> {
-    let now_moving: BTreeSet<u64> = state
+    let now_moving: BTreeSet<(u64, Epoch)> = state
         .shards()
         .filter(|shard| shard.moving_to.is_some())
-        .map(|shard| shard.first)
+        .map(|shard| (shard.first, shard.epoch))
         .collect();
-    moving.retain(|shard, _| now_moving.contains(shard));
+    moving.retain(|key, _| now_moving.contains(key));
 
     now_moving
         .into_iter()
-        .filter(|&shard| {
-            let waited = moving.entry(shard).or_default();
+        .filter(|&key| {
+            let waited = moving.entry(key).or_default();
             *waited = waited.saturating_add(elapsed);
             *waited >= drain
         })
+        .map(|(shard, _)| shard)
         .collect()
 }
 
@@ -111,5 +117,26 @@ mod tests {
         assert_eq!(counted, BTreeMap::new());
 
         assert_eq!(due(&state, &mut counted, tick, drain), Vec::<u64>::new());
+    }
+
+    /// A shard handed on right after its Handoff completed, before the next check, waits
+    /// the full drain period again.
+    #[test]
+    fn a_shard_handed_on_at_once_waits_in_full() {
+        let (mut state, shard) = moving();
+        state.apply(4, Command::Join { node: NodeId(3) }).unwrap();
+        let (tick, drain) = (Duration::from_secs(1), Duration::from_secs(2));
+        let mut counted = BTreeMap::new();
+        due(&state, &mut counted, tick, drain);
+        assert_eq!(due(&state, &mut counted, tick, drain), [shard]);
+
+        state.apply(5, Command::CompleteHandoff { shard }).unwrap();
+        let on = Command::BeginHandoff {
+            shard,
+            to: NodeId(3),
+        };
+        state.apply(6, on).unwrap();
+        assert_eq!(due(&state, &mut counted, tick, drain), Vec::<u64>::new());
+        assert_eq!(due(&state, &mut counted, tick, drain), [shard]);
     }
 }

@@ -202,3 +202,7 @@ runs out are reassigned through the crash path.
   node from Raft. It also removes any learner the control state no longer lists, whose
   removal failed after its `Leave` committed. Placement is unaffected: an owner waits
   as long for a host that was removed as for one that is dead, since neither is active.
+- 2026-12-09: The leader counts a Handoff's drain period per shard and Epoch. A completed
+  Handoff gives the shard a new Epoch, so a Handoff begun right after it, as a leaving
+  target hands the shard on, waits the full drain period again instead of inheriting the
+  count of the first one.
