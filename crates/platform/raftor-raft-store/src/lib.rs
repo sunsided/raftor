@@ -10,6 +10,7 @@
 //! keyed by the big-endian log index, and the vote, the committed log id and the last purged
 //! log id in the `meta` keyspace. [`SnapshotStore`] keeps a state machine's last snapshot in
 //! the `snapshot` keyspace of the same database.
+//! [`SnapshotKeeper`] holds an in-memory state machine's latest snapshot and saves it there.
 //!
 //! One database can hold the logs of many Raft groups ([`FjallLogStore::group`]): each
 //! group's keys then start with its 8-byte id, so the groups share the keyspaces and the
@@ -26,6 +27,7 @@
 #![deny(unused_qualifications)]
 
 mod flusher;
+mod keeper;
 mod snapshot;
 #[cfg(test)]
 mod test;
@@ -38,6 +40,9 @@ use std::ops::RangeBounds;
 use std::path::Path;
 
 use crate::flusher::Flusher;
+pub use crate::keeper::SnapshotKeeper;
+pub use crate::keeper::decode_snapshot;
+pub use crate::keeper::encode_snapshot;
 pub use crate::snapshot::SnapshotStore;
 use fjall::Database;
 use fjall::Keyspace;

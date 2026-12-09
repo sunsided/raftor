@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::io::Cursor;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -31,7 +32,10 @@ use raftor_domain::GrainId;
 use raftor_domain::storage::Etag;
 use raftor_domain::storage::Stored;
 use raftor_domain::storage::check_write;
+use raftor_raft_store::SnapshotKeeper;
 use raftor_raft_store::SnapshotStore;
+use raftor_raft_store::decode_snapshot;
+use raftor_raft_store::encode_snapshot;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -75,6 +79,9 @@ impl<C> ReplicaConfig for C where
 /// Raise it when that encoding changes, and keep reading the old one while snapshots of it
 /// may still exist.
 const SNAPSHOT_FORMAT: u8 = 1;
+
+/// Every format a snapshot may be in, saved in a [`SnapshotStore`] or installed.
+const SNAPSHOT_FORMATS: RangeInclusive<u8> = SNAPSHOT_FORMAT..=SNAPSHOT_FORMAT;
 
 /// Everything applied so far; also the snapshot format.
 #[derive(Serialize, Deserialize)]
@@ -137,31 +144,19 @@ impl<C: ReplicaConfig> Applied<C> {
     }
 }
 
-/// The latest snapshot built or installed; also what a [`SnapshotStore`] holds, after the
-/// [`SNAPSHOT_FORMAT`] byte.
-#[derive(Serialize, Deserialize)]
-#[serde(bound = "")]
-struct StoredSnapshot<C: ReplicaConfig> {
-    /// What the snapshot covers.
-    meta: SnapshotMetaOf<C>,
-    /// [`SNAPSHOT_FORMAT`], then the postcard encoding of [`Applied`].
-    data: Vec<u8>,
-}
-
 /// The records and their latest snapshot, behind one lock.
 struct Inner<C: ReplicaConfig> {
     /// The applied records.
     applied: Applied<C>,
-    /// The latest snapshot; `None` until one is built or installed.
-    snapshot: Option<StoredSnapshot<C>>,
+    /// The latest snapshot, whose data is [`SNAPSHOT_FORMAT`], then the postcard encoding
+    /// of [`Applied`].
+    snapshots: SnapshotKeeper<C>,
 }
 
 /// What every clone of [`Records`] shares.
 struct Shared<C: ReplicaConfig> {
     /// The applied records and the latest snapshot.
     inner: Mutex<Inner<C>>,
-    /// Where snapshots are saved; `None` keeps them in memory only.
-    store: Option<SnapshotStore>,
 }
 
 /// openraft's state machine over a replicated shard's grain records: a cheap, cloneable
@@ -183,9 +178,8 @@ impl<C: ReplicaConfig> Default for Records<C> {
         Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 applied: Applied::default(),
-                snapshot: None,
+                snapshots: SnapshotKeeper::in_memory(SNAPSHOT_FORMATS),
             }),
-            store: None,
         }))
     }
 }
@@ -198,18 +192,14 @@ impl<C: ReplicaConfig> Records<C> {
     ///
     /// Fails when the saved snapshot cannot be read or decoded.
     pub fn with_store(store: SnapshotStore) -> io::Result<Self> {
-        let snapshot = store
-            .load()?
-            .map(|bytes| decode::<StoredSnapshot<C>>(&bytes))
-            .transpose()?;
-        let applied = match &snapshot {
-            Some(snapshot) => decode(&snapshot.data)?,
+        let snapshots = SnapshotKeeper::with_store(store, SNAPSHOT_FORMATS)?;
+        let applied = match snapshots.data() {
+            Some(data) => decode(data)?,
             None => Applied::default(),
         };
 
         Ok(Self(Arc::new(Shared {
-            inner: Mutex::new(Inner { applied, snapshot }),
-            store: Some(store),
+            inner: Mutex::new(Inner { applied, snapshots }),
         })))
     }
 
@@ -233,16 +223,6 @@ impl<C: ReplicaConfig> Records<C> {
     #[must_use]
     pub fn last_applied(&self) -> Option<LogIdOf<C>> {
         self.lock().applied.last_log.clone()
-    }
-
-    /// Keep `snapshot` as the latest, saving it to the store first, if there is one.
-    fn keep(&self, inner: &mut Inner<C>, snapshot: StoredSnapshot<C>) -> io::Result<()> {
-        if let Some(store) = &self.0.store {
-            store.save(&encode(&snapshot)?)?;
-        }
-        inner.snapshot = Some(snapshot);
-
-        Ok(())
     }
 
     /// The lock, treating poisoning as the bug it is.
@@ -288,16 +268,7 @@ impl<C: ReplicaConfig> RaftSnapshotBuilder<C> for Records<C> {
             last_log_id: inner.applied.last_log.clone(),
             last_membership: inner.applied.membership.clone(),
         };
-        let snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data: data.clone(),
-        };
-        self.keep(&mut inner, snapshot)?;
-
-        Ok(SnapshotOf::<C, Cursor<Vec<u8>>> {
-            meta,
-            snapshot: Cursor::new(data),
-        })
+        inner.snapshots.build(meta, data)
     }
 }
 
@@ -345,11 +316,7 @@ impl<C: ReplicaConfig> RaftStateMachine<C> for Records<C> {
         let data = snapshot.into_inner();
         let applied: Applied<C> = decode(&data)?;
         let mut inner = self.lock();
-        let snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data,
-        };
-        self.keep(&mut inner, snapshot)?;
+        inner.snapshots.keep(meta.clone(), data)?;
         inner.applied = applied;
 
         Ok(())
@@ -358,34 +325,16 @@ impl<C: ReplicaConfig> RaftStateMachine<C> for Records<C> {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<C, Self::SnapshotData>>, io::Error> {
-        Ok(self
-            .lock()
-            .snapshot
-            .as_ref()
-            .map(|snapshot| SnapshotOf::<C, Self::SnapshotData> {
-                meta: snapshot.meta.clone(),
-                snapshot: Cursor::new(snapshot.data.clone()),
-            }))
+        Ok(self.lock().snapshots.current())
     }
 }
 
 /// [`SNAPSHOT_FORMAT`], then the postcard encoding of `value`.
 fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
-    postcard::to_extend(value, vec![SNAPSHOT_FORMAT]).map_err(io::Error::other)
+    encode_snapshot(SNAPSHOT_FORMAT, value)
 }
 
-/// The value [`encode`] wrote into `bytes`.
-fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
-    match bytes.split_first() {
-        Some((&SNAPSHOT_FORMAT, encoded)) => {
-            postcard::from_bytes(encoded).map_err(io::Error::other)
-        }
-        other => {
-            let format = other.map(|(format, _)| *format);
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("snapshot format {format:?}, expected {SNAPSHOT_FORMAT}"),
-            ))
-        }
-    }
+/// The [`Applied`] records [`encode`] wrote into `bytes`.
+fn decode<C: ReplicaConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
+    decode_snapshot(SNAPSHOT_FORMATS, bytes)
 }
