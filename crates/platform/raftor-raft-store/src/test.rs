@@ -217,6 +217,38 @@ fn test_reopen_reads_back_vote_and_logs() {
 }
 
 #[test]
+fn many_appends_in_flight_complete_and_are_durable() {
+    TypeConfig::run(async {
+        let temp_dir = TempDir::new().unwrap();
+
+        tracing::info!("--- append 500 entries one by one without waiting, drop the store");
+        let mut flushed = Vec::new();
+        {
+            let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+            for index in 1..=500 {
+                let (tx, rx) = TypeConfig::oneshot();
+                let entry = blank_ent::<TypeConfig>(1, 2, index);
+                store.append([entry], IOFlushed::signal(tx)).await.unwrap();
+                flushed.push(rx);
+            }
+        }
+
+        tracing::info!("--- dropping the store completed every queued append");
+        for rx in flushed {
+            rx.await.unwrap().unwrap();
+        }
+
+        tracing::info!("--- reopen: every appended entry is read back");
+        let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+        let entries = store.try_get_log_entries(..).await.unwrap();
+        assert_eq!(
+            (1..=500).collect::<Vec<_>>(),
+            entries.iter().map(RaftEntry::index).collect::<Vec<_>>()
+        );
+    });
+}
+
+#[test]
 fn stored_values_carry_the_format_version() {
     let log_id = log_id::<TypeConfig>(3, 1, 7);
 
