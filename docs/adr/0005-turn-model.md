@@ -53,6 +53,7 @@ activation that is in a shared turn.
   wait in an activation's queue, a new call, one-way message or reminder firing fails at once
   with `CallError::Unavailable`; one-way messages have no deadline, so a sender faster than
   the grain would otherwise grow the queue without bound. Timer ticks are exempt: at most one
-  tick of each timer waits. A timer re-registered under the same name ends the old
-  registration's loop, and while an activation is being released its timers skip their ticks
+  tick of each timer waits. A timer unregistered and registered again under the same
+  name ends the old registration's loop at its next wake; registering a name that is still
+  registered does nothing, and while an activation is being released its timers skip their ticks
   rather than stop, so a called-off release keeps them.
