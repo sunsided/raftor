@@ -772,13 +772,16 @@ mod routing {
         assert_eq!(outbound(done, 1).epoch(&grain()), None);
     }
 
+    /// A send's node, op, generation and arguments.
+    type Sent = (u64, Op, u64, Vec<u8>);
+
     /// A transport that records each send's node, op, generation and arguments. It answers
     /// a Release with the migration context `[7]`, never answers the first Adopt, and
     /// answers every other send.
     #[derive(Default)]
     struct LosingAdopt {
         /// Each send: the node, the op, the generation and the arguments.
-        sends: Mutex<Vec<(u64, Op, u64, Vec<u8>)>>,
+        sends: Mutex<Vec<Sent>>,
     }
 
     impl Transport for LosingAdopt {
