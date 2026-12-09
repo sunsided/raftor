@@ -54,8 +54,8 @@ pub const CLIENT_IN_FLIGHT: usize = 64;
 pub const CLIENTS_SETTING_UP: usize = 64;
 
 /// How long a client connection with no call in flight may send no whole frame before the
-/// gateway closes it. Its clients poll a session at least every
-/// [`POLL_WAIT`](crate::session::POLL_WAIT), so a live one stays well inside it.
+/// gateway closes it. A client whose connection was closed opens a new one for its next
+/// call.
 pub const CLIENT_IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 /// What a gateway needs of its node.
