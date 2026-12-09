@@ -131,3 +131,15 @@ refuses to start a cluster of more than one node when a grain type uses it.
   success. A retry after a commit that may have succeeded, which finds the record gone,
   cannot tell its own clear from a newer owner's write and clear in between, so it fails
   with `StorageError::Unavailable` instead.
+- 2026-12-09: A node whose storage keeps state on one node also refuses later joins: its
+  control plane answers another node's `Join` or `JoinEphemeral` by closing the
+  connection, so no second member ever serves its grains. The startup check alone let a
+  memory-backed node join a lone fjall node later; grains that moved away and back then
+  read the old fjall record.
+- 2026-12-09: The Postgres provider reconnects. An operation that finds the connection
+  ended opens a new one, one caller at a time; the operation that met the broken
+  connection still fails with `StorageError::Unavailable`. `connect` now takes a
+  `RuntimeRef`, which drives every connection. A reconnect does not migrate.
+- 2026-12-09: The fjall and FoundationDB providers share one value layout,
+  `raftor_domain::storage::encode_record` and `decode_record`: the Etag's epoch and
+  version as big-endian `u64`s (`RECORD_HEADER`, 16 bytes), then the data.

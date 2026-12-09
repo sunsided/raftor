@@ -157,6 +157,9 @@ struct Local {
     view: Arc<dyn ControlView>,
     /// The grain types it registered.
     grain_types: BTreeSet<GrainTypeId>,
+    /// Whether its grain storage keeps state on this node only, so that it admits no other
+    /// member (ADR 0007).
+    single_node: bool,
 }
 
 impl Local {
@@ -277,6 +280,10 @@ impl TcpNetwork {
             let replicas = shared
                 .as_ref()
                 .and_then(|shared| shared.replicas.get().cloned());
+            let single_node = shared
+                .as_ref()
+                .and_then(|shared| shared.local.get())
+                .is_some_and(|local| local.single_node);
             Box::pin(serve_control(
                 stream,
                 Arc::clone(&control),
@@ -284,6 +291,7 @@ impl TcpNetwork {
                 grain_address,
                 host,
                 replicas,
+                single_node,
             ))
         });
         if self.shared.cluster_traffic.set(traffic).is_err() {
@@ -310,13 +318,15 @@ impl TcpNetwork {
     }
 
     /// Serve calls for node `id` on `host`, admitting them with `inbound`, and state the
-    /// Cluster Id that `view` holds. A node is attached once, when it is built.
+    /// Cluster Id that `view` holds; refuse other nodes' joins if `single_node`, its
+    /// storage keeping state on this node only. A node is attached once, when it is built.
     pub(crate) fn attach(
         &self,
         id: NodeId,
         host: &Arc<Host>,
         inbound: Inbound,
         view: Arc<dyn ControlView>,
+        single_node: bool,
     ) {
         let local = Local {
             id,
@@ -324,6 +334,7 @@ impl TcpNetwork {
             inbound,
             view,
             grain_types: host.grain_types(),
+            single_node,
         };
 
         if self.shared.local.set(local).is_err() {

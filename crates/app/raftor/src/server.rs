@@ -18,7 +18,8 @@
 //! Grain state lives in each node's memory ([`MemoryStorage`](crate::MemoryStorage)) unless
 //! `register` sets other storage: a Shard that moves to another node starts its grains anew
 //! there. [`FjallStorage`](crate::FjallStorage) keeps state on disk, on one node only, so
-//! [`Server::start`] refuses it when the configuration names a larger cluster (ADR 0007).
+//! [`Server::start`] refuses it when the configuration names a larger cluster, and the node
+//! refuses any other node that asks to join (ADR 0007).
 
 mod admin;
 mod config;
@@ -107,6 +108,9 @@ const APPLY_POLL: Duration = Duration::from_millis(10);
 /// How long a joined node may take to apply the bootstrap before [`Server::start`] fails.
 const APPLY_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long a failed [`Server::start`] waits for its tasks to let go of the Raft log.
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+
 /// How long [`Server::stop`] tries to hand off this node's Shards.
 const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -138,7 +142,12 @@ type ReplicaGroups = Groups<ReplicaTypes>;
 /// This server's control node.
 type Control = RaftControlNode<TypeConfig>;
 
-/// A running node: its control plane, its grain node, and the port they share.
+/// Stops the tasks that serve a server's listeners once it sends or drops; see
+/// [`spawn_serving`].
+type Serving = tokio::sync::watch::Sender<()>;
+
+/// A running node: its control plane, its grain node, and the port they share. Dropping it
+/// closes its listeners; [`Server::stop`] leaves the cluster first.
 pub struct Server {
     /// Its id, kept in the data directory.
     id: NodeId,
@@ -154,9 +163,11 @@ pub struct Server {
     config: ServerConfig,
     /// Where its admin endpoint listens, if it has one.
     admin: Option<std::net::SocketAddr>,
-    /// Where its gateway listens, with the port it got, and what stops it when dropped;
-    /// `None` without one (issue #125).
-    gateway: Option<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)>,
+    /// Where its gateway listens, with the port it got; `None` without one (issue #125).
+    gateway: Option<std::net::SocketAddr>,
+    /// Stops the tasks that serve its listeners, and closes the listeners, once it sends
+    /// or drops.
+    serving: Serving,
     /// The number it drew at this start, which it renews its shards under (issue #127).
     incarnation: u64,
     /// Its replica groups, when a grain type keeps its records in them.
@@ -223,6 +234,34 @@ fn with_groups(
     Ok((builder.replica_groups(groups.clone()), Some(groups)))
 }
 
+/// `builder` with this node's replica groups, if it needs them, once its storage fits the
+/// cluster size `config` names. On an error, Raft stops, so that its log closes before the
+/// error returns; nothing serves yet.
+///
+/// # Errors
+///
+/// [`ServerError::SingleNodeStorage`] when the storage keeps state on one node and the
+/// cluster has more; [`ServerError::Io`] when the groups' database does not open.
+async fn checked(
+    builder: NodeBuilder,
+    id: NodeId,
+    config: &ServerConfig,
+    control: &Arc<Control>,
+    network: &TcpNetwork,
+) -> Result<(NodeBuilder, Option<Arc<ReplicaGroups>>), ServerError> {
+    let cluster_size = config.cluster_size();
+    let checked = if cluster_size > 1 && builder.single_node_only() {
+        Err(ServerError::SingleNodeStorage { cluster_size })
+    } else {
+        with_groups(builder, id, config, control, network).map_err(ServerError::from)
+    };
+    if checked.is_err() {
+        let _stopped = control.raft().shutdown().await;
+    }
+
+    checked
+}
+
 /// Open this node's replica groups in their own database under the data directory, and
 /// answer the other replicas' requests with them.
 ///
@@ -274,10 +313,7 @@ impl Server {
         let id = raftor_membership::identity::load_or_create(&config.data_dir, &*runtime)?;
         let (listener, cluster_listener, cluster_port) = bind_listeners(config).await?;
         let admin = admin::bind(config.admin_listen.as_deref()).await?;
-        let gateway = match &config.gateway_listen {
-            Some(address) => Some(raftor_rt::net::TcpListener::bind(address).await?),
-            None => None,
-        };
+        let gateway = bind_gateway(config).await?;
         let config = &config.with_bound_ports(listener.port()?, cluster_port);
 
         let slot = Arc::new(OnceLock::new());
@@ -291,22 +327,24 @@ impl Server {
             .cluster(id, control.clone(), &network)
             .lease(Arc::new(lease))
             .placement(LEASE.saturating_add(LEASE_DRIFT), incarnation);
-        let builder = register(builder);
-        let cluster_size = config.cluster_size();
-        if cluster_size > 1 && builder.single_node_only() {
-            // Nothing serves yet; stop Raft so that its log closes before the error returns.
-            let _stopped = control.raft().shutdown().await;
-            return Err(ServerError::SingleNodeStorage { cluster_size });
-        }
-
-        let (builder, groups) = with_groups(builder, id, config, &control, &network)?;
+        let (builder, groups) = checked(register(builder), id, config, &control, &network).await?;
 
         let node = builder.build();
         network.serve_control(Arc::clone(&control));
-        serve(&network, listener, cluster_listener, config, &*runtime);
-        let admin_address = admin.map(|admin| serve_admin(admin, &control, &node, &runtime));
-
-        let gateway_address = serve_gateway(&node, gateway, gateway_security, &*runtime)?;
+        let serving = Serving::new(());
+        serve(
+            &network,
+            (listener, cluster_listener),
+            config,
+            &*runtime,
+            &serving,
+        );
+        let admin_address =
+            admin.map(|admin| serve_admin(admin, (&control, &node), &runtime, &serving));
+        let gateway_address = gateway.map(|(address, gateway)| {
+            serve_gateway(&node, gateway, gateway_security, &*runtime, &serving);
+            address
+        });
         let server = Self {
             id,
             control,
@@ -316,17 +354,15 @@ impl Server {
             config: config.clone(),
             admin: admin_address,
             gateway: gateway_address,
+            serving,
             incarnation,
             groups,
         };
-        server.join(config).await?;
+        if let Err(error) = server.join(config).await {
+            server.abort().await;
+            return Err(error);
+        }
         server.run_background();
-        tracing::info!(
-            node = id.0,
-            address = config.membership_address(),
-            multiaddr = multiaddr::node(config.membership_address()).unwrap_or_default(),
-            "the node joined"
-        );
 
         Ok(server)
     }
@@ -347,7 +383,7 @@ impl Server {
     /// one (issue #125).
     #[must_use]
     pub fn gateway_address(&self) -> Option<std::net::SocketAddr> {
-        self.gateway.as_ref().map(|(address, _)| *address)
+        self.gateway
     }
 
     /// Where this node serves grain calls.
@@ -431,6 +467,32 @@ impl Server {
         Ok(left)
     }
 
+    /// Undo a start that failed after Raft opened: stop serving and wait until the
+    /// listeners closed, then stop the replica groups and Raft, so that a new start in this
+    /// process can take the ports and the data directory.
+    async fn abort(self) {
+        self.serving.send_replace(());
+        self.serving.closed().await;
+        if let Some(groups) = &self.groups {
+            groups.shutdown().await;
+        }
+        let _stopped = self.control.raft().shutdown().await;
+        // The control node holds the Raft log's database open; tasks that end as the node
+        // drops hold it for a moment longer.
+        let (control, runtime) = (Arc::downgrade(&self.control), Arc::clone(&self.runtime));
+        drop(self);
+        let mut waited = Duration::ZERO;
+        while control.strong_count() > 0 {
+            if waited >= RELEASE_LIMIT {
+                tracing::warn!("the failed start still holds its Raft log");
+                return;
+            }
+
+            runtime.sleep(APPLY_POLL).await;
+            waited = waited.saturating_add(APPLY_POLL);
+        }
+    }
+
     /// Become a member: join through the seeds, or found the cluster on the bootstrap node.
     async fn join(&self, config: &ServerConfig) -> Result<(), ServerError> {
         let startup = Startup {
@@ -467,6 +529,13 @@ impl Server {
             self.runtime.sleep(APPLY_POLL).await;
             waited = waited.saturating_add(APPLY_POLL);
         }
+
+        tracing::info!(
+            node = self.id.0,
+            address = config.membership_address(),
+            multiaddr = multiaddr::node(config.membership_address()).unwrap_or_default(),
+            "the node joined"
+        );
 
         Ok(())
     }
@@ -526,77 +595,103 @@ async fn bind_listeners(
     Ok((listener, cluster_listener, cluster_port))
 }
 
-/// Serve `network` on tasks of `runtime`, for as long as the process runs: both kinds of
+/// Bind the gateway's listener, if `config` names one, with the address it got.
+///
+/// # Errors
+///
+/// When the listener does not bind or has no address.
+async fn bind_gateway(
+    config: &ServerConfig,
+) -> io::Result<Option<(std::net::SocketAddr, raftor_rt::net::TcpListener)>> {
+    let Some(address) = &config.gateway_listen else {
+        return Ok(None);
+    };
+
+    let listener = raftor_rt::net::TcpListener::bind(address).await?;
+    Ok(Some((listener.local_addr()?, listener)))
+}
+
+/// Run `task` on `runtime` until it ends or `serving` sends or drops, which drops `task`
+/// and the listener it serves. `serving` reports itself closed only once every such task
+/// ended.
+fn spawn_serving(
+    runtime: &dyn raftor_rt::Runtime,
+    serving: &Serving,
+    task: impl Future<Output = ()> + Send + 'static,
+) {
+    let mut stopped = serving.subscribe();
+    runtime.spawn(Box::pin(async move {
+        tokio::select! {
+            () = task => {}
+            _ = stopped.changed() => {}
+        }
+    }));
+}
+
+/// Serve `network` on tasks of `runtime` until `serving` stops them: both kinds of
 /// traffic on `listener`, or grain calls there and cluster traffic on `cluster_listener`.
 fn serve(
     network: &TcpNetwork,
-    listener: Listener,
-    cluster_listener: Option<Listener>,
+    (listener, cluster_listener): (Listener, Option<Listener>),
     config: &ServerConfig,
     runtime: &dyn raftor_rt::Runtime,
+    serving: &Serving,
 ) {
     let Some(cluster_listener) = cluster_listener else {
         let network = network.clone();
-        runtime.spawn(Box::pin(async move { network.serve(listener).await }));
+        spawn_serving(
+            runtime,
+            serving,
+            async move { network.serve(listener).await },
+        );
         return;
     };
 
     network.advertise_grain(config.advertise.clone());
     let grains = network.clone();
-    runtime.spawn(Box::pin(async move {
+    spawn_serving(runtime, serving, async move {
         grains.serve_only(listener, TrafficKind::Grain).await;
-    }));
+    });
     let cluster = network.clone();
-    runtime.spawn(Box::pin(async move {
+    spawn_serving(runtime, serving, async move {
         cluster
             .serve_only(cluster_listener, TrafficKind::Cluster)
             .await;
-    }));
+    });
 }
 
-/// Serve the admin endpoint on `admin`, over `control`'s view and `node`'s activations;
-/// where it listens.
+/// Serve the admin endpoint on `admin`, over `control`'s view and `node`'s activations,
+/// until `serving` stops it; where it listens.
 fn serve_admin(
     (admin, address): (raftor_rt::net::TcpListener, std::net::SocketAddr),
-    control: &Arc<Control>,
-    node: &Node,
+    (control, node): (&Arc<Control>, &Node),
     runtime: &RuntimeRef,
+    serving: &Serving,
 ) -> std::net::SocketAddr {
     let view: Arc<dyn ControlView> = control.clone();
     let serve = admin::serve(admin, view, node.downgrade(), Arc::clone(runtime));
-    runtime.spawn(Box::pin(serve));
+    spawn_serving(&**runtime, serving, serve);
 
     address
 }
 
-/// Serve `node`'s gateway on `listener`, protected by `security`, on a task of `runtime`;
-/// where it listens, and what stops it, with its client connections, when dropped. `None`
-/// without a listener.
-///
-/// # Errors
-///
-/// [`ServerError::Io`] when the listener's address cannot be read.
+/// Serve `node`'s gateway on `listener`, protected by `security`, on a task of `runtime`,
+/// until `serving` stops it with its client connections. Nothing without `security`.
 fn serve_gateway(
     node: &Node,
-    listener: Option<raftor_rt::net::TcpListener>,
+    listener: raftor_rt::net::TcpListener,
     security: Option<security::GatewaySecurity>,
     runtime: &dyn raftor_rt::Runtime,
-) -> Result<Option<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)>, ServerError> {
-    let (Some(listener), Some(security)) = (listener, security) else {
-        return Ok(None);
+    serving: &Serving,
+) {
+    let Some(security) = security else {
+        return;
     };
 
-    let address = listener.local_addr()?;
-    let (stop, stopped) = tokio::sync::oneshot::channel();
     let node = node.clone();
-    runtime.spawn(Box::pin(async move {
-        tokio::select! {
-            () = node.serve_gateway(listener, security) => {}
-            _ = stopped => {}
-        }
-    }));
-
-    Ok(Some((address, stop)))
+    spawn_serving(runtime, serving, async move {
+        node.serve_gateway(listener, security).await;
+    });
 }
 
 /// The security that `config` names, checked to serve every address it gives, and its

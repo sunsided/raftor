@@ -850,6 +850,38 @@ async fn a_quic_address_needs_tls() {
     );
 }
 
+/// A start that fails after Raft opened and the node serves, here at a bootstrap that the
+/// control plane refuses for its even voter count, frees its port and its data directory:
+/// a second start in the same process takes both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_start_frees_its_port_and_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let config = |voters: &str| {
+        let vars = std::collections::HashMap::from([
+            ("RAFTOR_DATA_DIR", dir.path().display().to_string()),
+            ("RAFTOR_LISTEN", format!("127.0.0.1:{port}")),
+            ("RAFTOR_SECURITY", "mesh".to_owned()),
+            ("RAFTOR_BOOTSTRAP_VOTERS", voters.to_owned()),
+        ]);
+        raftor::ServerConfig::from_vars(|name| vars.get(name).cloned()).unwrap()
+    };
+
+    let failed = raftor::Server::start(&config("2"), NodeBuilder::grain::<Account>).await;
+    let error = failed.err().expect("an even voter count is refused");
+    assert!(matches!(error, raftor::ServerError::Raft(_)), "{error}");
+
+    let config = config("1");
+    let again = raftor::Server::start(&config, NodeBuilder::grain::<Account>);
+    let server = tokio::time::timeout(Duration::from_secs(30), again)
+        .await
+        .expect("the second start finished")
+        .unwrap_or_else(|error| panic!("the second start failed: {error}"));
+    assert_eq!(server.address(), format!("127.0.0.1:{port}"));
+}
+
 /// Grain calls over TCP and over QUIC, side by side, for a run under packet loss (issue
 /// #103): many callers at once, each call's latency, reported as p50, p99 and the
 /// slowest. Ignored, so CI does not run it; `task bench:quic-loss` runs it in a container

@@ -46,6 +46,9 @@ pub struct Node {
     host: Arc<Host>,
     /// How the node routes calls to other nodes; `None` for a node without a cluster.
     routes: Option<gateway::Routes>,
+    /// Ends the task that follows the routes, once every clone of the node is dropped, so
+    /// that the task lets go of the control view; `None` for a node without a cluster.
+    _following: Option<Arc<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Node {
@@ -446,6 +449,7 @@ impl NodeBuilder {
     #[must_use]
     pub fn build(self) -> Node {
         self.check();
+        let single_node = self.single_node_only();
 
         let runtime = self
             .runtime
@@ -493,22 +497,52 @@ impl NodeBuilder {
             .into_iter()
             .fold(builder, |builder, register| register(builder))
             .build();
-        if let (Some(cluster), Some((inbound, loopback, router))) = (&self.cluster, inbound) {
-            loopback.attach(&host, inbound.clone());
-            cluster
-                .network
-                .attach(cluster.id, &host, inbound, Arc::clone(&cluster.view));
-            let follow = follow_routes(
-                Arc::downgrade(&host),
-                Arc::clone(&cluster.view),
-                router,
-                cluster.id,
-            );
-            runtime.spawn(Box::pin(follow));
-        }
+        let following = match (&self.cluster, inbound) {
+            (Some(cluster), Some(wired)) => {
+                Some(attach(cluster, &host, wired, single_node, &*runtime))
+            }
+            _ => None,
+        };
 
-        Node { host, routes }
+        Node {
+            host,
+            routes,
+            _following: following,
+        }
     }
+}
+
+/// Serve calls arriving for `cluster` on `host`, through the routing that
+/// [`wire_cluster`] made, and follow the routes as the control state changes, on a task of
+/// `runtime`, until the returned sender drops. With `single_node`, the node's storage keeps
+/// state on it only, and its network refuses other nodes' joins (ADR 0007).
+fn attach(
+    cluster: &Cluster,
+    host: &Arc<Host>,
+    (inbound, loopback, router): (Inbound, Arc<Loopback>, Router),
+    single_node: bool,
+    runtime: &dyn raftor_rt::Runtime,
+) -> Arc<tokio::sync::oneshot::Sender<()>> {
+    loopback.attach(host, inbound.clone());
+    let view = Arc::clone(&cluster.view);
+    cluster
+        .network
+        .attach(cluster.id, host, inbound, view, single_node);
+    let follow = follow_routes(
+        Arc::downgrade(host),
+        Arc::clone(&cluster.view),
+        router,
+        cluster.id,
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    runtime.spawn(Box::pin(async move {
+        tokio::select! {
+            () = follow => {}
+            _ = stopped => {}
+        }
+    }));
+
+    Arc::new(stop)
 }
 
 /// The routing of node `cluster` by `placements`: what admits calls from other nodes,
