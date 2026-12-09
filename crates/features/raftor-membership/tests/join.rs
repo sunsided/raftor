@@ -60,11 +60,13 @@ mod join {
         }
     }
 
-    /// Peer `fresh` has no cluster; peer `live` answers from its script, and admits every
-    /// node.
+    /// Peer `fresh` has no cluster; peer `live` answers from its script, and admits or
+    /// refuses each `Join` from its own.
     struct Peers {
         /// The answers of `live` to `ClusterId`.
         live: Scripted<Result<Option<Uuid>, &'static str>>,
+        /// Whether `live` admits each `Join`.
+        admits: Scripted<bool>,
     }
 
     impl PeerClient for Peers {
@@ -83,7 +85,14 @@ mod join {
             _addr: &'a str,
             _ephemeral: bool,
         ) -> BoxFuture<'a, io::Result<Admission>> {
-            Box::pin(async { Ok(Admission::Admitted) })
+            let admitted = self.admits.next();
+            Box::pin(async move {
+                if admitted {
+                    Ok(Admission::Admitted)
+                } else {
+                    Err(io::Error::other("electing a leader"))
+                }
+            })
         }
 
         fn drain<'a>(
@@ -218,6 +227,7 @@ mod join {
         let discovery = FlakyDiscovery(Scripted::new([None, Some(vec!["live".to_owned()])]));
         let peers = Peers {
             live: Scripted::new([Ok(Some(LIVE))]),
+            admits: Scripted::new([true]),
         };
 
         assert!(
@@ -233,6 +243,7 @@ mod join {
         let discovery = FlakyDiscovery(Scripted::new([Some(peers)]));
         let peers = Peers {
             live: Scripted::new([Err("TLS failed"), Err("TLS failed"), Ok(Some(LIVE))]),
+            admits: Scripted::new([true]),
         };
 
         assert!(
@@ -248,8 +259,27 @@ mod join {
         let discovery = FlakyDiscovery(Scripted::new([Some(peers)]));
         let peers = Peers {
             live: Scripted::new([Ok(None)]),
+            admits: Scripted::new([true]),
         };
 
         assert!(bootstrap(&discovery, &peers).await, "founded no cluster");
+    }
+
+    /// A peer that reports a cluster but refuses the join for a while still means a live
+    /// cluster: no round founds, even with a clusterless peer beside it, and the node joins
+    /// once it is admitted.
+    #[tokio::test]
+    async fn a_refused_join_founds_no_cluster() {
+        let peers = vec!["live".to_owned(), "fresh".to_owned()];
+        let discovery = FlakyDiscovery(Scripted::new([Some(peers)]));
+        let peers = Peers {
+            live: Scripted::new([Ok(Some(LIVE))]),
+            admits: Scripted::new([false, false, true]),
+        };
+
+        assert!(
+            !bootstrap(&discovery, &peers).await,
+            "founded a second cluster"
+        );
     }
 }
