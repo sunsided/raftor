@@ -367,9 +367,7 @@ mod gateway {
         name: &'static str,
     ) -> Vec<SpanData> {
         let exporter = spans();
-        let client = raftor::Client::builder(vec![gateway], security)
-            .grain::<Account>()
-            .build();
+        let client = raftor::Client::builder(vec![gateway], security).build();
         let account: AccountRef = client.get(name);
         let calling = tracing::info_span!("client", name);
         let deposited = async { account.deposit(1).await }.instrument(calling).await;

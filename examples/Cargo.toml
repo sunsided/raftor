@@ -22,16 +22,13 @@ path = "account/main.rs"
 name = "lobby-server"
 path = "lobby-server/main.rs"
 
-# Plays the lobby through the server's gateway.
-[[bin]]
-name = "lobby-client"
-path = "lobby-client/main.rs"
-
 [[test]]
 name = "lobby"
 path = "lobby/test.rs"
 
 [dependencies]
+lobby-api.workspace = true
+lobbyism.workspace = true
 raftor.workspace = true
 raftor-telemetry.workspace = true
 lobbyism-server.workspace = true

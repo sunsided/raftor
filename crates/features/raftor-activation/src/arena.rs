@@ -40,6 +40,7 @@ use crate::Config;
 use crate::Grain;
 use crate::GrainKind;
 use crate::Host;
+use crate::Reference as _;
 use crate::activation;
 use crate::context::Staged;
 use crate::host::CallControl;
@@ -512,7 +513,7 @@ impl<G: Grain> Arena<G> {
         for entry in inner.entries.values_mut() {
             for envelope in entry.queue.drain(..) {
                 if let Envelope::Call { request, .. } = envelope {
-                    G::fail(request, CallError::Unavailable);
+                    G::Ref::fail(request, CallError::Unavailable);
                 }
             }
         }
@@ -742,7 +743,7 @@ impl<G: Grain> Arena<G> {
         let queued = entry.into_iter().flat_map(|entry| entry.queue);
         for envelope in held.into_iter().chain(queued) {
             if let Envelope::Call { request, .. } = envelope {
-                G::fail(request, CallError::Unavailable);
+                G::Ref::fail(request, CallError::Unavailable);
             }
         }
     }

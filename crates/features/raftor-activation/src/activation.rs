@@ -32,6 +32,7 @@ use tracing::Instrument;
 
 use crate::ExclusiveContext;
 use crate::Grain;
+use crate::Reference as _;
 use crate::SharedContext;
 use crate::arena::Arena;
 use crate::arena::Body;
@@ -516,7 +517,7 @@ fn turn_span<G: Grain>(arena: &Arena<G>, id: &GrainId, envelope: &Envelope<G>) -
                 "turn",
                 grain = %id,
                 grain_type = id.type_id.0,
-                method = G::method_id(request).0,
+                method = G::Ref::method_id(request).0,
                 kind = ?G::kind(request),
                 queue_ms = wait.as_secs_f64() * 1_000.0,
             );

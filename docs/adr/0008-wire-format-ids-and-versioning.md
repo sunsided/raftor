@@ -172,3 +172,14 @@ application error from an infrastructure error.
   command or the RPC; format 6 snapshots still install, with an empty map appended. A
   node whose leader is on an older build retries its statement in the background, which
   stalls none of its work.
+- 2026-12-09: The interface trait arrives, to keep callers from linking an
+  implementation, not for more than one implementation (issue #211). It is
+  `#[raftor::interface(id = …, version = …, grain = …)]` on a trait whose methods take
+  `&self` and carry `#[method(id = …)]`; it generates the request enum and the
+  `<Trait>Ref` proxy, and the trait itself is consumed. The grain implements it with
+  `#[raftor::grain(implements = path::Trait)]` and bare `#[method]`s bound by name; the
+  interface owns the ids, the version and `local`, and the grain checks a `type_id` it
+  states against the interface's `grain` at compile time. A grain that declares its own
+  interface on its `impl` block, as before, generates the same two types. Request
+  variants are tuple variants, so the implementation binds arguments by position. Still
+  one grain type per interface.

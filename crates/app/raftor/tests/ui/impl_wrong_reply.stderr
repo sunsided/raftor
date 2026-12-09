@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/impl_wrong_reply.rs:14:1
+   |
+14 | #[raftor::grain(implements = Counter)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | |
+   | expected `u64`, found `String`
+   | arguments to this function are incorrect
+   |
+note: function defined here
+  --> $WORKSPACE/crates/features/raftor-activation/src/grain.rs
+   |
+   | pub fn reply_ok<T, E>(replier: Replier<T, E>, value: T) -> Reply
+   |        ^^^^^^^^
+   = note: this error originates in the attribute macro `raftor::grain` (in Nightly builds, run with -Z macro-backtrace for more info)

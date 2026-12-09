@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: a grain behind a `local` interface cannot be `prefer_local` or `least_loaded`: placing it elsewhere needs its calls encoded
+  --> tests/ui/impl_local_placed.rs:13:1
+   |
+13 | #[raftor::grain(implements = Counter, prefer_local)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

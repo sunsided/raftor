@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "examples",
+    "examples/lobby-api",
+    "examples/lobby-client",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -10,6 +12,8 @@ members = [
 ]
 default-members = [
     "examples",
+    "examples/lobby-api",
+    "examples/lobby-client",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -31,6 +35,7 @@ opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 fjall = "3.1.13"
+lobbyism = { version = "0.1.2", default-features = false }
 lobbyism-server = { version = "0.1.2", default-features = false }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
@@ -55,6 +60,7 @@ uuid = { version = "1.29.3", default-features = false }
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
 raftor = { path = "crates/app/raftor" }
+lobby-api = { path = "examples/lobby-api" }
 raftor-activation = { path = "crates/features/raftor-activation" }
 raftor-balancing = { path = "crates/features/raftor-balancing" }
 raftor-codec = { path = "crates/platform/raftor-codec" }

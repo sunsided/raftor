@@ -24,7 +24,7 @@
 //! - **Keys:** any caller that knows a session's key can push to it or poll it, so use a
 //!   key no one can guess, such as a random one the client draws.
 //!
-//! Every node of a cluster, and every client, registers it with `.grain::<Session>()`.
+//! Every node of a cluster registers it with `.grain::<Session>()`; clients only call it.
 //! It takes the grain type id and interface id `0xFFFF_FF00` ([`SESSION_TYPE_ID`]); an
 //! application grain type must not use them, or registering both panics.
 

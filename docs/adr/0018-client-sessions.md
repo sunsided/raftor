@@ -54,3 +54,8 @@ messages instead, and gives up the expiry signal.
   (`CLIENT_IN_FLIGHT`).
 - Not done: sending one encoded message to many sessions at once, and a client helper
   that loops polls. Both can come once a workload needs them.
+
+## Amendments
+
+- 2026-12-09: Clients no longer register `Session`, or any grain type: a client's
+  references go to its gateways without one (issue #211). Nodes still register it.

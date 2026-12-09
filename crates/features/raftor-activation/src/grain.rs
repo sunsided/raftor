@@ -7,14 +7,12 @@ use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
 use raftor_domain::GrainTypeId;
 use raftor_domain::InterfaceId;
-use raftor_domain::MethodId;
 use raftor_domain::TurnKind;
 use raftor_domain::remote::Placement;
 
 use crate::ExclusiveContext;
-use crate::GrainRef;
+use crate::Reference;
 use crate::SharedContext;
-use crate::wire;
 
 /// A grain type. Implemented by `#[raftor::grain]` on the grain's `impl` block.
 ///
@@ -53,12 +51,11 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
     type State: Message + Send + Sync + 'static;
     /// One variant per method: its arguments and the caller's reply channel.
     type Request: Send + 'static;
+    /// The proxy type callers reach the grain through, `…Ref`. Its ids are the type's.
+    type Ref: Reference<Request = Self::Request>;
 
     /// Whether `request` runs as an exclusive or a shared turn.
     fn kind(request: &Self::Request) -> TurnKind;
-
-    /// The stable method id of `request`, for tracing.
-    fn method_id(request: &Self::Request) -> MethodId;
 
     /// Run an exclusive turn for `request`. Its reply is held until the turn's commit.
     fn exclusive<'a, 'b: 'a>(
@@ -122,38 +119,22 @@ pub trait Grain: Default + Send + Sync + Sized + 'static {
         let _ = (ctx, name, missed);
         Box::pin(async {})
     }
-
-    /// Answer `request` with `error` without running it, as when the node stops serving.
-    /// By default the request is dropped, which its caller sees as
-    /// [`CallError::Poisoned`]; generated grains answer with `error` itself.
-    fn fail(request: Self::Request, error: CallError) {
-        let _ = (request, error);
-    }
-
-    /// Encode `request` for a call on another node; `None` for a grain declared
-    /// `#[grain(local)]`, whose calls never leave the node.
-    fn encode_call(request: Self::Request) -> Option<wire::EncodedCall> {
-        let _ = request;
-        None
-    }
-
-    /// Run the call of `method` with encoded `args`, sent by another node, on `target`, and
-    /// encode its reply. A `local` grain answers [`CallError::Unavailable`].
-    fn call_encoded(
-        target: GrainRef<Self>,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>> {
-        let _ = (target, method, args);
-        Box::pin(std::future::ready(wire::encode_failure(
-            CallError::Unavailable,
-        )))
-    }
 }
 
 /// The channel a caller waits on for the result of a method returning `T` or failing with
 /// `E`.
 pub type Replier<T, E> = tokio::sync::oneshot::Sender<Result<T, CallError<E>>>;
+
+/// Hold `value`, the result of a method that cannot fail, for `replier` until the output
+/// gate opens. Generated dispatch calls it, so that a method returning another type than
+/// its interface's is refused at this call.
+pub fn reply_ok<T, E>(replier: Replier<T, E>, value: T) -> Reply
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    reply(replier, Ok(value))
+}
 
 /// Hold `result` for `replier` until the output gate opens.
 pub fn reply<T, E>(replier: Replier<T, E>, result: Result<T, CallError<E>>) -> Reply

@@ -1,5 +1,6 @@
-//! `#[method(id = n)]`, `#[method(id = n, one_way)]`, `#[timer]` and `#[activate]` functions
-//! inside a grain's `impl`.
+//! `#[method(id = n)]` and `#[method(id = n, one_way)]` functions in a grain's `impl` or an
+//! interface trait, bare `#[method]` in an implementation of an interface, and the
+//! `#[timer]`, `#[activate]` and other hooks of a grain.
 
 use proc_macro2::TokenStream;
 use quote::format_ident;
@@ -23,13 +24,24 @@ pub(crate) enum Delivery {
     OneWay,
 }
 
+/// Where a `#[method]` is declared, which decides what it must say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// In a `#[grain]` impl block that declares its interface: `id = n`, maybe `one_way`.
+    Grain,
+    /// In an `#[interface]` trait: `id = n`, maybe `one_way`; `&self` and no context.
+    Interface,
+    /// In a `#[grain(implements = …)]` impl block: bare, since the interface has the id.
+    Implementation,
+}
+
 /// One grain method.
 pub(crate) struct Method {
     /// The function name, also the proxy method's name.
     pub(crate) name: syn::Ident,
     /// The request variant: the name in `UpperCamelCase`.
     pub(crate) variant: syn::Ident,
-    /// The stable method id.
+    /// The stable method id; 0 in an implementation, which takes it from the interface.
     pub(crate) id: u16,
     /// `&mut self` (exclusive turn) rather than `&self` (shared turn).
     pub(crate) exclusive: bool,
@@ -47,45 +59,57 @@ pub(crate) struct Method {
     pub(crate) delivery: Delivery,
     /// Whether the method is `async fn` (its result must be awaited).
     is_async: bool,
+    /// The doc attributes of the proxy method that calls it.
+    pub(crate) docs: Vec<syn::Attribute>,
 }
 
 impl Method {
-    /// Parse `function` if it carries `#[method(id = n)]`, removing the attribute.
-    pub(crate) fn take(function: &mut ImplItemFn) -> syn::Result<Option<Self>> {
-        let Some(position) = function
-            .attrs
-            .iter()
-            .position(|a| a.path().is_ident("method"))
-        else {
+    /// Parse `function`, in a grain's or an implementation's `impl`, if it carries
+    /// `#[method]`, removing the attribute.
+    pub(crate) fn take(function: &mut ImplItemFn, source: Source) -> syn::Result<Option<Self>> {
+        let Some(attr) = take_attr(&mut function.attrs) else {
             return Ok(None);
         };
-        let attr = function.attrs.remove(position);
         allow_unused_self(function);
         function.attrs.push(syn::parse_quote!(
             #[allow(clippy::needless_pass_by_value, reason = "calls move arguments into the turn")]
         ));
-        if matches!(attr.meta, syn::Meta::Path(_)) {
-            return Err(syn::Error::new(attr.span(), "#[method] needs `id = n`"));
+
+        Self::parse(&attr, &function.sig, source).map(Some)
+    }
+
+    /// Parse `function`, in an interface trait, if it carries `#[method(id = n)]`.
+    pub(crate) fn take_trait(function: &mut syn::TraitItemFn) -> syn::Result<Option<Self>> {
+        let Some(attr) = take_attr(&mut function.attrs) else {
+            return Ok(None);
+        };
+        if let Some(body) = &function.default {
+            return Err(syn::Error::new(
+                body.span(),
+                "an interface method has no body: the grain implements it",
+            ));
         }
 
-        let (mut id, mut one_way) = (None, false);
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("one_way") {
-                one_way = true;
-                return Ok(());
-            }
-            if !meta.path.is_ident("id") {
-                return Err(meta.error("expected `id = n` or `one_way`"));
-            }
-            let lit: LitInt = meta.value()?.parse()?;
-            id = Some(lit.base10_parse()?);
-            Ok(())
-        })?;
-        let id = id.ok_or_else(|| syn::Error::new(attr.span(), "#[method] needs `id = n`"))?;
+        let mut method = Self::parse(&attr, &function.sig, Source::Interface)?;
+        method.docs = (function.attrs.iter())
+            .filter(|a| a.path().is_ident("doc"))
+            .cloned()
+            .collect();
 
-        let sig = &function.sig;
+        Ok(Some(method))
+    }
+
+    /// Parse `attr`, a `#[method]` attribute, and `sig`, declared in `source`.
+    fn parse(attr: &syn::Attribute, sig: &syn::Signature, source: Source) -> syn::Result<Self> {
+        let (id, one_way) = method_args(attr, source)?;
         let exclusive = receiver(sig)?;
-        let (arg_names, arg_types) = arguments(sig)?;
+        if source == Source::Interface && exclusive {
+            return Err(syn::Error::new(
+                sig.span(),
+                "interface methods take `&self`: the implementation picks the turn kind",
+            ));
+        }
+        let (arg_names, arg_types) = arguments(sig, source)?;
         let (ok, err, fallible) = outcome(&sig.output);
         if one_way && !matches!(sig.output, ReturnType::Default) {
             return Err(syn::Error::new(
@@ -94,7 +118,7 @@ impl Method {
             ));
         }
 
-        Ok(Some(Self {
+        Ok(Self {
             name: sig.ident.clone(),
             variant: format_ident!("{}", camel_case(&sig.ident.to_string())),
             id,
@@ -110,7 +134,8 @@ impl Method {
                 Delivery::Reply
             },
             is_async: sig.asyncness.is_some(),
-        }))
+            docs: Vec::new(),
+        })
     }
 
     /// `TurnKind::Exclusive` or `TurnKind::Shared`.
@@ -123,17 +148,20 @@ impl Method {
     }
 
     /// The `match` arm that runs this method for its request variant and holds the reply.
-    pub(crate) fn dispatch_arm(&self, request: &syn::Ident) -> TokenStream {
+    pub(crate) fn dispatch_arm(&self, request: &syn::Path) -> TokenStream {
         let (name, variant, names) = (&self.name, &self.variant, &self.arg_names);
         let ctx = if self.exclusive {
             quote!(ctx)
         } else {
             quote!(&ctx)
         };
-        let result = if self.fallible {
-            quote!(out.map_err(::raftor::__private::CallError::Application))
+        let held = if self.fallible {
+            quote!(::raftor::__private::reply(
+                __reply,
+                out.map_err(::raftor::__private::CallError::Application),
+            ))
         } else {
-            quote!(::core::result::Result::Ok(out))
+            quote!(::raftor::__private::reply_ok(__reply, out))
         };
 
         let call = awaited(
@@ -142,9 +170,9 @@ impl Method {
         );
 
         quote! {
-            #request::#variant { #( #names, )* __reply } => ::std::boxed::Box::pin(async move {
+            #request::#variant( #( #names, )* __reply ) => ::std::boxed::Box::pin(async move {
                 let out = #call;
-                ::raftor::__private::reply(__reply, #result)
+                #held
             }),
         }
     }
@@ -288,9 +316,53 @@ fn receiver(sig: &syn::Signature) -> syn::Result<bool> {
     }
 }
 
-/// The arguments after `self` and the context: names and owned types.
-fn arguments(sig: &syn::Signature) -> syn::Result<(Vec<syn::Ident>, Vec<Type>)> {
-    if sig.inputs.len() < 2 {
+/// Take the `#[method]` attribute out of `attrs`, if there is one.
+fn take_attr(attrs: &mut Vec<syn::Attribute>) -> Option<syn::Attribute> {
+    let position = attrs.iter().position(|a| a.path().is_ident("method"))?;
+
+    Some(attrs.remove(position))
+}
+
+/// The id and `one_way` flag `attr` gives. An implementation's `#[method]` is bare: the
+/// interface gives both.
+fn method_args(attr: &syn::Attribute, source: Source) -> syn::Result<(u16, bool)> {
+    let bare = matches!(attr.meta, syn::Meta::Path(_));
+    if source == Source::Implementation {
+        if !bare {
+            return Err(syn::Error::new(
+                attr.span(),
+                "an implementation's #[method] is bare: its id and `one_way` come from the \
+                 interface",
+            ));
+        }
+        return Ok((0, false));
+    }
+    if bare {
+        return Err(syn::Error::new(attr.span(), "#[method] needs `id = n`"));
+    }
+
+    let (mut id, mut one_way) = (None, false);
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("one_way") {
+            one_way = true;
+            return Ok(());
+        }
+        if !meta.path.is_ident("id") {
+            return Err(meta.error("expected `id = n` or `one_way`"));
+        }
+        let lit: LitInt = meta.value()?.parse()?;
+        id = Some(lit.base10_parse()?);
+        Ok(())
+    })?;
+    let id = id.ok_or_else(|| syn::Error::new(attr.span(), "#[method] needs `id = n`"))?;
+
+    Ok((id, one_way))
+}
+
+/// The arguments after `self` and, outside interfaces, the context: names and owned types.
+fn arguments(sig: &syn::Signature, source: Source) -> syn::Result<(Vec<syn::Ident>, Vec<Type>)> {
+    let skip = if source == Source::Interface { 1 } else { 2 };
+    if sig.inputs.len() < skip {
         return Err(syn::Error::new(
             sig.span(),
             "the second parameter is the turn's context",
@@ -299,7 +371,7 @@ fn arguments(sig: &syn::Signature) -> syn::Result<(Vec<syn::Ident>, Vec<Type>)> 
 
     let mut names = Vec::new();
     let mut types = Vec::new();
-    for input in sig.inputs.iter().skip(2) {
+    for input in sig.inputs.iter().skip(skip) {
         let FnArg::Typed(arg) = input else {
             unreachable!("receiver comes first")
         };

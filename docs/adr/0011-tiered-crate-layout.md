@@ -61,3 +61,7 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   outside the tiers like `tests/sim`. The `raftor` tests and benches still include the
   example grains by path, since depending on the examples package would build `raftor`
   twice.
+- 2026-12-09: The lobby example splits into `examples/lobby-api`, the interface that
+  servers, clients and other grains share, and `examples/lobby-client`, its own package,
+  so the client links neither the grain nor `lobbyism-server` (issue #211). Both stay
+  outside the tiers, as `examples` does.

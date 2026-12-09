@@ -12,6 +12,7 @@ mod gate;
 #[cfg(test)]
 mod gateway;
 mod idle;
+mod interface;
 mod lease;
 mod migration;
 mod one_way;

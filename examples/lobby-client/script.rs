@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use lobbyism_server::proto::ClientMsg;
-use lobbyism_server::proto::MatchInfo;
-use lobbyism_server::proto::PlayerId;
-use lobbyism_server::proto::ServerMsg;
+use lobbyism::proto::ClientMsg;
+use lobbyism::proto::MatchInfo;
+use lobbyism::proto::PlayerId;
+use lobbyism::proto::ServerMsg;
 
-use super::grain::LobbiesRef;
+use lobby_api::LobbiesRef;
 
 /// The key of the one `Lobbies` grain: lobby ids are only unique within one state machine.
 pub const KEY: &str = "lobbies";

@@ -39,6 +39,7 @@ pub use crate::grain::Grain;
 pub use crate::grain::Replier;
 pub use crate::grain::Reply;
 pub use crate::grain::reply;
+pub use crate::grain::reply_ok;
 pub use crate::host::Config;
 pub use crate::host::GrainRef;
 pub use crate::host::Host;

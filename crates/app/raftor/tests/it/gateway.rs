@@ -138,14 +138,10 @@ async fn a_client_calls_through_a_gateway_and_moves_on() {
     let (_nodes, served) = gateways(&pki).await;
     let addresses: Vec<String> = served.iter().map(|(_, address)| address.clone()).collect();
     let security = ClientSecurity::load(&pki.client).unwrap();
-    let client = Client::builder(addresses.clone(), security.clone())
-        .grain::<Account>()
-        .build();
+    let client = Client::builder(addresses.clone(), security.clone()).build();
     let account: AccountRef = client.get(5);
     assert_eq!(account.deposit(3).await, Ok(3));
-    let only_first = Client::builder(addresses[..1].to_vec(), security)
-        .grain::<Account>()
-        .build();
+    let only_first = Client::builder(addresses[..1].to_vec(), security).build();
     let stranded: AccountRef = only_first.get(5);
     assert_eq!(stranded.balance().await, Ok(3));
 
@@ -212,10 +208,7 @@ async fn a_client_calls_an_unregistered_grain_type_encoded() {
 
 /// A client of the cluster's gateways, with the client's certificate.
 fn client(pki: &Pki, gateways: Vec<String>) -> Client {
-    Client::builder(gateways, ClientSecurity::load(&pki.client).unwrap())
-        .grain::<Account>()
-        .grain::<Courier>()
-        .build()
+    Client::builder(gateways, ClientSecurity::load(&pki.client).unwrap()).build()
 }
 
 /// A gateway that never answers, first in the list, is passed over: the call that waited
@@ -234,7 +227,6 @@ async fn a_hung_gateway_is_passed_over() {
         call_timeout: Duration::from_millis(500),
         ..Config::default()
     })
-    .grain::<Account>()
     .build();
 
     let account: AccountRef = client.get(5);
@@ -268,7 +260,6 @@ async fn a_silent_connection_is_dropped() {
             call_timeout: Duration::from_secs(1),
             ..Config::default()
         })
-        .grain::<Account>()
         .build();
     let account: AccountRef = client.get(5);
     assert_eq!(account.balance().await, Err(CallError::Timeout));
@@ -305,13 +296,13 @@ async fn a_gateway_answers_calls_within_its_timeout() {
     );
 }
 
-/// A local grain type cannot be registered on a client.
-#[test]
+/// A client hands out no reference to a local grain type, whose calls never leave their
+/// node.
+#[tokio::test]
 #[should_panic(expected = "is local")]
-fn a_client_refuses_local_grains() {
-    let _client = Client::builder(Vec::new(), ClientSecurity::Plain)
-        .grain::<crate::one_way::Inbox>()
-        .build();
+async fn a_client_refuses_local_grains() {
+    let client = Client::builder(Vec::new(), ClientSecurity::Plain).build();
+    let _inbox: crate::one_way::InboxRef = client.get(1);
 }
 
 /// A member's certificate opens no client connection, a client's opens no member
@@ -326,15 +317,13 @@ async fn clients_and_members_stay_apart() {
         vec![gateway.clone()],
         ClientSecurity::load(&pki.member).unwrap(),
     )
-    .grain::<Account>()
     .build();
     let account: AccountRef = impostor.get(5);
     assert_eq!(account.deposit(3).await, Err(CallError::Unavailable));
 
     let member = format!("{NAME}@{}", nodes[0].address);
-    let intruder = Client::builder(vec![member], ClientSecurity::load(&pki.client).unwrap())
-        .grain::<Account>()
-        .build();
+    let intruder =
+        Client::builder(vec![member], ClientSecurity::load(&pki.client).unwrap()).build();
     let account: AccountRef = intruder.get(5);
     assert_eq!(account.deposit(3).await, Err(CallError::Unavailable));
 
@@ -361,9 +350,7 @@ async fn a_server_serves_its_gateway() {
 
     // As a multiaddr (issue #196).
     let multiaddr = format!("/ip4/{}/tcp/{}", gateway.ip(), gateway.port());
-    let client = Client::builder(vec![multiaddr], ClientSecurity::Plain)
-        .grain::<Account>()
-        .build();
+    let client = Client::builder(vec![multiaddr], ClientSecurity::Plain).build();
     let account: AccountRef = client.get("alice");
     assert_eq!(account.deposit(5).await, Ok(5));
     assert_eq!(account.balance().await, Ok(5));
@@ -372,7 +359,6 @@ async fn a_server_serves_its_gateway() {
         vec![server.grain_address().to_owned()],
         ClientSecurity::Plain,
     )
-    .grain::<Account>()
     .build();
     let intruder: AccountRef = members.get("alice");
     assert_eq!(

@@ -1,0 +1,5 @@
+error: an implementation's #[method] is bare: its id and `one_way` come from the interface
+  --> tests/ui/impl_method_with_id.rs:16:5
+   |
+16 |     #[method(id = 1)]
+   |     ^

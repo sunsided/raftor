@@ -31,7 +31,8 @@ _Avoid_: Address, actor id
 
 **Grain Interface**:
 The set of methods that callers can call on a grain, with a stable numeric id and an
-Interface Version. In v1 each interface has exactly one Grain Type.
+Interface Version. In v1 each interface has exactly one Grain Type. Declared on the grain's
+`impl` block, or as an `#[interface]` trait that callers use without the implementation.
 _Avoid_: Contract, service
 
 **Interface Version**:

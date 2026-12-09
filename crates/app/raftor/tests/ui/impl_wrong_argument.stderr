@@ -1,0 +1,18 @@
+error[E0308]: mismatched types
+  --> tests/ui/impl_wrong_argument.rs:17:70
+   |
+14 | #[raftor::grain(implements = Counter)]
+   | -------------------------------------- arguments to this function are incorrect
+...
+17 |     fn add(&mut self, _ctx: &mut raftor::ExclusiveContext<'_, Self>, n: String) -> u64 {
+   |                                                                      ^ expected `String`, found `u64`
+   |
+note: method defined here
+  --> tests/ui/impl_wrong_argument.rs:17:8
+   |
+17 |     fn add(&mut self, _ctx: &mut raftor::ExclusiveContext<'_, Self>, n: String) -> u64 {
+   |        ^^^                                                           ---------
+help: try using a conversion method
+   |
+17 |     fn add(&mut self, _ctx: &mut raftor::ExclusiveContext<'_, Self>, n.to_string(): String) -> u64 {
+   |                                                                       ++++++++++++

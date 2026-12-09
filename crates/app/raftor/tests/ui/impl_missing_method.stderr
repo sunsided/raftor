@@ -1,0 +1,18 @@
+error[E0004]: non-exhaustive patterns: `CounterRequest::Sum(_)` not covered
+  --> tests/ui/impl_missing_method.rs:14:1
+   |
+14 | #[raftor::grain(implements = Counter)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ pattern `CounterRequest::Sum(_)` not covered
+   |
+note: `CounterRequest` defined here
+  --> tests/ui/impl_missing_method.rs:3:1
+   |
+ 3 | #[raftor::interface(id = 90, grain = 90)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not covered
+   = note: the matched value is of type `CounterRequest`
+   = note: this error originates in the attribute macro `raftor::grain` which comes from the expansion of the attribute macro `raftor::interface` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+   |
+14 ~ #[raftor::grain(implements = Counter)],
+15 + CounterRequest::Sum(_) => todo!()
+   |

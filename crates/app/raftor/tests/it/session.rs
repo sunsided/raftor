@@ -114,9 +114,7 @@ async fn a_client_receives_pushes_through_a_gateway() {
         .gateway_address()
         .expect("a gateway listens")
         .to_string();
-    let client = Client::builder(vec![gateway], ClientSecurity::Plain)
-        .grain::<Session>()
-        .build();
+    let client = Client::builder(vec![gateway], ClientSecurity::Plain).build();
 
     let session: SessionRef = client.get("alice");
     let opened = session.poll(0).await.unwrap();

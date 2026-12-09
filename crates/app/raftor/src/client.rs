@@ -1,8 +1,9 @@
 //! [`Client`]: calls grains from a process that is not a member, through gateways (issue
 //! #125).
 //!
-//! A client registers grain types as a node does and hands out the same generated
-//! references, but it never activates a grain: every call goes to a gateway. It keeps one
+//! A client hands out the same generated references as a node, without registering grain
+//! types or linking their implementations, but it never activates a grain: every call goes
+//! to a gateway. It keeps one
 //! connection to one gateway, and moves to the next only when it cannot reach the one it
 //! uses: a call once sent is never sent again, so it runs at most once. [`Client::call`]
 //! calls any grain type with encoded arguments, registered or not. A one-way message
@@ -13,7 +14,6 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use raftor_activation::Config;
-use raftor_activation::Grain;
 use raftor_activation::Host;
 use raftor_activation::HostBuilder;
 use raftor_activation::MemoryStorage;
@@ -42,7 +42,7 @@ use crate::gateway::SETUP_LIMIT;
 /// A process that calls grains through gateways, without being a member.
 #[derive(Clone)]
 pub struct Client {
-    /// The grain references' host, which never activates anything.
+    /// The grain references' host, which has no grain types and never activates anything.
     host: Arc<Host>,
 }
 
@@ -59,7 +59,6 @@ impl Client {
             security,
             runtime: None,
             config: Config::default(),
-            grains: Vec::new(),
         }
     }
 
@@ -67,9 +66,15 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// Panics if the grain type was not registered with [`ClientBuilder::grain`].
+    /// Panics for a `#[grain(local)]` type, whose calls never leave their node.
     #[must_use]
     pub fn get<R: Reference>(&self, key: impl Into<GrainKey>) -> R {
+        assert!(
+            !R::LOCAL,
+            "grain type {} is local: no client can call it",
+            R::GRAIN_TYPE.0
+        );
+
         self.host.get(key)
     }
 
@@ -115,8 +120,6 @@ pub struct ClientBuilder {
     runtime: Option<RuntimeRef>,
     /// The call timeout; the gateway shortens a longer one to its own.
     config: Config,
-    /// The grain types the client calls.
-    grains: Vec<Box<dyn FnOnce(HostBuilder) -> HostBuilder>>,
 }
 
 impl ClientBuilder {
@@ -134,22 +137,6 @@ impl ClientBuilder {
         self
     }
 
-    /// Call grains of type `G`.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a `#[grain(local)]` type, whose calls never leave their node.
-    #[must_use]
-    pub fn grain<G: Grain>(mut self) -> Self {
-        assert!(
-            !G::LOCAL,
-            "grain type {} is local: no client can call it",
-            G::TYPE_ID.0
-        );
-        self.grains.push(Box::new(HostBuilder::grain::<G>));
-        self
-    }
-
     /// Build the client. It connects to a gateway on its first call.
     #[must_use]
     pub fn build(self) -> Client {
@@ -163,13 +150,10 @@ impl ClientBuilder {
             next: tokio::sync::Mutex::new(0),
             connection: Mutex::new(None),
         }));
-        let builder = HostBuilder::new(runtime, Arc::new(MemoryStorage::new()))
+        // No grain types: every reference this host hands out goes to the gateways.
+        let host = HostBuilder::new(runtime, Arc::new(MemoryStorage::new()))
             .config(self.config)
-            .remote(Arc::new(gateways));
-        let host = self
-            .grains
-            .into_iter()
-            .fold(builder, |builder, register| register(builder))
+            .remote(Arc::new(gateways))
             .build();
 
         Client { host }

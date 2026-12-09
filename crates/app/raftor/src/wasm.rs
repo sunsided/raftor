@@ -34,6 +34,7 @@ use raftor_activation::ExclusiveContext;
 use raftor_activation::Grain;
 use raftor_activation::GrainKind;
 use raftor_activation::GrainRef;
+use raftor_activation::Reference;
 use raftor_activation::Replier;
 use raftor_activation::Reply;
 use raftor_activation::SharedContext;
@@ -318,6 +319,48 @@ impl WasmGrain {
     }
 }
 
+/// The reference type of WebAssembly grains. No caller holds one: callers send encoded
+/// calls (`Node::call`, `Client::call`), which run on the node they reach, so it never
+/// encodes a call; it only decodes the calls that arrive. Its ids are placeholders, as
+/// [`WasmGrain`]'s are.
+pub struct WasmRef;
+
+impl Reference for WasmRef {
+    const GRAIN_TYPE: GrainTypeId = WasmGrain::TYPE_ID;
+    const INTERFACE_ID: InterfaceId = WasmGrain::INTERFACE_ID;
+    const VERSION: u16 = WasmGrain::VERSION;
+
+    type Request = WasmCall;
+
+    fn from_ref(_inner: GrainRef<WasmRef>) -> Self {
+        Self
+    }
+
+    fn method_id(request: &WasmCall) -> MethodId {
+        request.method
+    }
+
+    fn fail(request: WasmCall, error: CallError) {
+        // The caller may have stopped waiting.
+        request.replier.send(Err(error.widen())).ok();
+    }
+
+    fn call_encoded(
+        target: GrainRef<WasmRef>,
+        method: MethodId,
+        args: &[u8],
+    ) -> BoxFuture<'static, Vec<u8>> {
+        let args = args.to_vec();
+        let call = target.invoke(move |replier| WasmCall {
+            method,
+            args,
+            replier,
+        });
+
+        Box::pin(async move { wire::encode_reply(&call.await) })
+    }
+}
+
 impl Grain for WasmGrain {
     const TYPE_ID: GrainTypeId = GrainTypeId(u32::MAX);
     const INTERFACE_ID: InterfaceId = InterfaceId(u32::MAX);
@@ -326,13 +369,10 @@ impl Grain for WasmGrain {
 
     type State = WasmState;
     type Request = WasmCall;
+    type Ref = WasmRef;
 
     fn kind(_request: &WasmCall) -> TurnKind {
         TurnKind::Exclusive
-    }
-
-    fn method_id(request: &WasmCall) -> MethodId {
-        request.method
     }
 
     fn exclusive<'a, 'b: 'a>(
@@ -377,35 +417,5 @@ impl Grain for WasmGrain {
             request.replier,
             Err(CallError::Unavailable),
         )))
-    }
-
-    fn fail(request: WasmCall, error: CallError) {
-        // The caller may have stopped waiting.
-        request.replier.send(Err(error.widen())).ok();
-    }
-
-    fn encode_call(request: WasmCall) -> Option<wire::EncodedCall> {
-        let WasmCall {
-            method,
-            args,
-            replier,
-        } = request;
-
-        Some(wire::EncodedCall::new(method, args, replier))
-    }
-
-    fn call_encoded(
-        target: GrainRef<Self>,
-        method: MethodId,
-        args: &[u8],
-    ) -> BoxFuture<'static, Vec<u8>> {
-        let args = args.to_vec();
-        let call = target.invoke(move |replier| WasmCall {
-            method,
-            args,
-            replier,
-        });
-
-        Box::pin(async move { wire::encode_reply(&call.await) })
     }
 }
