@@ -74,8 +74,9 @@ impl Node {
     /// Serve [`Client`](crate::Client)s that are not members on `listener`, protected by `security`, for
     /// as long as the listener accepts (issue #125): the node is their gateway, and routes
     /// their calls as it routes its own. See [`security::GatewaySecurity`] for who may
-    /// connect, and [`MAX_CLIENTS`](crate::MAX_CLIENTS), [`CLIENT_IN_FLIGHT`](crate::CLIENT_IN_FLIGHT) and [`SETUP_LIMIT`](crate::SETUP_LIMIT) for the
-    /// bounds. A node without a cluster serves none and returns at once.
+    /// connect, and [`MAX_CLIENTS`](crate::MAX_CLIENTS), [`CLIENTS_SETTING_UP`](crate::CLIENTS_SETTING_UP),
+    /// [`CLIENT_IN_FLIGHT`](crate::CLIENT_IN_FLIGHT), [`CLIENT_IDLE_LIMIT`](crate::CLIENT_IDLE_LIMIT) and
+    /// [`SETUP_LIMIT`](crate::SETUP_LIMIT) for the bounds. A node without a cluster serves none and returns at once.
     pub async fn serve_gateway(
         &self,
         listener: raftor_rt::net::TcpListener,

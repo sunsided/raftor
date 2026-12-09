@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use raftor_domain::BoxFuture;
 use raftor_domain::CallError;
@@ -253,6 +255,17 @@ impl<E: Exchange> Client<E> {
         }
     }
 
+    /// Whether the connection has ended, so that every call on it would fail with
+    /// [`CallError::Unavailable`]. A client on many streams ([`Client::per_call`]) never
+    /// says so.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        match &self.inner {
+            Inner::Pipelined(shared) => lock(&shared.pending).closed,
+            Inner::PerCall(_) => false,
+        }
+    }
+
     /// Send `call` and wait for its answer.
     ///
     /// # Errors
@@ -481,25 +494,28 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(
     runtime: &dyn Runtime,
 ) -> io::Result<()> {
     let serves: Serves<Members> = Arc::new(move |(request, trace)| handler(request, trace));
-    serve_exchange::<Members, S>(stream, serves, runtime, MAX_IN_FLIGHT).await
+    serve_exchange::<Members, S>(stream, serves, runtime, MAX_IN_FLIGHT, None).await
 }
 
 /// Serve the calls of exchange `E` arriving on `stream` with `serves`, as [`serve`] does,
-/// at most `in_flight` at once.
+/// at most `in_flight` at once. With an `idle` limit, the connection ends once that long
+/// passes with no call in flight and no frame read whole.
 ///
 /// # Errors
 ///
-/// As [`serve`].
+/// As [`serve`], and [`io::ErrorKind::TimedOut`] when the connection stays idle too long.
 pub async fn serve_exchange<E: Exchange, S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     serves: Serves<E>,
     runtime: &dyn Runtime,
     in_flight: usize,
+    idle: Option<Duration>,
 ) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let slots = Arc::new(Semaphore::new(in_flight));
-    while let Some(frame) = read_frame(&mut reader).await? {
+    let quiet = || slots.available_permits() == in_flight;
+    while let Some(frame) = next_frame(&mut reader, idle, quiet, runtime).await? {
         let (id, call) = E::decode_call(&frame)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let slot = slots
@@ -512,6 +528,32 @@ pub async fn serve_exchange<E: Exchange, S: AsyncRead + AsyncWrite + Send + 'sta
     }
 
     Ok(())
+}
+
+/// The next frame on `reader`, as [`read_frame`] reads it. With an `idle` limit, fails
+/// once that long passes and `quiet` says no call is in flight; a call in flight re-arms
+/// the limit, since its caller sends nothing while it waits.
+async fn next_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    idle: Option<Duration>,
+    quiet: impl Fn() -> bool,
+    runtime: &dyn Runtime,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(idle) = idle else {
+        return read_frame(reader).await;
+    };
+    // Kept across re-arms: dropping a read mid-frame would lose its bytes.
+    let mut reading = pin!(read_frame(reader));
+    loop {
+        tokio::select! {
+            frame = &mut reading => return frame,
+            () = runtime.sleep(idle) => {
+                if quiet() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the peer stayed idle"));
+                }
+            }
+        }
+    }
 }
 
 /// Serve every stream the peer opens on `streams` as [`serve`] serves one, each on its
@@ -594,7 +636,7 @@ mod tests {
         let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
         runtime.spawn(Box::pin(async move {
             let runtime = TokioRuntime::new();
-            let served = serve_exchange::<Gateway, _>(stream, serves, &runtime, 8);
+            let served = serve_exchange::<Gateway, _>(stream, serves, &runtime, 8, None);
             if let Err(error) = served.await {
                 tracing::debug!(%error, "serving ended");
             }
@@ -676,5 +718,43 @@ mod tests {
             () = runtime.sleep(Duration::from_secs(5)) => panic!("the stream stayed open"),
         };
         assert!(read.is_ok());
+    }
+
+    /// An idle limit ends a connection that sends nothing, but not one whose call is
+    /// still running.
+    #[tokio::test]
+    async fn an_idle_connection_ends_unless_a_call_runs() {
+        let runtime = TokioRuntime::new();
+        let idle = Some(Duration::from_millis(30));
+        let (_ours, theirs) = tokio::io::duplex(1 << 16);
+        let serves: Serves<Gateway> = Arc::new(|call: ClientCall| Box::pin(async { call.args }));
+        let served = serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await;
+        assert_eq!(
+            served.map_err(|error| error.kind()),
+            Err(io::ErrorKind::TimedOut)
+        );
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let slow = TokioRuntime::new();
+        let serves: Serves<Gateway> = Arc::new(move |call: ClientCall| {
+            let waits = slow.sleep(Duration::from_millis(200));
+            Box::pin(async move {
+                waits.await;
+                call.args
+            })
+        });
+        runtime.spawn(Box::pin(async move {
+            let runtime = TokioRuntime::new();
+            if let Err(error) =
+                serve_exchange::<Gateway, _>(theirs, serves, &runtime, 8, idle).await
+            {
+                tracing::debug!(%error, "serving ended");
+            }
+        }));
+        let client = Client::<Gateway>::new(ours, &runtime);
+        assert_eq!(
+            client.exchange(call_with(vec![9])).await.ok(),
+            Some(vec![9])
+        );
     }
 }

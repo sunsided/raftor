@@ -18,6 +18,7 @@ use raftor_transport::Streams;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::PeerIdentity;
 use raftor_transport::security::Stream;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
@@ -32,6 +33,11 @@ use crate::network::receive;
 /// How long a new connection may take to connect, protect and introduce itself, in either
 /// direction. A peer that stalls past it is dropped, so it cannot hold a task forever.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most accepted connections of one listener that set up at once. One past it is
+/// closed at once, so peers that never finish their setup hold at most this many tasks
+/// and sockets; the dialing side tries again.
+pub(super) const MAX_SETTING_UP: usize = 128;
 
 /// What an accepted connection carries, past its handshake.
 enum Accepted {
@@ -86,29 +92,32 @@ impl Shared {
         }
     }
 
-    /// Protect `stream`, run the handshake as acceptor, then serve the traffic on it until
-    /// the connection ends or `closed` says that the listener stopped.
+    /// Protect `stream`, run the handshake as acceptor, holding `setting_up` until it is
+    /// done, then serve the traffic on it until the connection ends or `closed` says that
+    /// the listener stopped.
     pub(super) async fn connection(
         self: Arc<Self>,
         incoming: Incoming,
         mut closed: watch::Receiver<()>,
         only: Option<TrafficKind>,
+        setting_up: OwnedSemaphorePermit,
     ) {
-        let served: BoxFuture<'_, io::Result<()>> =
-            match self.within_setup(self.accept(incoming, only)).await {
-                Ok(Accepted::Grain(_, Some(streams), handler)) => {
-                    let runtime: RuntimeRef = self.runtime.clone();
-                    Box::pin(raftor_transport::serve_streams(streams, handler, runtime))
-                }
-                Ok(Accepted::Grain(stream, None, handler)) => {
-                    Box::pin(raftor_transport::serve(stream, handler, &*self.runtime))
-                }
-                Ok(Accepted::Cluster(stream, traffic, peer)) => traffic(stream, peer),
-                Err(error) => {
-                    tracing::debug!(%error, "a connection was refused");
-                    return;
-                }
-            };
+        let accepted = self.within_setup(self.accept(incoming, only)).await;
+        drop(setting_up);
+        let served: BoxFuture<'_, io::Result<()>> = match accepted {
+            Ok(Accepted::Grain(_, Some(streams), handler)) => {
+                let runtime: RuntimeRef = self.runtime.clone();
+                Box::pin(raftor_transport::serve_streams(streams, handler, runtime))
+            }
+            Ok(Accepted::Grain(stream, None, handler)) => {
+                Box::pin(raftor_transport::serve(stream, handler, &*self.runtime))
+            }
+            Ok(Accepted::Cluster(stream, traffic, peer)) => traffic(stream, peer),
+            Err(error) => {
+                tracing::debug!(%error, "a connection was refused");
+                return;
+            }
+        };
 
         tokio::select! {
             served = served => {

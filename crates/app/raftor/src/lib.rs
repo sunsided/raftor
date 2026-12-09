@@ -191,7 +191,11 @@ pub use crate::client::Client;
 pub use crate::client::ClientBuilder;
 pub use crate::client::SETUP_LIMIT;
 #[cfg(feature = "server")]
+pub use crate::gateway::CLIENT_IDLE_LIMIT;
+#[cfg(feature = "server")]
 pub use crate::gateway::CLIENT_IN_FLIGHT;
+#[cfg(feature = "server")]
+pub use crate::gateway::CLIENTS_SETTING_UP;
 #[cfg(feature = "server")]
 pub use crate::gateway::MAX_CLIENTS;
 #[cfg(feature = "server")]
