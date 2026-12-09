@@ -67,7 +67,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Interface crates and clients build `raftor` without its `server` feature.
-      - run: cargo clippy -p raftor -p lobby-api -p lobby-client --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo clippy -p raftor -p lobby-api -p lobby-client -p repos-api -p repos-client --all-targets --no-default-features --locked -- -D warnings
 
   style:
     name: style (separators, README links, typos, review index, mermaid)

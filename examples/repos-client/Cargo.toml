@@ -1,0 +1,25 @@
+[package]
+name = "repos-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A terminal UI for the repos example, calling its grains through a gateway"
+publish = false
+autobins = false
+
+# Only the interface crate: neither the grains, nor SQLite, nor an HTTP client.
+[[bin]]
+name = "repos-client"
+path = "main.rs"
+
+[dependencies]
+raftor.workspace = true
+# Its re-exported `crossterm` drives the terminal, so the two versions always match.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+repos-api.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[lints]
+workspace = true

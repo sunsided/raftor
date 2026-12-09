@@ -22,19 +22,36 @@ path = "account/main.rs"
 name = "lobby-server"
 path = "lobby-server/main.rs"
 
+# A single-node cluster hosting the repos grains, over GitHub and a SQLite cache.
+[[bin]]
+name = "repos-server"
+path = "repos-server/main.rs"
+
 [[test]]
 name = "lobby"
 path = "lobby/test.rs"
 
+[[test]]
+name = "repos"
+path = "repos/test.rs"
+
 [dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 lobby-api.workspace = true
 lobbyism.workspace = true
 raftor = { workspace = true, features = ["otlp", "server"] }
 raftor-telemetry.workspace = true
 lobbyism-server.workspace = true
+repos-api.workspace = true
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+rustls.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "time"] }
+tokio-rustls.workspace = true
+rustls-native-certs = "0.8.5"
 
 [lints]
 workspace = true

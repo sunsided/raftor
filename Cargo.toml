@@ -4,6 +4,8 @@ members = [
     "examples",
     "examples/lobby-api",
     "examples/lobby-client",
+    "examples/repos-api",
+    "examples/repos-client",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -14,6 +16,8 @@ default-members = [
     "examples",
     "examples/lobby-api",
     "examples/lobby-client",
+    "examples/repos-api",
+    "examples/repos-client",
     "crates/platform/*",
     "crates/domain/*",
     "crates/features/*",
@@ -62,6 +66,7 @@ xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"
 # Without nodes and servers: members that run them ask for `server`.
 raftor = { path = "crates/app/raftor", default-features = false }
 lobby-api = { path = "examples/lobby-api" }
+repos-api = { path = "examples/repos-api" }
 raftor-activation = { path = "crates/features/raftor-activation" }
 raftor-balancing = { path = "crates/features/raftor-balancing" }
 raftor-codec = { path = "crates/platform/raftor-codec" }

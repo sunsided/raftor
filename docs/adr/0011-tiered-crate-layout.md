@@ -71,3 +71,6 @@ A CI test checks these rules against both `Cargo.toml` dependencies and `use` pa
   without, as `lobby-api` and `lobby-client` do; the workspace's `raftor` dependency has
   default features off, and members that run nodes ask for `server`. CI runs clippy on
   that build too.
+- 2026-12-10: The repos example adds `examples/repos-api` and `examples/repos-client`
+  in the same way: an interface crate and a client package, both lean, outside the tiers
+  and in CI's lean clippy run.

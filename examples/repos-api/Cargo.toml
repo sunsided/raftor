@@ -1,0 +1,15 @@
+[package]
+name = "repos-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The interfaces of the repos example's grains, shared by its server and clients"
+publish = false
+
+[dependencies]
+raftor.workspace = true
+
+[lints]
+workspace = true
