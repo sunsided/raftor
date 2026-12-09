@@ -202,6 +202,13 @@ runs out are reassigned through the crash path.
   node from Raft. It also removes any learner the control state no longer lists, whose
   removal failed after its `Leave` committed. Placement is unaffected: an owner waits
   as long for a host that was removed as for one that is dead, since neither is active.
+- 2026-12-09: The leader counts a Handoff's drain period per shard and Epoch. A completed
+  Handoff gives the shard a new Epoch, so a Handoff begun right after it, as a leaving
+  target hands the shard on, waits the full drain period again instead of inheriting the
+  count of the first one.
+- 2026-12-09: The crash path gives a dead owner's moving shard to the Handoff's target
+  only if that target is active. A leaving target counts as alive but takes no shard, and
+  `Assign` refuses it, so the shard goes to the active node owning the fewest instead.
 - 2026-12-09: Membership hardened after an audit.
   - **Bootstrap.** This amends "If no peer answers, the node still bootstraps" of
     2026-12-04. The designated node founds only in a round where Discovery answered and

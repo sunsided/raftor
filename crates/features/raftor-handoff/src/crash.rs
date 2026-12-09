@@ -11,9 +11,10 @@ use tracing::Instrument as _;
 
 /// The shards of `state` that need a new owner, each with the node to give it to:
 ///
-/// - a shard whose owner is dead goes to its Handoff's target if that one is alive, else
+/// - a shard whose owner is dead goes to its Handoff's target if that one is active, else
 ///   to the active node owning the fewest shards ([`least_loaded_from`]), and a replicated
-///   shard only to a live replica, or nowhere while none is;
+///   shard only to a live replica, or nowhere while none is; a leaving target takes no
+///   shard (`Assign` refuses it);
 /// - a shard moving to a dead target goes back to its owner, ending the Handoff, or, if the
 ///   owner is leaving, to the active node owning the fewest shards.
 ///
@@ -36,10 +37,11 @@ pub(crate) fn reassignments(state: &ControlState) -> Vec<(u64, NodeId)> {
             (true, Some(_)) if !target_alive => Some(shard.owner)
                 .filter(|owner| load.contains_key(owner))
                 .or_else(|| least_loaded_from(state, &load, shard)),
-            // A replicated shard's target is a replica (ControlState::begin_handoff); the
-            // check keeps the crash path from ever proposing an assignment that is refused.
+            // A replicated shard's target is a replica (ControlState::begin_handoff), and
+            // `load` holds only the nodes that may receive a shard: the checks keep the crash
+            // path from ever proposing an assignment that is refused, as to a leaving target.
             (false, Some(to)) if target_alive => Some(to)
-                .filter(|to| state.may_own(shard.first, *to))
+                .filter(|to| load.contains_key(to) && state.may_own(shard.first, *to))
                 .or_else(|| least_loaded_from(state, &load, shard)),
             (false, _) => least_loaded_from(state, &load, shard),
             (true, _) => None,
@@ -295,6 +297,31 @@ mod tests {
         state.apply(5, handoff).unwrap();
         state.apply(6, Command::Dead { node: NodeId(3) }).unwrap();
         assert_eq!(reassignments(&state), [(first, NodeId(2))]);
+    }
+
+    /// A dead owner's shard moving to a leaving target goes to an active node, since
+    /// `Assign` refuses a leaving one.
+    #[test]
+    fn a_leaving_target_takes_no_shard() {
+        let mut state = three();
+        let first = firsts(&state)[0];
+        let handoff = Command::BeginHandoff {
+            shard: first,
+            to: NodeId(3),
+        };
+        state.apply(4, handoff).unwrap();
+        state.apply(5, Command::Drain { node: NodeId(3) }).unwrap();
+        state.apply(6, Command::Dead { node: NodeId(1) }).unwrap();
+        assert_eq!(state.shard(first).unwrap().moving_to, Some(NodeId(3)));
+        assert_eq!(state.status(NodeId(3)), Some(Status::Leaving));
+
+        let plan = reassignments(&state);
+        assert!(plan.contains(&(first, NodeId(2))), "{plan:?}");
+        for (index, (shard, owner)) in (7..).zip(plan) {
+            state
+                .apply(index, Command::Assign { shard, owner })
+                .unwrap();
+        }
     }
 
     /// With no active node left, nothing can be planned.

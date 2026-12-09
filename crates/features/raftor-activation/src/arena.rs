@@ -15,7 +15,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -127,8 +126,6 @@ pub(crate) enum Next<G: Grain> {
 
 /// One activation's bookkeeping.
 struct Entry<G: Grain> {
-    /// Distinguishes this activation from earlier ones of the same grain, for timers.
-    generation: u64,
     /// Pending turns, oldest first.
     queue: VecDeque<Envelope<G>>,
     /// Which turns are running.
@@ -143,8 +140,10 @@ struct Entry<G: Grain> {
     calls: u64,
     /// Wakes a task in a shared phase when a new turn arrives.
     wake: Arc<Notify>,
-    /// Names of the registered timers.
-    timers: HashSet<&'static str>,
+    /// The registered timers by name, each with the serial of its registration: a timer's
+    /// loop runs only while its own registration stands, so one unregistered and
+    /// registered again before its old loop woke does not fire twice.
+    timers: HashMap<&'static str, u64>,
     /// Whether this node no longer serves the grain ([`Arena::retire`]): the activation
     /// runs what is queued and then goes, and its timers stop.
     retiring: bool,
@@ -171,10 +170,11 @@ impl<G: Grain> Entry<G> {
 struct Inner<G: Grain> {
     /// Activations by grain.
     entries: HashMap<GrainId, Entry<G>>,
-    /// Activation failures by grain; outlives the entries.
-    failures: HashMap<GrainId, Failures<Instant>>,
-    /// The generation the next activation gets.
-    next_generation: u64,
+    /// Activation failures by grain, with the time of the latest; outlives the entries,
+    /// until the idle sweep forgets those neither quarantined nor recent.
+    failures: HashMap<GrainId, (Failures<Instant>, Instant)>,
+    /// The serial the next timer registration gets ([`Entry::timers`]).
+    next_timer: u64,
     /// Whether the node lost its Lease: no call is admitted, and every activation goes as
     /// soon as it is idle.
     fenced: bool,
@@ -218,7 +218,7 @@ impl<G: Grain> Arena<G> {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 failures: HashMap::new(),
-                next_generation: 0,
+                next_timer: 0,
                 fenced: false,
                 contexts: HashMap::new(),
             }),
@@ -267,8 +267,10 @@ impl<G: Grain> Arena<G> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Quarantined`] while the grain is quarantined; [`CallError::Deadlock`]
-    /// when `chain` re-enters the grain in a way that would wait on itself.
+    /// [`CallError::Unavailable`] while the arena is fenced or the activation's queue is full
+    /// ([`Config::mailbox_capacity`]); [`CallError::Quarantined`] while the grain is
+    /// quarantined; [`CallError::Deadlock`] when `chain` re-enters the grain in a way that
+    /// would wait on itself.
     ///
     /// A call that is already cancelled or past its deadline is dropped here, so that it
     /// neither activates the grain nor keeps it alive.
@@ -285,26 +287,11 @@ impl<G: Grain> Arena<G> {
         }
 
         let mut inner = lock(&self.inner);
-        if inner.fenced {
-            return Err(CallError::Unavailable);
-        }
-
-        if inner
-            .failures
-            .get(&id)
-            .is_some_and(|f| f.is_quarantined(now))
-        {
-            return Err(CallError::Quarantined);
+        if let Some(refusal) = self.refusal(&inner, &id, G::kind(&request), &chain, now) {
+            return Err(refusal);
         }
 
         let entry = Self::entry(&mut inner, &id, now);
-        if chain.contains(&id)
-            && reentry_deadlocks(G::kind(&request), entry.gate, entry.exclusive_queued())
-        {
-            self.metrics.deadlocked();
-            return Err(CallError::Deadlock);
-        }
-
         entry.last_call = now;
         entry.calls = entry.calls.saturating_add(1);
         // A call without a deadline is a one-way message: nobody waits for its turn.
@@ -329,11 +316,49 @@ impl<G: Grain> Arena<G> {
         Ok(())
     }
 
+    /// Why a turn of `kind` for `id`, made by `chain`, is refused at `now`; `None` when it
+    /// is admitted. Checked before the entry exists, so a refused call leaves no empty
+    /// activation behind.
+    fn refusal(
+        &self,
+        inner: &Inner<G>,
+        id: &GrainId,
+        kind: TurnKind,
+        chain: &CallChain,
+        now: Instant,
+    ) -> Option<CallError> {
+        if inner.fenced {
+            return Some(CallError::Unavailable);
+        }
+
+        if inner
+            .failures
+            .get(id)
+            .is_some_and(|(failures, _)| failures.is_quarantined(now))
+        {
+            return Some(CallError::Quarantined);
+        }
+
+        let entry = inner.entries.get(id);
+        let gate = entry.map_or_default(|entry| entry.gate);
+        let exclusive_queued = entry.is_some_and(Entry::exclusive_queued);
+        if chain.contains(id) && reentry_deadlocks(kind, gate, exclusive_queued) {
+            self.metrics.deadlocked();
+            return Some(CallError::Deadlock);
+        }
+
+        // One-way messages never expire, so a faster sender would grow the queue without
+        // bound.
+        if entry.is_some_and(|entry| entry.queue.len() >= self.config.mailbox_capacity) {
+            return Some(CallError::Unavailable);
+        }
+
+        None
+    }
+
     /// The entry of `id`, created if the grain has no activation.
     fn entry<'a>(inner: &'a mut Inner<G>, id: &GrainId, now: Instant) -> &'a mut Entry<G> {
-        let generation = inner.next_generation;
-        let entry = inner.entries.entry(id.clone()).or_insert_with(|| Entry {
-            generation,
+        inner.entries.entry(id.clone()).or_insert_with(|| Entry {
             queue: VecDeque::new(),
             gate: TurnGate::default(),
             scheduled: false,
@@ -341,15 +366,10 @@ impl<G: Grain> Arena<G> {
             last_call: now,
             calls: 0,
             wake: Arc::new(Notify::new()),
-            timers: HashSet::new(),
+            timers: HashMap::new(),
             retiring: false,
             released: None,
-        });
-        if entry.generation == generation {
-            inner.next_generation = inner.next_generation.wrapping_add(1);
-        }
-
-        entry
+        })
     }
 
     /// Append `envelope` to the queue of `entry` and make sure a task will see it.
@@ -369,7 +389,8 @@ impl<G: Grain> Arena<G> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Unavailable`] while the arena is fenced; [`CallError::Quarantined`]
+    /// [`CallError::Unavailable`] while the arena is fenced or the activation's queue is
+    /// full; [`CallError::Quarantined`]
     /// while the grain is; [`CallError::Poisoned`] when the turn did not commit.
     pub(crate) fn fire_reminder(
         self: &Arc<Self>,
@@ -381,14 +402,9 @@ impl<G: Grain> Arena<G> {
         let admitted = {
             let now = self.runtime.read();
             let mut inner = lock(&self.inner);
-            if inner.fenced {
-                Err(CallError::Unavailable)
-            } else if inner
-                .failures
-                .get(&id)
-                .is_some_and(|f| f.is_quarantined(now))
-            {
-                Err(CallError::Quarantined)
+            let chain = CallChain::root();
+            if let Some(refusal) = self.refusal(&inner, &id, TurnKind::Exclusive, &chain, now) {
+                Err(refusal)
             } else {
                 let entry = Self::entry(&mut inner, &id, now);
                 entry.last_call = now;
@@ -421,16 +437,20 @@ impl<G: Grain> Arena<G> {
         name: &'static str,
         period: Duration,
     ) {
-        let generation = {
-            let mut inner = lock(&self.inner);
+        let serial = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
             let Some(entry) = inner.entries.get_mut(id) else {
                 return;
             };
-            if !entry.timers.insert(name) {
+            if entry.timers.contains_key(name) {
                 return;
             }
 
-            entry.generation
+            let serial = inner.next_timer;
+            inner.next_timer = serial.wrapping_add(1);
+            entry.timers.insert(name, serial);
+            serial
         };
 
         let (arena, id, runtime) = (Arc::downgrade(self), id.clone(), self.runtime.clone());
@@ -438,7 +458,7 @@ impl<G: Grain> Arena<G> {
             loop {
                 runtime.sleep(period).await;
                 let Some(arena) = arena.upgrade() else { break };
-                if !arena.fire_timer(&id, generation, name) {
+                if !arena.fire_timer(&id, serial, name) {
                     break;
                 }
             }
@@ -452,27 +472,30 @@ impl<G: Grain> Arena<G> {
         }
     }
 
-    /// Queue a timer turn if activation `generation` of `id` still has the timer `name`.
+    /// Queue a timer turn if `id` still has registration `serial` of the timer `name`.
+    /// Serials are unique across the arena's activations, so a later activation's timers
+    /// never match an earlier one's loop.
     ///
-    /// Returns `false` when the timer is gone and its loop should end.
-    fn fire_timer(self: &Arc<Self>, id: &GrainId, generation: u64, name: &'static str) -> bool {
+    /// Returns `false` when the registration is gone and its loop should end.
+    fn fire_timer(self: &Arc<Self>, id: &GrainId, serial: u64, name: &'static str) -> bool {
         let mut inner = lock(&self.inner);
         let fenced = inner.fenced;
         let Some(entry) = inner.entries.get_mut(id) else {
             return false;
         };
-        if entry.generation != generation || !entry.timers.contains(name) || entry.retiring {
+        if entry.timers.get(name) != Some(&serial) {
             return false;
         }
 
-        // While fenced the tick is skipped but the timer lives on: an activation that is
-        // still running when the lease comes back keeps its timers. A tick still queued
-        // stands for this one too, so a busy grain does not pile up ticks (issue #189).
+        // While fenced or retiring the tick is skipped but the timer lives on: an activation
+        // still running when the lease comes back, or whose release is called off
+        // ([`Arena::keep`]), keeps its timers. A tick still queued stands for this one too,
+        // so a busy grain does not pile up ticks (issue #189).
         let queued = entry
             .queue
             .iter()
             .any(|turn| matches!(turn, Envelope::Timer(queued) if *queued == name));
-        if !fenced && !queued {
+        if !fenced && !entry.retiring && !queued {
             self.enqueue(entry, id.clone(), Envelope::Timer(name));
         }
 
@@ -480,10 +503,14 @@ impl<G: Grain> Arena<G> {
     }
 
     /// Deactivate every parked activation whose last call is at least the idle timeout
-    /// before `now`. Returns how many were deactivated.
+    /// before `now`, and forget the activation failures of grains neither quarantined nor
+    /// failed within it. Returns how many were deactivated.
     pub(crate) fn deactivate_idle(&self, now: Instant) -> usize {
         let timeout = self.config.idle_timeout;
         let mut inner = lock(&self.inner);
+        inner.failures.retain(|_, (failures, last)| {
+            failures.is_quarantined(now) || now.saturating_duration_since(*last) < timeout
+        });
         let mut gone = Vec::new();
         inner.entries.retain(|id, entry| {
             let idle =
@@ -755,8 +782,12 @@ impl<G: Grain> Arena<G> {
         let now = self.runtime.read();
         let mut inner = lock(&self.inner);
         let entry = inner.entries.remove(id);
-        let failures = inner.failures.entry(id.clone()).or_default();
+        let (failures, last) = inner
+            .failures
+            .entry(id.clone())
+            .or_insert((Failures::default(), now));
         failures.record_failure(now, &self.config.quarantine);
+        *last = now;
         tracing::warn!(grain = %id, failures = failures.consecutive(), "activation failed");
         drop(inner);
 

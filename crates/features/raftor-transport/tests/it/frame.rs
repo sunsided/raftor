@@ -34,3 +34,13 @@ async fn an_oversized_length_is_refused() {
     let error = read_frame(&mut stream).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
+
+/// A stream that ends inside a frame's body is an error, though the length is allowed.
+#[tokio::test]
+async fn an_end_inside_the_body_is_an_error() {
+    let mut bytes = u32::try_from(MAX_FRAME).unwrap().to_be_bytes().to_vec();
+    bytes.extend_from_slice(b"short");
+    let mut stream = bytes.as_slice();
+    let error = read_frame(&mut stream).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}

@@ -21,7 +21,7 @@
 //!   drain period. The leader learns nothing from the owner; a turn still running on A after
 //!   the drain period is fenced by Epoch, since B writes under the new one.
 //! - **Crash:** it gives every shard of a dead node to a live one with a new Epoch
-//!   (`Assign`): the Handoff's target if it is alive, else the active node owning the
+//!   (`Assign`): the Handoff's target if it is active, else the active node owning the
 //!   fewest shards. A Handoff whose target died goes back to its owner the same way. A node
 //!   is declared dead only after it was silent for the lease period plus the drift bound
 //!   (`raftor_membership::DEAD_AFTER`), so by then it has stopped serving (ADR 0004).

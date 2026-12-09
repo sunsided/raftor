@@ -183,3 +183,7 @@ application error from an infrastructure error.
   interface on its `impl` block, as before, generates the same two types. Request
   variants are tuple variants, so the implementation binds arguments by position. Still
   one grain type per interface.
+- 2026-12-09: A repeated field decodes at most `raftor_codec::MAX_REPEATED` (65536)
+  elements, and fails with `DecodeError::TooManyElements` past it: an element costs two
+  bytes on the wire but can take many times that in memory. Large byte payloads belong
+  in `Bytes`, which is one value.

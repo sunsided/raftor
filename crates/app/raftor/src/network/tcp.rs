@@ -58,6 +58,7 @@ use raftor_transport::TraceContext;
 use raftor_transport::TrafficKind;
 use raftor_transport::security::Security;
 use raftor_transport::security::Stream;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
@@ -234,13 +235,21 @@ impl TcpNetwork {
             return;
         }
 
+        let setting_up = Arc::new(Semaphore::new(setup::MAX_SETTING_UP));
         let mut pause = ACCEPT_PAUSE_MIN;
         loop {
             match listener.accept().await {
                 Ok(incoming) => {
                     pause = ACCEPT_PAUSE_MIN;
+                    let Ok(permit) = Arc::clone(&setting_up).try_acquire_owned() else {
+                        tracing::warn!(
+                            limit = setup::MAX_SETTING_UP,
+                            "too many connections setting up, connection closed"
+                        );
+                        continue;
+                    };
                     let shared = Arc::clone(&self.shared);
-                    let connection = shared.connection(incoming, closed.clone(), only);
+                    let connection = shared.connection(incoming, closed.clone(), only, permit);
                     self.shared.runtime.spawn(Box::pin(connection));
                 }
                 Err(error) => {

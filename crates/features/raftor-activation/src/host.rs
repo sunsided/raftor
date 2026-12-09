@@ -56,12 +56,17 @@ pub struct Config {
     /// How often the node looks for due reminders: a reminder fires up to this late, and a
     /// failed firing is retried after it.
     pub reminder_poll: Duration,
+    /// How many turns may wait in one activation's queue. A call or reminder firing that
+    /// finds it full fails at once with [`CallError::Unavailable`], so a sender faster than
+    /// the grain cannot grow it without bound. Timer ticks are exempt: at most one of each
+    /// timer waits.
+    pub mailbox_capacity: usize,
 }
 
 impl Default for Config {
     /// A 15-minute idle timeout and a 30-second call timeout (both as in Orleans), a 5-second
-    /// cancellation grace period (ADR 0006), the default quarantine policy, and a one-second
-    /// reminder poll.
+    /// cancellation grace period (ADR 0006), the default quarantine policy, a one-second
+    /// reminder poll, and room for 10 000 waiting turns per activation.
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_mins(15),
@@ -69,6 +74,7 @@ impl Default for Config {
             call_timeout: Duration::from_secs(30),
             cancel_grace: Duration::from_secs(5),
             reminder_poll: Duration::from_secs(1),
+            mailbox_capacity: 10_000,
         }
     }
 }

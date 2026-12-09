@@ -14,6 +14,7 @@ mod gateway;
 mod idle;
 mod interface;
 mod lease;
+mod mailbox;
 mod migration;
 mod one_way;
 mod placement;

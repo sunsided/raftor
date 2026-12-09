@@ -49,3 +49,11 @@ activation that is in a shared turn.
   turns as separate tasks. Exclusion is enforced by the activation task (it starts no other
   turn while an exclusive one runs) and by `Arc::get_mut`. The `TurnGate` in `raftor-domain`
   also tells the deadlock check what is running.
+- 2026-12-09: Mailboxes are bounded. Once `Config::mailbox_capacity` (default 10 000) turns
+  wait in an activation's queue, a new call, one-way message or reminder firing fails at once
+  with `CallError::Unavailable`; one-way messages have no deadline, so a sender faster than
+  the grain would otherwise grow the queue without bound. Timer ticks are exempt: at most one
+  tick of each timer waits. A timer unregistered and registered again under the same
+  name ends the old registration's loop at its next wake; registering a name that is still
+  registered does nothing, and while an activation is being released its timers skip their ticks
+  rather than stop, so a called-off release keeps them.

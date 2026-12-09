@@ -41,6 +41,8 @@ mod routing {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use raftor_domain::remote::MIGRATED;
+    use raftor_domain::remote::Op;
     use raftor_domain::remote::Placement;
     use raftor_rt::MonotonicClock as _;
     use tokio::sync::watch;
@@ -768,5 +770,90 @@ mod routing {
         assert!(!outbound(done.clone(), 2).is_remote(&grain()));
         assert_eq!(outbound(done.clone(), 2).epoch(&grain()), Some(Epoch(4)));
         assert_eq!(outbound(done, 1).epoch(&grain()), None);
+    }
+
+    /// A send's node, op, generation and arguments.
+    type Sent = (u64, Op, u64, Vec<u8>);
+
+    /// A transport that records each send's node, op, generation and arguments. It answers
+    /// a Release with the migration context `[7]`, never answers the first Adopt, and
+    /// answers every other send.
+    #[derive(Default)]
+    struct LosingAdopt {
+        /// Each send: the node, the op, the generation and the arguments.
+        sends: Mutex<Vec<Sent>>,
+    }
+
+    impl Transport for LosingAdopt {
+        fn send(
+            &self,
+            to: NodeId,
+            request: Request,
+        ) -> BoxFuture<'static, Result<Response, CallError>> {
+            let mut sends = self.sends.lock().unwrap();
+            let adopts = sends.iter().filter(|(_, op, ..)| *op == Op::Adopt).count();
+            let (op, args) = (request.op, request.call.args);
+            sends.push((to.0, op, request.generation, args));
+            match op {
+                Op::Release => Box::pin(std::future::ready(Ok(Response::Reply(vec![MIGRATED, 7])))),
+                Op::Adopt if adopts == 0 => Box::pin(std::future::pending()),
+                _ => Box::pin(std::future::ready(Ok(Response::Reply(vec![MIGRATED])))),
+            }
+        }
+    }
+
+    /// An Adopt that gets no answer is sent again, with the same generation and migration
+    /// context, until one is answered; the move then succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_adopt_is_sent_again() {
+        let mut state = founded();
+        state.apply(3, Command::Join { node: NodeId(3) }).unwrap();
+        let (owner, _view) = placing(state.clone(), 1, Duration::ZERO, None);
+        let losing = Arc::new(LosingAdopt::default());
+        let transport: Arc<dyn Transport> = losing.clone();
+        let owner = owner.migrating(&transport);
+        let timeout = Duration::from_secs(10);
+        let placed = owner.admit(&from_two(&state, timeout, false)).await;
+        assert_eq!(
+            placed,
+            Err(Response::Placed {
+                node: NodeId(2),
+                generation: 1,
+            })
+        );
+
+        let answer = owner
+            .migrate(&from_two(&state, timeout, false), NodeId(3))
+            .await;
+        assert_eq!(answer, Response::Reply(vec![MIGRATED]));
+        let sends = losing.sends.lock().unwrap();
+        let adopt = (3, Op::Adopt, 2, vec![7]);
+        assert_eq!(
+            *sends,
+            [(2, Op::Release, 1, Vec::new()), adopt.clone(), adopt]
+        );
+    }
+
+    /// A repeated Adopt of a placement the node took already keeps no second migration
+    /// context: its answer was lost, and the grain may have used the first one since.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_adopt_keeps_the_context_once() {
+        let state = founded();
+        let (target, _view) = placing(state.clone(), 2, Duration::ZERO, None);
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let adopt = Request {
+            generation: 5,
+            op: Op::Adopt,
+            ..from_two(&state, Duration::from_secs(1), false)
+        };
+
+        for _ in 0..2 {
+            let kept = Arc::clone(&kept);
+            let answer = target
+                .adopt(&adopt, move |keep| kept.lock().unwrap().push(keep))
+                .await;
+            assert_eq!(answer, Ok(()));
+        }
+        assert_eq!(*kept.lock().unwrap(), [true]);
     }
 }

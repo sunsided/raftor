@@ -51,3 +51,6 @@ are not recalled; that is the caller's concern (idempotency).
   turn is never dropped. Timer turns and the activation hook have no deadline.
   `CallError::Cancelled` stays unused: a caller that cancels by dropping its future
   receives no reply; the variant is for callers on other nodes.
+- 2026-12-09: A grain's failure count is forgotten once it is not quarantined and its last
+  activation failure lies at least `Config::idle_timeout` back; the idle sweep drops it, so
+  grains that failed once leave no record behind forever.

@@ -103,6 +103,27 @@ async fn reply_after_caller_left_is_dropped() {
     (call.complete)(&bytes);
 }
 
+/// A call refused as a deadlock does not activate the grain it was refused for.
+#[tokio::test(start_paused = true)]
+async fn a_refused_cycle_leaves_no_activation() {
+    let node = node().grain::<Account>().build();
+    let (tx, _rx) = oneshot::channel::<Result<u64, CallError<AccountError>>>();
+    let call =
+        AccountRef::encode_call(AccountRequest::Deposit(1, tx)).expect("Account is not local");
+    let cycle = RemoteCall {
+        chain: CallChain::from_iter([account(6)]),
+        ..remote_call(account(6), call.method, call.args)
+    };
+
+    let reply = node.call_encoded(cycle).await;
+
+    assert_eq!(
+        decode_reply::<u64, AccountError>(&reply),
+        Err(CallError::Deadlock)
+    );
+    assert_eq!(node.activation_count(), 0, "an empty activation was left");
+}
+
 /// An unknown method is a version mismatch, missing arguments a transport error, and an
 /// unregistered grain type unavailable.
 #[tokio::test(start_paused = true)]
