@@ -167,13 +167,6 @@ impl Grain for Counter {
         }
     }
 
-    fn method_id(request: &Request) -> MethodId {
-        match request {
-            Request::Add(_) => MethodId(1),
-            Request::Read(_) => MethodId(2),
-        }
-    }
-
     fn exclusive<'a, 'b: 'a>(
         &'a mut self,
         ctx: &'a mut ExclusiveContext<'b, Self>,
@@ -225,6 +218,13 @@ impl Reference for CounterRef {
 
     fn from_ref(inner: GrainRef<Self>) -> Self {
         Self(inner)
+    }
+
+    fn method_id(request: &Request) -> MethodId {
+        match request {
+            Request::Add(_) => MethodId(1),
+            Request::Read(_) => MethodId(2),
+        }
     }
 }
 
