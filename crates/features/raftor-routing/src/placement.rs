@@ -58,6 +58,9 @@ use raftor_rt::Instant;
 use raftor_rt::RuntimeRef;
 
 use crate::Route;
+use crate::placement::directory::Directory;
+
+mod directory;
 
 /// How often a call to a grain being moved asks again whether the move ended.
 const MOVE_POLL: Duration = Duration::from_millis(10);
@@ -140,7 +143,7 @@ struct Book {
     renewed_at: Option<u64>,
     /// Where each grain of the shards this node owns runs, with the assignment Epoch and
     /// generation it was placed under; an entry of another assignment Epoch is void.
-    directory: HashMap<GrainId, (NodeId, Epoch, u64)>,
+    directory: Directory,
     /// The grains whose activation this node, as owner, is moving ([`Placements::begin_move`]);
     /// calls to them wait.
     moving: HashSet<GrainId>,
@@ -373,6 +376,17 @@ impl Placements {
         }
 
         true
+    }
+
+    /// Whether this node holds the grant of `grain` under `route`'s assignment Epoch, placed
+    /// under `generation` or a newer one.
+    pub(crate) fn holds(&self, grain: &GrainId, route: Route, generation: u64) -> bool {
+        self.lock()
+            .grants
+            .get(grain)
+            .is_some_and(|(held, held_generation)| {
+                held.assigned == route.assigned && *held_generation >= generation
+            })
     }
 
     /// Give up the grant of `grain` placed under `route` and `generation`, for a migration:
@@ -765,7 +779,7 @@ impl Placements {
                 .shard_of(grain)
                 .is_some_and(|shard| shard.owner == local)
         });
-        let hosts: Vec<NodeId> = book.directory.values().map(|(node, ..)| *node).collect();
+        let hosts: Vec<NodeId> = book.directory.hosts().collect();
         for host in hosts {
             if state.status(host) != Some(Status::Active) {
                 book.gone.entry(host).or_insert(now);
@@ -890,12 +904,7 @@ fn least_loaded(
     book: &Book,
     may_host: impl Fn(NodeId) -> bool,
 ) -> NodeId {
-    let mut counts: HashMap<NodeId, usize> = HashMap::new();
-    for (node, ..) in book.directory.values() {
-        let count = counts.entry(*node).or_default();
-        *count = count.saturating_add(1);
-    }
-    let count = |node: NodeId| counts.get(&node).copied().unwrap_or(0);
+    let count = |node: NodeId| book.directory.load(node);
 
     // `members` iterates by ascending id, so on a tie the lowest id stays.
     state
@@ -1200,7 +1209,10 @@ mod tests {
         let shard = state.shard_of(&other).unwrap();
         let route = Route::new(&state, shard);
         assert!(placements.claim_at(&other, route, &state, later));
-        assert_eq!(placements.lock().directory[&other].0, NodeId(1));
+        assert_eq!(
+            placements.lock().directory.get(&other).unwrap().0,
+            NodeId(1)
+        );
     }
 
     /// A host that gave a placement up refuses a late granted request of it; one that
