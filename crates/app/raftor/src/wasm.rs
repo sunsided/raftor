@@ -21,7 +21,8 @@
 //! Every activation runs in its own instance, which is granted no WASI capabilities: no
 //! files, no environment, no sockets. It can read the clocks and random numbers that every
 //! WASI context provides. A call may use at most [`FUEL_PER_CALL`] fuel and the instance at
-//! most [`MEMORY_LIMIT`] bytes of linear memory; growing past it is refused, which traps a
+//! most [`MEMORY_LIMIT`] bytes per linear memory, in a few memories, tables and core
+//! instances; growing past a limit is refused, which traps a
 //! guest that aborts on a failed allocation, as Rust's does. A call that traps or runs out
 //! of fuel answers [`CallError::Poisoned`]: the instance is dropped, the state stays as it
 //! was, and the next call starts a new instance.
@@ -76,6 +77,19 @@ pub const FUEL_PER_CALL: u64 = 100_000_000;
 ///
 /// shortcut: fixed, like [`FUEL_PER_CALL`].
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The most core instances one component instance may create. A Rust component for
+/// `wasm32-wasip2` creates a handful; wasmtime's default is 10,000.
+const INSTANCE_LIMIT: usize = 32;
+
+/// The most linear memories one instance may create; wasmtime's default is 10,000.
+const MEMORIES_LIMIT: usize = 8;
+
+/// The most tables one instance may create; wasmtime's default is 10,000.
+const TABLES_LIMIT: usize = 32;
+
+/// The most elements one table may hold; wasmtime sets no limit.
+const TABLE_ELEMENTS_LIMIT: usize = 65_536;
 
 /// How much fuel a call uses before it lets other tasks of the runtime run.
 const FUEL_PER_YIELD: u64 = 100_000;
@@ -193,12 +207,12 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// A new instance, with no WASI capabilities and memory limited to [`MEMORY_LIMIT`].
+    /// A new instance, with no WASI capabilities, under the [`limits`].
     async fn instantiate(&self) -> wasmtime::Result<Instance> {
         let sandbox = Sandbox {
             wasi: WasiCtx::builder().build(),
             table: ResourceTable::new(),
-            limits: StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).build(),
+            limits: limits(),
         };
         let mut store = Store::new(&self.engine, sandbox);
         store.limiter(|sandbox| &mut sandbox.limits);
@@ -212,13 +226,25 @@ impl Loaded {
     }
 }
 
+/// The limits of one instance: [`MEMORY_LIMIT`] bytes per memory, and few instances,
+/// memories and tables, so a component cannot reserve much before its first call.
+fn limits() -> StoreLimits {
+    StoreLimitsBuilder::new()
+        .memory_size(MEMORY_LIMIT)
+        .instances(INSTANCE_LIMIT)
+        .memories(MEMORIES_LIMIT)
+        .tables(TABLES_LIMIT)
+        .table_elements(TABLE_ELEMENTS_LIMIT)
+        .build()
+}
+
 /// What one instance may reach: an empty WASI context, and its limits.
 struct Sandbox {
     /// WASI with no capabilities.
     wasi: WasiCtx,
     /// The instance's WASI resources.
     table: ResourceTable,
-    /// The instance's memory limit.
+    /// The instance's limits; see [`limits`].
     limits: StoreLimits,
 }
 
@@ -417,5 +443,31 @@ impl Grain for WasmGrain {
             request.replier,
             Err(CallError::Unavailable),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The limits of an instance.
+
+    use wasmtime::ResourceLimiter as _;
+
+    use super::*;
+
+    /// Every resource an instance creates is capped, not only memory size.
+    #[test]
+    fn limits_every_resource() {
+        let mut limits = limits();
+        assert_eq!(limits.instances(), INSTANCE_LIMIT);
+        assert_eq!(limits.memories(), MEMORIES_LIMIT);
+        assert_eq!(limits.tables(), TABLES_LIMIT);
+        let grows = |result: wasmtime::Result<bool>| result.unwrap();
+        assert!(grows(limits.table_growing(0, TABLE_ELEMENTS_LIMIT, None)));
+        assert!(!grows(limits.table_growing(
+            0,
+            TABLE_ELEMENTS_LIMIT + 1,
+            None
+        )));
+        assert!(!grows(limits.memory_growing(0, MEMORY_LIMIT + 1, None)));
     }
 }

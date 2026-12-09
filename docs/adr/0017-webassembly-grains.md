@@ -93,3 +93,7 @@ generates typed references for a component.
 - 2026-12-08: `Client::call` sends an encoded call through a gateway, as `Node::call` does on a
   member, without registering the grain type. Clients can now call a WebAssembly grain too;
   the limit above no longer holds (issue #211).
+- 2026-12-09: Besides 64 MiB per linear memory, an instance may create at most 32 core
+  instances, 8 memories and 32 tables, and a table may hold at most 65,536 elements.
+  wasmtime's defaults are 10,000 of each and no element limit, which let a component
+  reserve much before its first call.
