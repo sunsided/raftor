@@ -158,11 +158,14 @@ mod control {
         assert_eq!(next, None, "the last shard ends before u64::MAX");
     }
 
-    /// Owners and Handoff targets are members. Either may be dead, waiting for `Assign`.
-    /// A replicated shard's owner and target are among its replicas (ADR 0015).
+    /// Owners, Handoff targets and replicas are members. Either may be dead, waiting for
+    /// `Assign`. A replicated shard's owner and target are among its replicas (ADR 0015).
     fn assert_referential(state: &ControlState) {
         for shard in state.shards() {
             assert!(state.status(shard.owner).is_some(), "owner gone: {shard:?}");
+            for replica in state.replicas(shard.first).into_iter().flatten() {
+                assert!(state.status(*replica).is_some(), "replica gone: {shard:?}");
+            }
             assert!(state.may_own(shard.first, shard.owner), "owner {shard:?}");
             if let Some(to) = shard.moving_to {
                 assert!(state.status(to).is_some(), "target gone: {shard:?}");
@@ -554,6 +557,30 @@ mod control {
         state.apply(12, begin).unwrap();
         state.apply(13, Command::CompleteHandoff { shard }).unwrap();
         assert_eq!(state.shard(shard).unwrap().owner, NodeId(2));
+    }
+
+    /// A node that only replicates a shard cannot leave: its replica set is given once, so
+    /// the shard's Raft group could never be repaired.
+    #[test]
+    fn a_replica_cannot_leave() {
+        let mut state = bootstrapped();
+        for (index, node) in (2..).zip(2..=3) {
+            state
+                .apply(index, Command::Join { node: NodeId(node) })
+                .unwrap();
+        }
+        let shard = state.shards().next().unwrap().first;
+        let replicas = [1, 2, 3].into_iter().map(NodeId).collect();
+        state
+            .apply(4, Command::Replicate { shard, replicas })
+            .unwrap();
+
+        let node = NodeId(2);
+        assert_eq!(state.held_by(node), Some(shard));
+        assert_eq!(
+            state.apply(5, Command::Leave { node }),
+            Err(Rejection::HoldsShard { node, shard })
+        );
     }
 
     #[test]

@@ -209,3 +209,30 @@ runs out are reassigned through the crash path.
 - 2026-12-09: The crash path gives a dead owner's moving shard to the Handoff's target
   only if that target is active. A leaving target counts as alive but takes no shard, and
   `Assign` refuses it, so the shard goes to the active node owning the fewest instead.
+- 2026-12-09: Membership hardened after an audit.
+  - **Bootstrap.** This amends "If no peer answers, the node still bootstraps" of
+    2026-12-04. The designated node founds only in a round where Discovery answered and
+    every peer it listed answered that it has no cluster. A failed lookup or a peer that
+    does not answer (DNS or TLS trouble) means another round, since that peer may run the
+    cluster. A single node with no peers still founds. A listed peer that never answers
+    blocks founding until it does or Discovery stops listing it.
+  - **Dead is final, and dead members go.** This amends "A dead node stays dead and stays
+    a learner, so it is replicated to if it comes back" of 2026-12-06 and "a dead stable
+    member still stays" of 2026-12-08. A node whose control state lists it dead refuses to
+    start (`is_member` fails: wipe the data directory to rejoin as a new node), and its
+    `announce` stops. The leader refuses `Join` for a dead node, and `Renew` for a dead or
+    unlisted one, before proposing, so a retrying zombie appends nothing to the log. The
+    leader removes every dead member that holds no shard and no vote, ephemeral or not, as
+    it removes a leaving one. Known gap: a node silent while it was declared dead does not
+    hold that entry, so it starts. Before its removal it learns it as a learner and its
+    `announce` stops; after it, it never learns, and its `announce` asks for a `Renew` the
+    leader refuses, every 5 s, until an operator wipes it.
+  - **Replicas stay members.** `Leave` is refused with `HoldsShard` while any replica set
+    names the node, and the leader does not remove such a node, leaving or dead: a
+    replica set is given once (ADR 0015), so one naming a removed node could never be
+    repaired. A leaving replica still exits once it owns and receives nothing; it stays
+    listed as leaving, and a learner, until replica sets can change.
+  - **Members without a learner.** The leader admits a node with `Join`, then adds its
+    learner. If it falls between the two and the joiner vanishes, the member was never
+    tracked. `maintain` now counts an alive member that is no voter, learner or leader as
+    silent from when it first sees it, and declares it dead after 5 s like any other.

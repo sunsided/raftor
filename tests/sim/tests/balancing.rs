@@ -64,7 +64,7 @@ fn shards_spread_to_every_node_one_handoff_at_a_time() {
         let mut formation = Formation::with_grains(seed)
             .balancing(Duration::from_millis(500), Duration::from_millis(250));
         for host in &HOSTS[..3] {
-            formation.add(host, *host == "node-1", static_discovery(&HOSTS));
+            formation.add(host, *host == "node-1", static_discovery(&HOSTS[..3]));
         }
         let mut peak = 0;
 

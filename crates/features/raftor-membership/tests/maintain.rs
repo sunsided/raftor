@@ -97,11 +97,11 @@ mod maintain {
         assert_eq!(plan(&view, &state, &silence(&view)), Plan::default());
     }
 
-    /// A dead ephemeral member that holds nothing is removed, while a dead stable one stays
-    /// a learner in case it comes back (issue #170). So is a learner the control state no
-    /// longer lists, whose removal from Raft failed after its `Leave`.
+    /// A dead member that holds nothing is removed, ephemeral (issue #170) or not: dead is
+    /// final. So is a learner the control state no longer lists, whose removal from Raft
+    /// failed after its `Leave`.
     #[test]
-    fn dead_ephemeral_members_are_removed() {
+    fn dead_members_are_removed() {
         let mut state = state(3, &[2, 3]);
         state
             .apply(4, Command::JoinEphemeral { node: NodeId(4) })
@@ -111,7 +111,7 @@ mod maintain {
         let view = view(&[1], &[2, 3, 4, 5]);
 
         let plan = plan(&view, &state, &silence(&view));
-        assert_eq!(plan.removed, [NodeId(4), NodeId(5)]);
+        assert_eq!(plan.removed, [NodeId(3), NodeId(4), NodeId(5)]);
     }
 
     /// With two nodes, one votes: the voter count stays odd.
@@ -154,7 +154,7 @@ mod maintain {
         );
     }
 
-    /// A node already dead is not declared again and gets no vote.
+    /// A node already dead is not declared again, gets no vote, and goes.
     #[test]
     fn dead_node_stays_out() {
         let mut state = state(3, &[2, 3]);
@@ -168,7 +168,7 @@ mod maintain {
             Plan {
                 dead: vec![],
                 voters: Some(ids(&[1])),
-                removed: vec![],
+                removed: vec![NodeId(3)],
             }
         );
     }

@@ -213,7 +213,7 @@ pub enum Rejection {
     DeadNode(NodeId),
     /// No shard starts at this hash.
     UnknownShard(u64),
-    /// The node still owns or receives this shard.
+    /// The node still owns, receives or replicates this shard.
     HoldsShard {
         /// The node.
         node: NodeId,
