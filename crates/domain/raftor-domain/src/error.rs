@@ -54,6 +54,24 @@ impl CallError<Infallible> {
 }
 
 impl<E> CallError<E> {
+    /// The variant's name, such as `"Timeout"`: a bounded value for metric attributes,
+    /// which neither the application error nor a transport reason may leak into.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Application(_) => "Application",
+            Self::Deadlock => "Deadlock",
+            Self::Timeout => "Timeout",
+            Self::Cancelled => "Cancelled",
+            Self::Unavailable => "Unavailable",
+            Self::VersionMismatch => "VersionMismatch",
+            Self::Poisoned => "Poisoned",
+            Self::Quarantined => "Quarantined",
+            Self::Overloaded => "Overloaded",
+            Self::Transport(_) => "Transport",
+        }
+    }
+
     /// The application error, or `infrastructure` applied to any other failure.
     ///
     /// A grain that forwards a callee's error type uses this to map runtime failures into

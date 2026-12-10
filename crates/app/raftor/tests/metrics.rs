@@ -1,5 +1,5 @@
-//! Per-grain-type metrics (E6 AC-5): each instrument records, and no data point carries a
-//! Grain Id.
+//! Per-grain-type metrics (E6 AC-5, issue #229): each instrument records, and no data point
+//! carries a Grain Id or a Grain Key.
 //!
 //! A test binary of its own: it installs the process-wide meter provider, which every node
 //! built in the same process would record into.
@@ -53,10 +53,29 @@ impl Relay {
     }
 }
 
-/// Activating, running turns, a deadlock, a poisoning and an idle deactivation each record
-/// a metric, and every data point carries the grain type as its only attribute.
+/// A grain whose activation hook always fails.
+#[derive(Default)]
+pub struct Broken;
+
+#[raftor::grain(type_id = 71, local)]
+impl Broken {
+    /// Fail.
+    #[activate]
+    fn on_activate(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) -> Result<(), String> {
+        Err("dependency down".into())
+    }
+
+    /// Never runs.
+    #[method(id = 1)]
+    fn ping(&mut self, _ctx: &mut ExclusiveContext<'_, Self>) {}
+}
+
+/// Activating, running turns, calls, a deadlock, a poisoning, failed activations with a
+/// quarantine and an idle deactivation each record a metric. Every data point carries the
+/// grain type, and no attribute outside the bounded set: never a Grain Id or a Grain Key
+/// (issue #229).
 #[tokio::test(start_paused = true)]
-async fn metrics_carry_the_grain_type_only() {
+async fn metrics_carry_bounded_attributes_only() {
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
         .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -69,6 +88,7 @@ async fn metrics_carry_the_grain_type_only() {
             ..Config::default()
         })
         .grain::<Relay>()
+        .grain::<Broken>()
         .build();
 
     let relay: RelayRef = node.get(1);
@@ -80,6 +100,11 @@ async fn metrics_carry_the_grain_type_only() {
     );
     let poisoned: RelayRef = node.get(3);
     assert_eq!(poisoned.explode().await, Err(CallError::Poisoned));
+    let broken: BrokenRef = node.get(1);
+    for _ in 0..3 {
+        assert_eq!(broken.ping().await, Err(CallError::Poisoned));
+    }
+    assert_eq!(broken.ping().await, Err(CallError::Quarantined));
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(node.activation_count(), 0, "the idle activations went");
 
@@ -87,20 +112,46 @@ async fn metrics_carry_the_grain_type_only() {
     let finished = exporter.get_finished_metrics().unwrap();
     let names: BTreeSet<&str> = metrics(&finished).map(|(name, _)| name).collect();
     let expected = [
+        "raftor.activation.failures",
         "raftor.activations",
+        "raftor.activations.live",
+        "raftor.calls.client",
+        "raftor.calls.server",
+        "raftor.commit.duration",
         "raftor.deactivations",
         "raftor.deadlocks",
+        "raftor.mailbox.depth",
         "raftor.poisonings",
+        "raftor.quarantines",
+        "raftor.storage.duration",
         "raftor.turn.duration",
         "raftor.turn.queue_wait",
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
-    let keys: BTreeSet<String> = metrics(&finished)
-        .flat_map(|(_, data)| attribute_keys(data))
-        .collect();
-    assert_eq!(keys, BTreeSet::from(["grain_type".to_owned()]));
+    assert_bounded(&finished);
 }
+
+/// Assert that every data point in `exported` carries the grain type and no attribute key
+/// outside [`BOUNDED`].
+fn assert_bounded(exported: &[ResourceMetrics]) {
+    for (name, data) in metrics(exported) {
+        for keys in attribute_keys(data) {
+            assert!(
+                keys.contains("grain_type"),
+                "{name} has a data point without the grain type: {keys:?}"
+            );
+            assert!(
+                keys.iter().all(|key| BOUNDED.contains(&key.as_str())),
+                "{name} carries an attribute outside the bounded set: {keys:?}"
+            );
+        }
+    }
+}
+
+/// Every attribute key Raftor's metrics may carry: each has a bounded set of values, and
+/// none is a Grain Id or a Grain Key.
+const BOUNDED: [&str; 6] = ["grain_type", "method", "error", "op", "outcome", "missed"];
 
 /// Every metric in `exported`, by name.
 fn metrics(exported: &[ResourceMetrics]) -> impl Iterator<Item = (&str, &AggregatedMetrics)> {
@@ -111,23 +162,29 @@ fn metrics(exported: &[ResourceMetrics]) -> impl Iterator<Item = (&str, &Aggrega
         .map(|metric| (metric.name(), metric.data()))
 }
 
-/// The attribute keys of every data point of `data`, for the counters and histograms
-/// Raftor records; a description of `data` for any other kind.
-fn attribute_keys(data: &AggregatedMetrics) -> Vec<String> {
-    let keys = |attributes: Vec<&opentelemetry::KeyValue>| -> Vec<String> {
+/// The attribute keys of each data point of `data`, for the counters, gauges and
+/// histograms Raftor records; a description of `data` for any other kind.
+fn attribute_keys(data: &AggregatedMetrics) -> Vec<BTreeSet<String>> {
+    let keys = |attributes: Vec<&opentelemetry::KeyValue>| -> BTreeSet<String> {
         attributes.iter().map(|kv| kv.key.to_string()).collect()
     };
 
     match data {
         AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
             .data_points()
-            .flat_map(|point| keys(point.attributes().collect()))
+            .map(|point| keys(point.attributes().collect()))
+            .collect(),
+        AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
+            .data_points()
+            .map(|point| keys(point.attributes().collect()))
             .collect(),
         AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
             .data_points()
-            .flat_map(|point| keys(point.attributes().collect()))
+            .map(|point| keys(point.attributes().collect()))
             .collect(),
-        // Fails the comparison with the expected keys.
-        other => vec![format!("an unexpected metric kind: {other:?}")],
+        // Fails the check for the grain type.
+        other => vec![BTreeSet::from([format!(
+            "an unexpected metric kind: {other:?}"
+        )])],
     }
 }

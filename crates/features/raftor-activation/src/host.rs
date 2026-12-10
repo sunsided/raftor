@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::time::Duration;
 
+use opentelemetry::metrics::Counter;
 use raftor_domain::BoxFuture;
 use raftor_domain::CallChain;
 use raftor_domain::CallError;
@@ -91,6 +92,9 @@ trait ErasedArena: Send + Sync {
     /// How many activations exist.
     fn activation_count(&self) -> usize;
 
+    /// The most turns queued at one activation; see [`Arena::deepest_mailbox`].
+    fn deepest_mailbox(&self) -> usize;
+
     /// Whether `id` has an activation here, or a migration context waiting for one.
     fn is_active(&self, id: &GrainId) -> bool;
 
@@ -148,6 +152,10 @@ impl<G: Grain> ErasedArena for Arena<G> {
 
     fn activation_count(&self) -> usize {
         Arena::activation_count(self)
+    }
+
+    fn deepest_mailbox(&self) -> usize {
+        Arena::deepest_mailbox(self)
     }
 
     fn take_calls(&self) -> Vec<(u64, u64)> {
@@ -241,6 +249,8 @@ impl<G: Grain> ErasedArena for Arena<G> {
             timeout: call.timeout.map_or(own, |timeout| timeout.min(own)),
             inbox: Some(self),
             reference: PhantomData,
+            // The caller's node counts the call; here the turn does.
+            client_calls: None,
         };
 
         G::Ref::call_encoded(target, call.method, &call.args)
@@ -409,8 +419,10 @@ impl HostBuilder {
                 remote,
                 reminders: reminders.clone(),
                 config,
+                client_calls: crate::metrics::client_calls(),
             }
         });
+        crate::metrics::observe(&Arc::downgrade(&host));
         for arena in host.by_grain_type.values() {
             Arc::clone(arena).start_sweeper();
         }
@@ -471,7 +483,7 @@ async fn watch_pauses(host: Weak<Host>, lease: Arc<dyn Lease>, runtime: RuntimeR
             .read()
             .saturating_duration_since(before)
             .saturating_sub(TICK);
-        delays.record(late.as_secs_f64() * 1_000.0, &[]);
+        delays.record(late.as_secs_f64(), &[]);
         if late > PAUSED {
             tracing::warn!(
                 ?late,
@@ -496,6 +508,8 @@ pub struct Host {
     reminders: Option<Arc<dyn ReminderStorage>>,
     /// Shared settings.
     config: Config,
+    /// The calls references taken here made, by result (`raftor.calls.client`).
+    client_calls: Counter<u64>,
 }
 
 impl Host {
@@ -688,6 +702,7 @@ impl Host {
             outbox,
             remote: self.remote.clone(),
             reference: PhantomData,
+            client_calls: Some(self.client_calls.clone()),
         })
     }
 
@@ -798,6 +813,14 @@ impl Host {
             .map(|(&grain_type, arena)| (grain_type, arena.activation_count()))
             .collect()
     }
+
+    /// The most turns queued at one activation, of each registered grain type.
+    pub(crate) fn deepest_mailboxes(&self) -> std::collections::BTreeMap<GrainTypeId, usize> {
+        self.by_grain_type
+            .iter()
+            .map(|(&grain_type, arena)| (grain_type, arena.deepest_mailbox()))
+            .collect()
+    }
 }
 
 /// Where a [`GrainRef`] queues calls to grains hosted here: the arena of the grain type.
@@ -850,6 +873,9 @@ pub struct GrainRef<R: Reference> {
     /// How long a call waits for its reply: the host's call timeout, or less for a call
     /// that arrived from another node with less time left.
     timeout: Duration,
+    /// Where [`GrainRef::invoke`] counts its calls; `None` for a call that arrived from
+    /// another node, which the caller's node counts.
+    client_calls: Option<Counter<u64>>,
 }
 
 impl<R: Reference> Clone for GrainRef<R> {
@@ -865,6 +891,7 @@ impl<R: Reference> Clone for GrainRef<R> {
             outbox: self.outbox.clone(),
             remote: self.remote.clone(),
             timeout: self.timeout,
+            client_calls: self.client_calls.clone(),
         }
     }
 }
@@ -992,12 +1019,17 @@ impl<R: Reference> GrainRef<R> {
         let control = CallControl::new(runtime.read().checked_add(timeout));
         let (deadline, token) = (control.deadline, control.token.clone());
         let (replier, reply) = tokio::sync::oneshot::channel();
-        let queued = self.call(make(replier), control);
+        let request = make(replier);
+        let counted = self
+            .client_calls
+            .clone()
+            .map(|calls| (calls, self.id.type_id, R::method_id(&request)));
+        let queued = self.call(request, control);
         // Cancels the turn if the caller stops waiting before the reply arrives, including
         // when the future is dropped without ever being polled.
         let cancel_on_drop = token.drop_guard();
 
-        async move {
+        let call = async move {
             queued.map_err(CallError::widen)?;
             let remaining =
                 deadline.map(|deadline| deadline.saturating_duration_since(runtime.read()));
@@ -1018,6 +1050,15 @@ impl<R: Reference> GrainRef<R> {
                     CallError::Poisoned
                 })
             })
+        };
+
+        async move {
+            let result = call.await;
+            if let Some((calls, grain_type, method)) = counted {
+                crate::metrics::record_client_call(&calls, grain_type, method, &result);
+            }
+
+            result
         }
     }
 }
@@ -1098,6 +1139,16 @@ impl CallControl {
             biased;
             () = self.token.cancelled() => {}
             () = sleep_or_forever(runtime, remaining) => self.token.cancel(),
+        }
+    }
+
+    /// What the caller of a call that is over at `now` sees: [`CallError::Timeout`] past
+    /// its deadline, [`CallError::Cancelled`] otherwise.
+    pub(crate) fn ended_as(&self, now: Instant) -> CallError {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            CallError::Timeout
+        } else {
+            CallError::Cancelled
         }
     }
 

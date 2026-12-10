@@ -288,6 +288,8 @@ impl<G: Grain> Arena<G> {
 
         let mut inner = lock(&self.inner);
         if let Some(refusal) = self.refusal(&inner, &id, G::kind(&request), &chain, now) {
+            let method = G::Ref::method_id(&request);
+            self.metrics.served(method, Some(refusal.name()));
             return Err(refusal);
         }
 
@@ -350,6 +352,7 @@ impl<G: Grain> Arena<G> {
         // One-way messages never expire, so a faster sender would grow the queue without
         // bound.
         if entry.is_some_and(|entry| entry.queue.len() >= self.config.mailbox_capacity) {
+            self.metrics.mailbox_rejected();
             return Some(CallError::Unavailable);
         }
 
@@ -406,6 +409,7 @@ impl<G: Grain> Arena<G> {
             if let Some(refusal) = self.refusal(&inner, &id, TurnKind::Exclusive, &chain, now) {
                 Err(refusal)
             } else {
+                self.metrics.reminder_fired(missed > 0);
                 let entry = Self::entry(&mut inner, &id, now);
                 entry.last_call = now;
                 let deadline = now.checked_add(self.config.call_timeout);
@@ -624,7 +628,10 @@ impl<G: Grain> Arena<G> {
     pub(crate) fn adopt(&self, id: &GrainId, context: Option<Vec<u8>>) {
         let mut inner = lock(&self.inner);
         match context {
-            Some(context) => inner.contexts.insert(id.clone(), context),
+            Some(context) => {
+                self.metrics.migrated();
+                inner.contexts.insert(id.clone(), context)
+            }
             None => inner.contexts.remove(id),
         };
     }
@@ -642,6 +649,18 @@ impl<G: Grain> Arena<G> {
     /// How many activations exist, parked or running.
     pub(crate) fn activation_count(&self) -> usize {
         lock(&self.inner).entries.len()
+    }
+
+    /// The most turns queued at one activation; 0 without activations.
+    pub(crate) fn deepest_mailbox(&self) -> usize {
+        let inner = lock(&self.inner);
+
+        inner
+            .entries
+            .values()
+            .map(|entry| entry.queue.len())
+            .max()
+            .unwrap_or_default()
     }
 
     /// Whether `id` has an activation, parked or running, or a migration context waiting
@@ -770,7 +789,10 @@ impl<G: Grain> Arena<G> {
         let queued = entry.into_iter().flat_map(|entry| entry.queue);
         for envelope in held.into_iter().chain(queued) {
             if let Envelope::Call { request, .. } = envelope {
-                G::Ref::fail(request, CallError::Unavailable);
+                let refusal = CallError::Unavailable;
+                self.metrics
+                    .served(G::Ref::method_id(&request), Some(refusal.name()));
+                G::Ref::fail(request, refusal);
             }
         }
     }
@@ -788,10 +810,19 @@ impl<G: Grain> Arena<G> {
             .or_insert((Failures::default(), now));
         failures.record_failure(now, &self.config.quarantine);
         *last = now;
+        self.metrics.activation_failed(failures.is_quarantined(now));
         tracing::warn!(grain = %id, failures = failures.consecutive(), "activation failed");
         drop(inner);
 
-        drop(entry);
+        // The callers see their reply channels close as Poisoned; count it as served so.
+        let poisoned: CallError = CallError::Poisoned;
+        let queued = entry.into_iter().flat_map(|entry| entry.queue);
+        for envelope in queued {
+            if let Envelope::Call { request, .. } = &envelope {
+                self.metrics
+                    .served(G::Ref::method_id(request), Some(poisoned.name()));
+            }
+        }
     }
 }
 
