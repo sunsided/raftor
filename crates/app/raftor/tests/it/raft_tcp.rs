@@ -621,6 +621,21 @@ async fn a_dead_node_stays_out() {
     );
 }
 
+/// A follower sends a renewal it does not list on to the leader instead of refusing it: a
+/// node that just joined asks itself first, before its own state lists it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_forwards_a_renewal_it_does_not_list() {
+    let (_files, security) = tls();
+    let members = cluster(&security).await;
+    let follower = &members[1].control;
+
+    let asked = follower.renew(NodeId(9), 1).await.unwrap();
+    assert!(
+        matches!(asked, Admission::NotLeader { leader: Some(_) }),
+        "the follower answered {asked:?}"
+    );
+}
+
 /// A raw cluster connection to `address` from node `node`, stating `cluster`, past the
 /// handshake; it bypasses the node's own rules, as a peer that ignores them would.
 pub(crate) async fn raw(

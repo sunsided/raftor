@@ -320,7 +320,10 @@ impl<C: ControlConfig> ControlNode for RaftControlNode<C> {
         Box::pin(async move {
             self.refuse_dead(node)?;
             // So is a dead node the leader removed since: it is no learner and never learns.
-            if self.current().status(node).is_none() {
+            // Only the leader may judge that. A node that just joined asks itself first, and
+            // its own state may not list it yet; it must get NotLeader and forward the renewal.
+            let leads = self.raft.metrics().borrow_watched().state == ServerState::Leader;
+            if leads && self.current().status(node).is_none() {
                 return Err(io::Error::other(Rejection::UnknownNode(node)));
             }
             match self
