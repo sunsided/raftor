@@ -47,12 +47,17 @@ impl GitHub {
     ///
     /// # Errors
     ///
-    /// When the system has no usable root certificates.
+    /// When the system has no usable root certificates; the error says why.
     pub fn from_env() -> Result<Self, Box<dyn Error>> {
+        let native = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let (_, unparsable) = roots.add_parsable_certificates(native.certs);
         if roots.is_empty() {
-            return Err("no system root certificates found".into());
+            return Err(format!(
+                "no usable system root certificates: {unparsable} did not parse, loading failed with {:?}",
+                native.errors
+            )
+            .into());
         }
         let config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
             .with_safe_default_protocol_versions()?
@@ -71,8 +76,13 @@ impl GitHub {
         let tls = self.tls.connect(ServerName::try_from(HOST)?, tcp).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-        // The connection serves this one request and ends with it.
-        tokio::spawn(connection);
+        // The connection serves this one request and ends with it. The request sees a failed
+        // connection as its own error; this says why.
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("connection to {HOST} failed: {error}");
+            }
+        });
 
         let mut request = Request::get(format!("/repos/{name}"))
             .header(header::HOST, HOST)
