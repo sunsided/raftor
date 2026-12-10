@@ -175,6 +175,12 @@ impl From<&str> for GrainKey {
     }
 }
 
+impl From<String> for GrainKey {
+    fn from(key: String) -> Self {
+        Self::from_str(&key)
+    }
+}
+
 impl From<Uuid> for GrainKey {
     fn from(key: Uuid) -> Self {
         Self::from_uuid(key)
@@ -271,6 +277,12 @@ mod tests {
     #[test]
     fn key_kinds_do_not_collide() {
         assert_ne!(GrainKey::from_u64(7), GrainKey::from_str("7"));
+    }
+
+    /// An owned string gives the same key as its borrowed form.
+    #[test]
+    fn owned_string_key_matches_str_key() {
+        assert_eq!(GrainKey::from(String::from("a/b")), GrainKey::from("a/b"));
     }
 
     /// Integer keys sort numerically.
