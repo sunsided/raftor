@@ -13,6 +13,7 @@
 //! phase ends no other reference to the body remains, so the next exclusive turn can take
 //! `&mut` through [`Arc::get_mut`].
 
+use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use raftor_domain::CallChain;
 use raftor_domain::CallError;
 use raftor_domain::Epoch;
 use raftor_domain::GrainId;
+use raftor_domain::MethodId;
 use raftor_rt::RuntimeRef;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
@@ -33,6 +35,7 @@ use tracing::Instrument;
 use crate::ExclusiveContext;
 use crate::Grain;
 use crate::Reference as _;
+use crate::Reply;
 use crate::SharedContext;
 use crate::arena::Arena;
 use crate::arena::Body;
@@ -42,6 +45,7 @@ use crate::context::Staged;
 use crate::context::TurnEnv;
 use crate::context::staged_value;
 use crate::host::CallControl;
+use crate::metrics::StorageOp;
 
 /// Run the activation of `id` until its queue is empty.
 pub(crate) async fn run<G: Grain>(arena: Arc<Arena<G>>, id: GrainId) {
@@ -159,8 +163,9 @@ impl<G: Grain> Activation<G> {
         let body = Arc::get_mut(self.body.as_mut().expect("loaded before the turn"))
             .expect("no shared turn holds the body during an exclusive turn");
 
+        let method = method_of::<G>(&envelope);
         let started = self.arena.runtime().read();
-        let healthy = run_exclusive(&self.arena, &self.id, body, envelope)
+        let ended = run_exclusive(&self.arena, &self.id, body, envelope)
             .instrument(span)
             .await;
         let elapsed = self
@@ -168,8 +173,13 @@ impl<G: Grain> Activation<G> {
             .runtime()
             .read()
             .saturating_duration_since(started);
-        self.arena.metrics().turn(elapsed);
-        if !healthy {
+        let metrics = self.arena.metrics();
+        metrics.turn(elapsed, method);
+        if let Some(method) = method {
+            metrics.served(method, ended.error);
+        }
+
+        if !ended.healthy {
             self.poison();
         }
     }
@@ -303,21 +313,55 @@ enum Hook {
     Reminder(String, u64, tokio::sync::oneshot::Sender<bool>),
 }
 
+/// The method id of a call's `envelope`; `None` for a timer or a reminder.
+fn method_of<G: Grain>(envelope: &Envelope<G>) -> Option<MethodId> {
+    match envelope {
+        Envelope::Call { request, .. } => Some(G::Ref::method_id(request)),
+        Envelope::Timer(_) | Envelope::Reminder { .. } => None,
+    }
+}
+
+/// How an exclusive turn ended.
+struct Ended {
+    /// Whether the activation stays usable: `false` when the turn panicked, overran its
+    /// grace period or its commit failed, so that it must be poisoned.
+    healthy: bool,
+    /// The [`CallError::name`] of what the caller got; `None` for a success, and for a
+    /// timer or a reminder.
+    error: Option<&'static str>,
+}
+
+impl Ended {
+    /// A turn that left the activation usable, with its caller's `error`.
+    fn healthy(error: Option<&'static str>) -> Self {
+        Self {
+            healthy: true,
+            error,
+        }
+    }
+
+    /// A turn after which the activation must be poisoned, with its caller's `error`.
+    fn poisoning(error: &CallError) -> Self {
+        Self {
+            healthy: false,
+            error: Some(error.name()),
+        }
+    }
+}
+
 /// Run an exclusive turn on `body`, commit, and release or fail its reply.
-///
-/// Returns `false` when the turn panicked or its commit failed, so that the activation must
-/// be poisoned.
 async fn run_exclusive<G: Grain>(
     arena: &Arc<Arena<G>>,
     id: &GrainId,
     body: &mut Body<G>,
     envelope: Envelope<G>,
-) -> bool {
+) -> Ended {
     let Body { grain, state } = body;
     let (chain, control, request, hook) = unpack(envelope);
     // Nobody waits for a call that ended while it was queued; skip it.
-    if control.is_over(arena.runtime().read()) {
-        return true;
+    let now = arena.runtime().read();
+    if control.is_over(now) {
+        return Ended::healthy(Some(control.ended_as(now).name()));
     }
 
     let mut ctx = ExclusiveContext::new(env(arena, id, chain, &control), state);
@@ -345,32 +389,51 @@ async fn run_exclusive<G: Grain>(
             // Dropping the turn drops its request and reply channel; staged changes are lost
             // with the poisoned body.
             tracing::warn!(grain = %id, "exclusive turn ran past its cancellation grace period");
-            return false;
+            return Ended::poisoning(&control.ended_as(arena.runtime().read()));
         }
     };
 
     // A panic drops the request and its reply channel: the caller sees `Poisoned`.
-    let Ok(mut reply) = ran else { return false };
-    // No output gate for unconfirmed grains: the reply leaves before the commit.
-    if G::UNCONFIRMED
-        && let Some(early) = reply.take()
-    {
-        early.deliver();
-    }
-
-    let committed = ctx.finish().await;
+    let Ok(reply) = ran else {
+        return Ended::poisoning(&CallError::Poisoned);
+    };
+    let (committed, error) = commit(arena, ctx, reply).await;
     if let Some(done) = done {
         // The firing may have stopped waiting; then nobody needs to know.
         done.send(committed).ok();
     }
 
-    match reply {
-        Some(reply) if committed => reply.deliver(),
-        Some(reply) => reply.fail(CallError::Poisoned),
-        None => {}
+    Ended {
+        healthy: committed,
+        error,
     }
+}
 
-    committed
+/// Commit the turn of `ctx`, timed as `raftor.commit.duration`, and release or fail its
+/// `reply`. Returns whether it committed, and the [`CallError::name`] of what the caller got.
+async fn commit<G: Grain>(
+    arena: &Arena<G>,
+    mut ctx: ExclusiveContext<'_, G>,
+    mut reply: Option<Reply>,
+) -> (bool, Option<&'static str>) {
+    // No output gate for unconfirmed grains: the reply leaves before the commit.
+    let early = if G::UNCONFIRMED {
+        reply.take().and_then(Reply::deliver)
+    } else {
+        None
+    };
+
+    let started = arena.runtime().read();
+    let committed = ctx.finish().await;
+    let elapsed = arena.runtime().read().saturating_duration_since(started);
+    arena.metrics().committed(elapsed);
+    let error = match reply {
+        Some(reply) if committed => reply.deliver(),
+        Some(reply) => Some(reply.fail(CallError::Poisoned)),
+        None => early,
+    };
+
+    (committed, error)
 }
 
 /// Run one shared turn and send its reply. Returns whether it panicked.
@@ -390,8 +453,13 @@ async fn shared_turn<G: Grain>(
     else {
         unreachable!("timers run as exclusive turns");
     };
+    let method = G::Ref::method_id(&request);
     let runtime = arena.runtime().clone();
-    if control.is_over(runtime.read()) {
+    let now = runtime.read();
+    if control.is_over(now) {
+        arena
+            .metrics()
+            .served(method, Some(control.ended_as(now).name()));
         return false;
     }
 
@@ -400,21 +468,21 @@ async fn shared_turn<G: Grain>(
         .catch_unwind()
         .instrument(span);
     let started = runtime.read();
-    let panicked = tokio::select! {
+    let (panicked, error) = tokio::select! {
         biased;
         ran = turn => match ran {
-            Ok(reply) => {
-                reply.deliver();
-                false
-            }
-            Err(_) => true,
+            Ok(reply) => (false, reply.deliver()),
+            Err(_) => (true, Some(CallError::<Infallible>::Poisoned.name())),
         },
         // Shared turns stage nothing, so dropping one at once is safe (ADR 0006).
-        () = control.stopped(&runtime) => false,
+        () = control.stopped(&runtime) => (false, Some(control.ended_as(runtime.read()).name())),
     };
-    arena
-        .metrics()
-        .turn(runtime.read().saturating_duration_since(started));
+    let metrics = arena.metrics();
+    metrics.turn(
+        runtime.read().saturating_duration_since(started),
+        Some(method),
+    );
+    metrics.served(method, error);
 
     panicked
 }
@@ -432,7 +500,11 @@ async fn load<G: Grain>(
     id: &GrainId,
     epoch: Epoch,
 ) -> Result<Body<G>, String> {
-    let stored = arena.storage().read(id).await.map_err(|e| e.to_string())?;
+    let started = arena.runtime().read();
+    let stored = arena.storage().read(id).await;
+    let elapsed = arena.runtime().read().saturating_duration_since(started);
+    arena.metrics().storage(StorageOp::Read, elapsed, &stored);
+    let stored = stored.map_err(|e| e.to_string())?;
     let state = match stored {
         Some(stored) => {
             let value = G::State::decode(&stored.data).map_err(|e| e.to_string())?;
@@ -511,13 +583,14 @@ fn turn_span<G: Grain>(arena: &Arena<G>, id: &GrainId, envelope: &Envelope<G>) -
             ..
         } => {
             let wait = arena.runtime().read().saturating_duration_since(*queued);
-            arena.metrics().queued(wait);
+            let method = G::Ref::method_id(request);
+            arena.metrics().queued(wait, method);
             let span = tracing::debug_span!(
                 parent: caller,
                 "turn",
                 grain = %id,
                 grain_type = id.type_id.0,
-                method = G::Ref::method_id(request).0,
+                method = method.0,
                 kind = ?G::kind(request),
                 queue_ms = wait.as_secs_f64() * 1_000.0,
             );

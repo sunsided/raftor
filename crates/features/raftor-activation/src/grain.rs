@@ -139,7 +139,8 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
-    Reply::new(move |failure| {
+    let outcome = result.as_ref().err().map(CallError::name);
+    let mut reply = Reply::new(move |failure| {
         // The caller may have stopped waiting; then nobody needs the reply.
         replier
             .send(match failure {
@@ -147,29 +148,45 @@ where
                 None => result,
             })
             .ok();
-    })
+    });
+    reply.error = outcome;
+
+    reply
 }
 
 /// A turn's result, not yet sent to its caller.
 ///
 /// The output gate (ADR 0004) holds it until the turn's commit point, then sends
 /// the result, or an infrastructure error in its place if the commit failed.
-pub struct Reply(Box<dyn FnOnce(Option<CallError>) + Send>);
+pub struct Reply {
+    /// Sends the turn's result for `None`, or the error in its place.
+    send: Box<dyn FnOnce(Option<CallError>) + Send>,
+    /// The [`CallError::name`] of the turn's result; `None` when it succeeded, or when
+    /// [`Reply::new`] does not know.
+    error: Option<&'static str>,
+}
 
 impl Reply {
     /// Wrap `send`, which receives `None` to send the turn's own result or `Some(error)` to
     /// send `error` instead.
     pub fn new(send: impl FnOnce(Option<CallError>) + Send + 'static) -> Self {
-        Self(Box::new(send))
+        Self {
+            send: Box::new(send),
+            error: None,
+        }
     }
 
-    /// Send the turn's result to the caller.
-    pub(crate) fn deliver(self) {
-        (self.0)(None);
+    /// Send the turn's result to the caller. Returns its [`CallError::name`], `None` for
+    /// a success.
+    pub(crate) fn deliver(self) -> Option<&'static str> {
+        (self.send)(None);
+        self.error
     }
 
-    /// Send `error` to the caller instead of the turn's result.
-    pub(crate) fn fail(self, error: CallError<Infallible>) {
-        (self.0)(Some(error));
+    /// Send `error` to the caller instead of the turn's result. Returns its name.
+    pub(crate) fn fail(self, error: CallError<Infallible>) -> &'static str {
+        let name = error.name();
+        (self.send)(Some(error));
+        name
     }
 }

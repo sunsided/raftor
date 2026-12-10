@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Grain;
 use crate::Reference;
 use crate::arena::Arena;
+use crate::metrics::StorageOp;
 use crate::outbox::Outbox;
 
 /// A grain's state as one turn sees it: the last committed value plus staged changes.
@@ -67,10 +68,14 @@ impl<S: Message> Staged<S> {
             return Ok(());
         }
 
-        let etag = arena
+        let started = arena.runtime().read();
+        let written = arena
             .storage()
             .write(id, self.value.encode(), self.etag, self.epoch)
-            .await?;
+            .await;
+        let elapsed = arena.runtime().read().saturating_duration_since(started);
+        arena.metrics().storage(StorageOp::Write, elapsed, &written);
+        let etag = written?;
         self.etag = Some(etag);
         self.dirty = false;
 

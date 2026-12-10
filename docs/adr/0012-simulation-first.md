@@ -65,3 +65,20 @@ labelled by Grain Id.
   an `activate` span under the first call that needed it, so a cold start's storage read
   is part of that call's trace; a one-way message, timer or reminder that activates a
   grain still starts a root span. The commit's Output Gate wait is not recorded yet.
+- 2026-12-10: Metrics per grain type, phase 1 of issue #229. This supersedes "milliseconds"
+  and "the only attribute" in the amendment of 2026-12-07.
+  - Durations are in seconds, with explicit buckets from 100 µs to 30 s:
+    `raftor.turn.duration`, `raftor.turn.queue_wait`, `raftor.runtime.tick_delay`, and the
+    new `raftor.storage.duration` (`op` = `read` or `write`, `outcome` = `ok`, `conflict`
+    or `unavailable`) and `raftor.commit.duration` (the commit point of exclusive turns,
+    which is the wait the Output Gate puts on replies).
+  - New counters: `raftor.activation.failures`, `raftor.quarantines` (failures that start
+    or extend one), `raftor.mailbox.rejected`, `raftor.reminders.fired` (`missed`: whether
+    earlier ticks did not fire), `raftor.migrations` (grains that moved here with their
+    context), `raftor.calls.server` and `raftor.calls.client`.
+  - New gauges, observed per node: `raftor.activations.live` and `raftor.mailbox.depth`
+    (the most turns queued at one activation of the type).
+  - Turn duration, queue wait and the call counters carry `method`, the declared method id.
+    The call counters carry `error`: the `CallError` variant name, or `ok`.
+  - Every data point carries `grain_type`. Attributes take only bounded values: never a
+    Grain Id or a Grain Key. `tests/metrics.rs` pins the allowed attribute keys.
