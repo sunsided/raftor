@@ -9,6 +9,8 @@ use openraft::RaftLogReader;
 use openraft::StorageError;
 use openraft::Vote;
 use openraft::alias::LogIdOf;
+use openraft::alias::SnapshotMetaOf;
+use openraft::alias::StoredMembershipOf;
 use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::storage::RaftLogStorage;
@@ -23,6 +25,7 @@ use openraft_memstore::TypeConfig;
 use tempfile::TempDir;
 
 use crate::FjallLogStore;
+use crate::SnapshotKeeper;
 
 /// Builds a `FjallLogStore` in a fresh temporary directory.
 ///
@@ -214,6 +217,71 @@ fn test_reopen_reads_back_vote_and_logs() {
             );
         }
     });
+}
+
+#[test]
+fn many_appends_in_flight_complete_and_are_durable() {
+    TypeConfig::run(async {
+        let temp_dir = TempDir::new().unwrap();
+
+        tracing::info!("--- append 500 entries one by one without waiting, drop the store");
+        let mut flushed = Vec::new();
+        {
+            let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+            for index in 1..=500 {
+                let (tx, rx) = TypeConfig::oneshot();
+                let entry = blank_ent::<TypeConfig>(1, 2, index);
+                store.append([entry], IOFlushed::signal(tx)).await.unwrap();
+                flushed.push(rx);
+            }
+        }
+
+        tracing::info!("--- dropping the store completed every queued append");
+        for rx in flushed {
+            rx.await.unwrap().unwrap();
+        }
+
+        tracing::info!("--- reopen: every appended entry is read back");
+        let mut store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+        let entries = store.try_get_log_entries(..).await.unwrap();
+        assert_eq!(
+            (1..=500).collect::<Vec<_>>(),
+            entries.iter().map(RaftEntry::index).collect::<Vec<_>>()
+        );
+    });
+}
+
+#[test]
+fn keeper_saves_meta_and_data_after_the_format_byte() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = FjallLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+    let snapshots = store.snapshots().unwrap();
+    let mut keeper = SnapshotKeeper::<TypeConfig>::with_store(snapshots.clone(), 3..=5).unwrap();
+    let meta = SnapshotMetaOf::<TypeConfig> {
+        last_log_id: Some(log_id::<TypeConfig>(1, 2, 3)),
+        last_membership: StoredMembershipOf::<TypeConfig>::default(),
+    };
+    keeper.keep(meta.clone(), vec![5, 9]).unwrap();
+
+    // The layout the state machines wrote before the keeper: the format byte, then a
+    // postcard struct of the meta and the data, which is their encodings in a row.
+    let mut saved = vec![5];
+    saved.extend(postcard::to_allocvec(&meta).unwrap());
+    saved.extend(postcard::to_allocvec(&vec![5_u8, 9]).unwrap());
+    assert_eq!(Some(saved.clone()), snapshots.load().unwrap());
+
+    saved[0] = 3;
+    snapshots.save(&saved).unwrap();
+    let older = SnapshotKeeper::<TypeConfig>::with_store(snapshots.clone(), 3..=5).unwrap();
+    assert_eq!(Some([5, 9].as_slice()), older.data());
+    assert_eq!(meta, older.current().unwrap().meta);
+
+    saved[0] = 6;
+    snapshots.save(&saved).unwrap();
+    let err = SnapshotKeeper::<TypeConfig>::with_store(snapshots, 3..=5)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]

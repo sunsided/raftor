@@ -2,6 +2,7 @@
 
 use std::io;
 use std::io::Cursor;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -31,7 +32,10 @@ use raftor_domain::control::Command;
 use raftor_domain::control::ControlState;
 use raftor_domain::control::ControlView;
 use raftor_domain::control::Rejection;
+use raftor_raft_store::SnapshotKeeper;
 use raftor_raft_store::SnapshotStore;
+use raftor_raft_store::decode_snapshot;
+use raftor_raft_store::encode_snapshot;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -119,23 +123,17 @@ impl<C: ControlConfig> Default for Applied<C> {
     }
 }
 
-/// The latest snapshot built or installed; also what a [`SnapshotStore`] holds, after the
-/// [`SNAPSHOT_FORMAT`] byte.
-#[derive(Serialize, Deserialize)]
-#[serde(bound = "")]
-struct StoredSnapshot<C: ControlConfig> {
-    /// What the snapshot covers.
-    meta: SnapshotMetaOf<C>,
-    /// [`SNAPSHOT_FORMAT`], then the postcard encoding of [`Applied`].
-    data: Vec<u8>,
-}
+/// Every format a saved snapshot may be in; a [`SnapshotStore`] holds it after one of these
+/// bytes, as every format encodes the snapshot's meta and data alike.
+const SNAPSHOT_FORMATS: RangeInclusive<u8> = FORMAT_BEFORE_VERSIONS..=SNAPSHOT_FORMAT;
 
 /// The state machine and its latest snapshot, behind one lock.
 struct Inner<C: ControlConfig> {
     /// The applied state.
     applied: Applied<C>,
-    /// The latest snapshot; `None` until one is built or installed.
-    snapshot: Option<StoredSnapshot<C>>,
+    /// The latest snapshot, whose data is [`SNAPSHOT_FORMAT`], then the postcard encoding
+    /// of [`Applied`].
+    snapshots: SnapshotKeeper<C>,
 }
 
 /// What every clone of a [`ControlStateMachine`] shares.
@@ -144,8 +142,6 @@ struct Shared<C: ControlConfig> {
     inner: Mutex<Inner<C>>,
     /// The state after every applied command, for [`ControlView`].
     published: watch::Sender<Arc<ControlState>>,
-    /// Where snapshots are saved; `None` keeps them in memory only.
-    store: Option<SnapshotStore>,
     /// Applying waits while this is held ([`ControlStateMachine::stall_apply`]).
     gate: Arc<futures_util::lock::Mutex<()>>,
 }
@@ -168,10 +164,9 @@ impl<C: ControlConfig> Default for ControlStateMachine<C> {
         Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 applied: Applied::default(),
-                snapshot: None,
+                snapshots: SnapshotKeeper::in_memory(SNAPSHOT_FORMATS),
             }),
             published: watch::Sender::new(Arc::new(ControlState::default())),
-            store: None,
             gate: Arc::default(),
         }))
     }
@@ -188,20 +183,16 @@ impl<C: ControlConfig> ControlStateMachine<C> {
     ///
     /// Fails when the saved snapshot cannot be read or decoded.
     pub fn with_store(store: SnapshotStore) -> io::Result<Self> {
-        let saved = store
-            .load()?
-            .map(|bytes| decode::<StoredSnapshot<C>>(&bytes))
-            .transpose()?;
-        let (applied, snapshot) = match saved {
-            Some(snapshot) => (decode_applied::<C>(&snapshot.data)?, Some(snapshot)),
-            None => (Applied::default(), None),
+        let snapshots = SnapshotKeeper::with_store(store, SNAPSHOT_FORMATS)?;
+        let applied = match snapshots.data() {
+            Some(data) => decode_applied::<C>(data)?,
+            None => Applied::default(),
         };
         let state = Arc::new(applied.state.clone());
 
         Ok(Self(Arc::new(Shared {
-            inner: Mutex::new(Inner { applied, snapshot }),
+            inner: Mutex::new(Inner { applied, snapshots }),
             published: watch::Sender::new(state),
-            store: Some(store),
             gate: Arc::default(),
         })))
     }
@@ -212,16 +203,6 @@ impl<C: ControlConfig> ControlStateMachine<C> {
     #[must_use]
     pub fn stall_apply(&self) -> Option<futures_util::lock::OwnedMutexGuard<()>> {
         self.0.gate.try_lock_owned()
-    }
-
-    /// Keep `snapshot` as the latest, saving it to the store first, if there is one.
-    fn keep(&self, inner: &mut Inner<C>, snapshot: StoredSnapshot<C>) -> io::Result<()> {
-        if let Some(store) = &self.0.store {
-            store.save(&encode(&snapshot)?)?;
-        }
-        inner.snapshot = Some(snapshot);
-
-        Ok(())
     }
 
     /// The last Raft log entry applied, of any kind; `None` before the first.
@@ -301,16 +282,7 @@ impl<C: ControlConfig> RaftSnapshotBuilder<C> for ControlStateMachine<C> {
             last_log_id: inner.applied.last_log.clone(),
             last_membership: inner.applied.membership.clone(),
         };
-        let snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data: data.clone(),
-        };
-        self.keep(&mut inner, snapshot)?;
-
-        Ok(SnapshotOf::<C, Cursor<Vec<u8>>> {
-            meta,
-            snapshot: Cursor::new(data),
-        })
+        inner.snapshots.build(meta, data)
     }
 }
 
@@ -360,11 +332,7 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
         let applied: Applied<C> = decode_applied(&data)?;
         let state = Arc::new(applied.state.clone());
         let mut inner = self.lock();
-        let snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data,
-        };
-        self.keep(&mut inner, snapshot)?;
+        inner.snapshots.keep(meta.clone(), data)?;
         inner.applied = applied;
         self.0.published.send_replace(state);
 
@@ -374,20 +342,13 @@ impl<C: ControlConfig> RaftStateMachine<C> for ControlStateMachine<C> {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<C, Self::SnapshotData>>, io::Error> {
-        Ok(self
-            .lock()
-            .snapshot
-            .as_ref()
-            .map(|snapshot| SnapshotOf::<C, Self::SnapshotData> {
-                meta: snapshot.meta.clone(),
-                snapshot: Cursor::new(snapshot.data.clone()),
-            }))
+        Ok(self.lock().snapshots.current())
     }
 }
 
 /// [`SNAPSHOT_FORMAT`], then the postcard encoding of `value`.
 fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
-    postcard::to_extend(value, vec![SNAPSHOT_FORMAT]).map_err(io::Error::other)
+    encode_snapshot(SNAPSHOT_FORMAT, value)
 }
 
 /// The [`Applied`] state in `bytes`, written by [`encode`] in this format or an older one.
@@ -413,26 +374,7 @@ fn decode_applied<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
     postcard::from_bytes(&upgraded).map_err(io::Error::other)
 }
 
-/// The value [`encode`] wrote into `bytes`, in this format or an older one, whose
-/// encoding of everything but [`Applied`] is the same.
-fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
-    match bytes.split_first() {
-        Some((
-            &(SNAPSHOT_FORMAT
-            | FORMAT_BEFORE_CODES
-            | FORMAT_BEFORE_EPHEMERAL
-            | FORMAT_BEFORE_ASSIGNED
-            | FORMAT_BEFORE_REPLICAS
-            | FORMAT_BEFORE_INCARNATIONS
-            | FORMAT_BEFORE_VERSIONS),
-            encoded,
-        )) => postcard::from_bytes(encoded).map_err(io::Error::other),
-        other => {
-            let format = other.map(|(format, _)| *format);
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("snapshot format {format:?}, expected {SNAPSHOT_FORMAT}"),
-            ))
-        }
-    }
+/// The [`Applied`] state [`encode`] wrote into `bytes`, in this format.
+fn decode<C: ControlConfig>(bytes: &[u8]) -> io::Result<Applied<C>> {
+    decode_snapshot(SNAPSHOT_FORMAT..=SNAPSHOT_FORMAT, bytes)
 }

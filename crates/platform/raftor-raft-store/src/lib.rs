@@ -10,6 +10,7 @@
 //! keyed by the big-endian log index, and the vote, the committed log id and the last purged
 //! log id in the `meta` keyspace. [`SnapshotStore`] keeps a state machine's last snapshot in
 //! the `snapshot` keyspace of the same database.
+//! [`SnapshotKeeper`] holds an in-memory state machine's latest snapshot and saves it there.
 //!
 //! One database can hold the logs of many Raft groups ([`FjallLogStore::group`]): each
 //! group's keys then start with its 8-byte id, so the groups share the keyspaces and the
@@ -25,6 +26,8 @@
 #![deny(unused_crate_dependencies)]
 #![deny(unused_qualifications)]
 
+mod flusher;
+mod keeper;
 mod snapshot;
 #[cfg(test)]
 mod test;
@@ -36,6 +39,10 @@ use std::ops::Bound;
 use std::ops::RangeBounds;
 use std::path::Path;
 
+use crate::flusher::Flusher;
+pub use crate::keeper::SnapshotKeeper;
+pub use crate::keeper::decode_snapshot;
+pub use crate::keeper::encode_snapshot;
 pub use crate::snapshot::SnapshotStore;
 use fjall::Database;
 use fjall::Keyspace;
@@ -83,6 +90,10 @@ where
     /// Complete writes on the calling task instead of another thread; see
     /// [`FjallLogStore::inline_io`].
     inline_io: bool,
+
+    /// Syncs appended entries on one thread shared by every clone; `None` with
+    /// [`FjallLogStore::inline_io`].
+    flusher: Option<Flusher<C>>,
 
     /// Binds the store to one type config without holding a value of it.
     _p: PhantomData<C>,
@@ -137,6 +148,7 @@ where
         let logs = db
             .keyspace("logs", KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
+        let flusher = Some(Flusher::new(db.clone()));
 
         Ok(Self {
             db,
@@ -144,6 +156,7 @@ where
             logs,
             prefix,
             inline_io: false,
+            flusher,
             _p: PhantomData,
         })
     }
@@ -160,13 +173,14 @@ where
     /// Complete every write on the calling task and flush it to the operating system without
     /// fsync, for deterministic simulation.
     ///
-    /// By default, `append` syncs on a separate thread and `save_vote` on the blocking pool;
-    /// their completions arrive at times that depend on the host, so a simulation seed would
-    /// not reproduce a run. Inline writes survive a process crash, which is what simulations
+    /// By default, `append` syncs on the store's flusher thread and `save_vote` on the
+    /// blocking pool; their completions arrive at times that depend on the host, so a
+    /// simulation seed would not reproduce a run. Inline writes survive a process crash, which is what simulations
     /// inject, but not a power loss: never use this outside tests.
     #[must_use]
     pub fn inline_io(mut self) -> Self {
         self.inline_io = true;
+        self.flusher = None;
         self
     }
 
@@ -348,23 +362,17 @@ where
 
         // Commit before returning: the entries must be readable when this method returns.
         batch.commit().map_err(io::Error::other)?;
-        if self.inline_io {
-            callback.io_completed(
+        match &self.flusher {
+            // Make the entries durable on the flusher thread and report the result through
+            // `callback`. All keyspaces of a database share one journal, and syncing it also
+            // persists every earlier write, such as a preceding truncation.
+            Some(flusher) => flusher.flush(callback),
+            None => callback.io_completed(
                 self.db
                     .persist(PersistMode::Buffer)
                     .map_err(io::Error::other),
-            );
-            return Ok(());
+            ),
         }
-
-        // Make the entries durable on another thread and report the result through `callback`.
-        // All keyspaces of a database share one journal, and syncing it also persists every
-        // earlier write, such as a preceding truncation.
-        let db = self.db.clone();
-        std::thread::spawn(move || {
-            let res = db.persist(PersistMode::SyncAll).map_err(io::Error::other);
-            callback.io_completed(res);
-        });
 
         Ok(())
     }
