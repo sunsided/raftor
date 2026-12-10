@@ -22,6 +22,10 @@ cargo run -p raftor-examples --bin repos-server
 cargo run -p repos-client   # in a second terminal
 ```
 
+The same, through the Taskfile: `task examples:account`, `task examples:lobby:server` and
+`task examples:lobby:client`, `task examples:repos:server` and `task examples:repos:client`.
+Arguments go after `--`, such as a gateway address: `task examples:repos:client -- 127.0.0.1:7879`.
+
 `repos-server` works against the real GitHub API without a token, which allows 60 calls an
 hour; set `GITHUB_TOKEN` for more. `REPOS_DB` names the cache file,
 `raftor-repos.sqlite3` in the temporary directory by default. In the client, Enter looks
