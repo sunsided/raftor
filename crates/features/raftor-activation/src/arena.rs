@@ -789,7 +789,10 @@ impl<G: Grain> Arena<G> {
         let queued = entry.into_iter().flat_map(|entry| entry.queue);
         for envelope in held.into_iter().chain(queued) {
             if let Envelope::Call { request, .. } = envelope {
-                G::Ref::fail(request, CallError::Unavailable);
+                let refusal = CallError::Unavailable;
+                self.metrics
+                    .served(G::Ref::method_id(&request), Some(refusal.name()));
+                G::Ref::fail(request, refusal);
             }
         }
     }
@@ -811,7 +814,15 @@ impl<G: Grain> Arena<G> {
         tracing::warn!(grain = %id, failures = failures.consecutive(), "activation failed");
         drop(inner);
 
-        drop(entry);
+        // The callers see their reply channels close as Poisoned; count it as served so.
+        let poisoned: CallError = CallError::Poisoned;
+        let queued = entry.into_iter().flat_map(|entry| entry.queue);
+        for envelope in queued {
+            if let Envelope::Call { request, .. } = &envelope {
+                self.metrics
+                    .served(G::Ref::method_id(request), Some(poisoned.name()));
+            }
+        }
     }
 }
 

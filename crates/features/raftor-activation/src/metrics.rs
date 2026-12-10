@@ -283,6 +283,11 @@ pub(crate) fn record_client_call<T, E>(
 
 /// Observe, for as long as `host` exists, its live activations and its deepest mailbox
 /// per grain type: `raftor.activations.live` and `raftor.mailbox.depth`.
+///
+/// OpenTelemetry cannot unregister a callback, so each host built leaves two behind, which
+/// return at once after the host is dropped. Registering per host, on the meter provider
+/// installed at build time, is what lets a host built after telemetry record; one shared
+/// registration would bind every later host to the provider of the first.
 pub(crate) fn observe(host: &Weak<Host>) {
     let meter = global::meter(METER);
     gauge(
