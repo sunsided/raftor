@@ -206,6 +206,42 @@ async fn a_client_calls_an_unregistered_grain_type_encoded() {
     );
 }
 
+/// A client called as a tower service (issue #223) reaches the grain through a gateway, as
+/// [`Client::call`] does.
+#[cfg(feature = "tower")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_serves_calls_as_a_tower_service() {
+    use tower_service::Service;
+
+    let pki = pki();
+    let (_nodes, served) = gateways(&pki).await;
+    let addresses: Vec<String> = served.iter().map(|(_, address)| address.clone()).collect();
+    let mut client = client(&pki, addresses);
+    let mut args = Vec::new();
+    encode_arg(&7_u64, 0, &mut args);
+
+    std::future::poll_fn(|cx| client.poll_ready(cx))
+        .await
+        .unwrap();
+    // The inherent `Client::call` shadows the trait's method.
+    let reply = Service::call(
+        &mut client,
+        raftor::RemoteCall {
+            grain: id::<Account>(8),
+            interface: Account::INTERFACE_ID,
+            version: Account::VERSION,
+            method: MethodId(1),
+            args,
+            chain: raftor::CallChain::root(),
+            timeout: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(decode_reply::<u64, AccountError>(&reply), Ok(7), "deposit");
+}
+
 /// A client of the cluster's gateways, with the client's certificate.
 fn client(pki: &Pki, gateways: Vec<String>) -> Client {
     Client::builder(gateways, ClientSecurity::load(&pki.client).unwrap()).build()

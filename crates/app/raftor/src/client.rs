@@ -113,6 +113,43 @@ impl Client {
     }
 }
 
+/// [`Client::call`] as a tower service, so that tower's layers (timeouts, retries,
+/// concurrency limits, tracing) can wrap a client's encoded calls (issue #223).
+///
+/// The call's `chain` is not sent: a gateway starts every client call on a root chain. Its
+/// `timeout`, if set, shortens the client's call timeout, and `None` means that timeout.
+/// The response is the encoded reply ([`crate::__private::wire::decode_reply`]). In method
+/// syntax the inherent [`Client::call`] wins: call `Service::call(&mut client, call)`.
+///
+/// `poll_ready` is always ready: admission is decided per grain, at its activation's
+/// mailbox, which fails fast with [`CallError::Unavailable`] when full, so a layer such as
+/// `load_shed` never sees the service busy.
+///
+/// Retry only idempotent methods. A call that timed out, or whose connection failed after
+/// it was sent, may already have run its turn, so a `retry` layer can run a method twice.
+/// Prefer the call's own `timeout` to a tower `timeout` layer: the latter races the
+/// client's deadline and fails with another error.
+#[cfg(feature = "tower")]
+impl tower_service::Service<RemoteCall> for Client {
+    type Response = Vec<u8>;
+    type Error = CallError;
+    type Future = BoxFuture<'static, Result<Vec<u8>, CallError>>;
+
+    /// Always ready: see the impl's docs.
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), CallError>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    /// Send `call` through a gateway, as [`Client::call`] does. Must be called inside the
+    /// runtime.
+    fn call(&mut self, call: RemoteCall) -> Self::Future {
+        self.host.call(call)
+    }
+}
+
 /// Configures a [`Client`].
 pub struct ClientBuilder {
     /// The gateways, in the order the client tries them.

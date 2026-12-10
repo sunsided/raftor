@@ -139,6 +139,8 @@
 //! - `otlp` (default): OTLP export of spans and metrics, and trace context across nodes.
 //! - `postgres`, `quic`, `sql`, `wasm`: [`PostgresStorage`], QUIC
 //!   addresses, SQL on the admin endpoint and WebAssembly grains; each implies `server`.
+//! - `tower`: [`Client`] as a `tower_service::Service<RemoteCall>`, so that tower's layers
+//!   can wrap its encoded calls. Off by default.
 
 #![forbid(unsafe_code)]
 
@@ -151,6 +153,7 @@ pub use raftor_activation::MemoryStorage;
 pub use raftor_activation::Reference;
 pub use raftor_activation::SharedContext;
 pub use raftor_domain::BoxFuture;
+pub use raftor_domain::CallChain;
 pub use raftor_domain::CallError;
 pub use raftor_domain::Epoch;
 pub use raftor_domain::Etag;

@@ -43,6 +43,7 @@ rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"
 wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "async"], optional = true }
 wasmtime-wasi = { version = "51.0.1", default-features = false, optional = true }
 ring = { version = "0.17.14", default-features = false, optional = true }
+tower-service = { version = "0.3.3", optional = true }
 
 [features]
 default = ["otlp", "server"]
@@ -77,6 +78,8 @@ quic = ["server", "raftor-rt/quic"]
 sql = ["server", "dep:rusqlite", "dep:form_urlencoded"]
 # Grains compiled to WebAssembly components (issue #132, ADR 0017).
 wasm = ["server", "dep:wasmtime", "dep:wasmtime-wasi", "dep:ring"]
+# `Client` as a `tower_service::Service<RemoteCall>` (issue #223), for tower's layers.
+tower = ["dep:tower-service"]
 
 [dev-dependencies]
 serde_json.workspace = true
