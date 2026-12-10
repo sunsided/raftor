@@ -145,6 +145,8 @@ where
 {
     while let Ok(first) = queue.recv() {
         // Every callback was sent after its batch was committed, so one sync covers them all.
+        // No cap: the callbacks already sit in the channel, so a cap would add syncs and save
+        // no memory.
         let callbacks: Vec<_> = std::iter::once(first).chain(queue.try_iter()).collect();
         let res = db.persist(PersistMode::SyncAll).map_err(io::Error::other);
         for callback in callbacks {
