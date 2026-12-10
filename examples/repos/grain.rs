@@ -149,13 +149,16 @@ impl CompareGrain {
         left: String,
         right: String,
     ) -> Result<Comparison, RepoError> {
-        let left_repo = ctx.get::<RepoRef>(left.as_str());
-        let right_repo = ctx.get::<RepoRef>(right.as_str());
+        let left_repo = ctx.get::<RepoRef>(left);
+        let right_repo = ctx.get::<RepoRef>(right);
         let (left, right) = tokio::join!(left_repo.info(), right_repo.info());
+        let unavailable = |error: CallError| RepoError::Unavailable {
+            reason: error.to_string(),
+        };
 
         Ok(Comparison {
-            left: left.map_err(application)?,
-            right: right.map_err(application)?,
+            left: left.map_err(|error| error.into_application(unavailable))?,
+            right: right.map_err(|error| error.into_application(unavailable))?,
         })
     }
 }
@@ -177,16 +180,6 @@ fn key(id: &GrainId) -> Result<&str, RepoError> {
         _ => Err(RepoError::InvalidName {
             name: name.to_owned(),
         }),
-    }
-}
-
-/// The repository grain's own error from a call to it, or why the call failed.
-fn application(error: CallError<RepoError>) -> RepoError {
-    match error {
-        CallError::Application(error) => error,
-        other => RepoError::Unavailable {
-            reason: other.to_string(),
-        },
     }
 }
 
