@@ -61,11 +61,11 @@ impl<E> CallError<E> {
     /// `error.into_application(|other| MyError::Unavailable(other.to_string()))`.
     #[must_use]
     pub fn into_application(self, infrastructure: impl FnOnce(CallError) -> E) -> E {
-        self.split().unwrap_or_else(infrastructure)
+        self.partition().unwrap_or_else(infrastructure)
     }
 
     /// The application error as `Ok`, or the infrastructure failure as `Err`.
-    fn split(self) -> Result<E, CallError> {
+    fn partition(self) -> Result<E, CallError> {
         Err(match self {
             Self::Application(error) => return Ok(error),
             Self::Deadlock => CallError::Deadlock,
