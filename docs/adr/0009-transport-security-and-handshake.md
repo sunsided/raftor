@@ -290,3 +290,6 @@ reject mismatches.
   Pipelined calls are written by one task per connection, so a call given up mid-write
   no longer leaves half a frame; a call whose frame exceeds 16 MiB fails with
   `CallError::Transport` and the connection stays up.
+- 2026-12-09: The admin endpoint's SQL also caps a statement at 64 columns and a result
+  at 4 MiB of column names and values, a number or `NULL` counting 8 bytes. Rows and
+  value size alone let a wide cross join build hundreds of MiB within 10,000 rows.

@@ -12,8 +12,9 @@
 //!   writes, transactions, pragma table functions and every other function, such as
 //!   `load_extension`. The schema reads from `sqlite_schema`.
 //! - It runs one statement and no more, and it may attach no database.
-//! - A text or blob is capped at [`MAX_VALUE_BYTES`], the query at [`MAX_QUERY_BYTES`], and
-//!   the result at [`MAX_ROWS`] rows.
+//! - A text or blob is capped at [`MAX_VALUE_BYTES`], the query at [`MAX_QUERY_BYTES`], a
+//!   statement at [`MAX_COLUMNS`] columns, and the result at [`MAX_ROWS`] rows and
+//!   [`MAX_RESULT_BYTES`] bytes.
 //! - A query is aborted once its time is up, checked every [`STEPS_PER_CHECK`] virtual
 //!   machine steps, so an endless or expensive query ends.
 
@@ -95,6 +96,17 @@ const MAX_ROWS: usize = 10_000;
 /// The longest text or blob a query may make, in bytes.
 const MAX_VALUE_BYTES: i32 = 1_024;
 
+/// The most columns a statement may name; `SELECT *` over every table in [`TABLES`] takes
+/// 13.
+const MAX_COLUMNS: i32 = 64;
+
+/// The most bytes of column names and values a result may hold; a query with more fails.
+/// A number or `NULL` counts [`SCALAR_BYTES`].
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a value other than a text counts toward [`MAX_RESULT_BYTES`].
+const SCALAR_BYTES: usize = 8;
+
 /// The virtual machine steps between two checks of the step budget.
 const STEPS_PER_CHECK: i32 = 1_000;
 
@@ -175,6 +187,7 @@ fn sql_value(value: &Value) -> SqlValue {
 fn lock_down(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+    connection.set_limit(Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS)?;
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
             Authorization::Allow
@@ -199,7 +212,7 @@ fn run(connection: &Connection, query: &str) -> Result<Value, Box<dyn std::error
 
     let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut rows = statement.query([])?;
-    let mut result = Vec::new();
+    let (mut result, mut bytes) = (Vec::new(), 0_usize);
     while let Some(row) = rows.next()? {
         if result.len() == MAX_ROWS {
             return Err(format!("the result has more than {MAX_ROWS} rows").into());
@@ -207,7 +220,13 @@ fn run(connection: &Connection, query: &str) -> Result<Value, Box<dyn std::error
 
         let mut object = Map::new();
         for (index, column) in columns.iter().enumerate() {
-            object.insert(column.clone(), json_value(row.get_ref(index)?));
+            let value = json_value(row.get_ref(index)?);
+            let size = value.as_str().map_or(SCALAR_BYTES, str::len);
+            bytes = bytes.saturating_add(column.len()).saturating_add(size);
+            object.insert(column.clone(), value);
+        }
+        if bytes > MAX_RESULT_BYTES {
+            return Err(format!("the result has more than {MAX_RESULT_BYTES} bytes").into());
         }
         result.push(Value::Object(object));
     }
@@ -373,5 +392,26 @@ mod tests {
         let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                     WHERE i < 20000) SELECT i FROM n";
         assert!(refusal(many).contains("more than"));
+    }
+
+    /// A wide statement is refused, and so is a result past its byte cap within the row cap:
+    /// 1,000 rows of eight 1,000-byte texts.
+    #[test]
+    fn caps_the_result_size() {
+        let wide = format!("SELECT {}", ["1"; 100].join(", "));
+        assert!(refusal(&wide).contains("too many columns"), "{wide}");
+        let star = query(
+            "SELECT * FROM members, shards, handoffs, activations",
+            &tables(),
+            soon(),
+        );
+        assert!(star.is_ok(), "every column of every table: {star:?}");
+
+        let texts = ["printf('%1000d', i)"; 8].join(", ");
+        let large = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+             SELECT {texts} FROM n"
+        );
+        assert!(refusal(&large).contains("bytes"));
     }
 }

@@ -18,6 +18,8 @@ use raftor_domain::storage::GrainStorage;
 use raftor_domain::storage::StorageError;
 use raftor_domain::storage::Stored;
 use raftor_rt::Runtime;
+use raftor_rt::RuntimeRef;
+use tokio::sync::Mutex;
 use tokio_postgres::Client;
 use tokio_postgres::NoTls;
 
@@ -47,11 +49,16 @@ const DELETE: &str =
 /// A [`GrainStorage`] backed by Postgres, one row per grain in `raftor_grains`.
 ///
 /// The connection does not use TLS; reach the database over a trusted network or a local
-/// socket. A lost connection fails every later operation with
-/// [`StorageError::Unavailable`].
+/// socket. An operation on a lost connection fails with [`StorageError::Unavailable`]; the
+/// next one connects again.
 pub struct PostgresStorage {
-    /// The client, shared by concurrent operations, which Postgres pipelines.
-    client: Arc<Client>,
+    /// The client, shared by concurrent operations, which Postgres pipelines; replaced by a
+    /// new one once its connection ends. The lock lets one operation reconnect at a time.
+    client: Mutex<Arc<Client>>,
+    /// The connection string, to reconnect with.
+    config: String,
+    /// Drives the connections.
+    runtime: RuntimeRef,
 }
 
 impl PostgresStorage {
@@ -63,27 +70,39 @@ impl PostgresStorage {
     ///
     /// [`StorageError::Unavailable`] when the database cannot be reached, refuses the
     /// login, or the schema cannot be migrated.
-    pub async fn connect(config: &str, runtime: &dyn Runtime) -> Result<Self, StorageError> {
-        let (mut client, connection) = tokio_postgres::connect(config, NoTls)
-            .await
-            .map_err(unavailable)?;
-        runtime.spawn(Box::pin(async move {
-            if let Err(error) = connection.await {
-                tracing::warn!(%error, "the Postgres connection ended");
-            }
-        }));
+    pub async fn connect(config: &str, runtime: RuntimeRef) -> Result<Self, StorageError> {
+        let mut client = open(config, &*runtime).await?;
         schema::migrate(&mut client).await?;
 
         Ok(Self {
-            client: Arc::new(client),
+            client: Mutex::new(Arc::new(client)),
+            config: config.to_owned(),
+            runtime,
         })
+    }
+
+    /// The client, connected anew if its connection ended. Concurrent callers wait for
+    /// one reconnect instead of each opening a connection.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Unavailable`] when the database cannot be reached.
+    async fn client(&self) -> Result<Arc<Client>, StorageError> {
+        let mut client = self.client.lock().await;
+        if client.is_closed() {
+            *client = Arc::new(open(&self.config, &*self.runtime).await?);
+            tracing::info!("reconnected to Postgres");
+        }
+
+        Ok(Arc::clone(&client))
     }
 
     /// The stored version of `id`, to report a conflict.
     async fn stored(&self, id: &GrainId) -> Result<Option<Etag>, StorageError> {
         let (type_id, key) = row_key(id);
         let row = self
-            .client
+            .client()
+            .await?
             .query_opt(READ_ETAG, &[&type_id, &key])
             .await
             .map_err(unavailable)?;
@@ -95,7 +114,8 @@ impl PostgresStorage {
     async fn get(&self, id: &GrainId) -> Result<Option<Stored>, StorageError> {
         let (type_id, key) = row_key(id);
         let row = self
-            .client
+            .client()
+            .await?
             .query_opt(READ, &[&type_id, &key])
             .await
             .map_err(unavailable)?;
@@ -119,9 +139,9 @@ impl PostgresStorage {
     ) -> Result<Etag, StorageError> {
         let (type_id, key) = row_key(id);
         let new_epoch = to_column(epoch.0)?;
+        let client = self.client().await?;
         let written = match expected {
-            None => self
-                .client
+            None => client
                 .query_opt(CREATE, &[&type_id, &key, &new_epoch, &data])
                 .await
                 .map_err(unavailable)?,
@@ -129,7 +149,7 @@ impl PostgresStorage {
                 let (old_epoch, old_version) = (to_column(etag.epoch.0)?, to_column(etag.version)?);
                 let params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
                     [&type_id, &key, &new_epoch, &data, &old_epoch, &old_version];
-                self.client
+                client
                     .query_opt(UPDATE, &params)
                     .await
                     .map_err(unavailable)?
@@ -149,7 +169,8 @@ impl PostgresStorage {
         let (type_id, key) = row_key(id);
         let (epoch, version) = (to_column(expected.epoch.0)?, to_column(expected.version)?);
         let deleted = self
-            .client
+            .client()
+            .await?
             .execute(DELETE, &[&type_id, &key, &epoch, &version])
             .await
             .map_err(unavailable)?;
@@ -185,6 +206,24 @@ impl GrainStorage for PostgresStorage {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(self.remove(id, expected))
     }
+}
+
+/// A client connected with `config`, its connection driven on a task of `runtime`.
+///
+/// # Errors
+///
+/// [`StorageError::Unavailable`] when the database cannot be reached or refuses the login.
+async fn open(config: &str, runtime: &dyn Runtime) -> Result<Client, StorageError> {
+    let (client, connection) = tokio_postgres::connect(config, NoTls)
+        .await
+        .map_err(unavailable)?;
+    runtime.spawn(Box::pin(async move {
+        if let Err(error) = connection.await {
+            tracing::warn!(%error, "the Postgres connection ended");
+        }
+    }));
+
+    Ok(client)
 }
 
 /// The Etag in the first two columns of `row`: epoch, then version.
@@ -236,7 +275,15 @@ mod tests {
     //! string of an empty database and run the ignored tests; `task test:postgres` starts
     //! one in a container.
 
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use raftor_domain::GrainId;
+    use raftor_domain::GrainTypeId;
+    use raftor_domain::storage::Epoch;
+    use raftor_domain::storage::GrainStorage as _;
     use raftor_domain::storage::conformance;
+    use raftor_rt::RuntimeRef;
     use raftor_rt::TokioRuntime;
 
     use super::PostgresStorage;
@@ -251,9 +298,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Postgres: task test:postgres"]
     async fn passes_the_conformance_suite() {
-        let runtime = TokioRuntime::new();
-        let (url, runtime) = (database(), &runtime);
-        let connects = (0..4).map(|_| PostgresStorage::connect(&url, runtime));
+        let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
+        let url = database();
+        let connects = (0..4).map(|_| PostgresStorage::connect(&url, Arc::clone(&runtime)));
         let mut stores = Vec::new();
         for storage in futures_util::future::join_all(connects).await {
             stores.push(
@@ -262,5 +309,36 @@ mod tests {
         }
 
         assert_eq!(conformance::run(&stores[0]).await, Ok(()));
+    }
+
+    /// A provider whose connection the server ended connects again for a later operation,
+    /// instead of failing every one until the node restarts.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Postgres: task test:postgres"]
+    async fn reconnects_after_the_connection_ends() {
+        let runtime: RuntimeRef = Arc::new(TokioRuntime::new());
+        let storage = PostgresStorage::connect(&database(), Arc::clone(&runtime))
+            .await
+            .unwrap();
+        let id = GrainId::new(GrainTypeId(0x7265_636f), "reconnects");
+        let killed = storage
+            .client()
+            .await
+            .unwrap()
+            .batch_execute("SELECT pg_terminate_backend(pg_backend_pid())")
+            .await;
+        assert!(killed.is_err(), "the server ended the session");
+
+        let mut read = storage.read(&id).await;
+        for _ in 0..50 {
+            if read.is_ok() {
+                break;
+            }
+            runtime.sleep(Duration::from_millis(100)).await;
+            read = storage.read(&id).await;
+        }
+        assert!(read.is_ok(), "no reconnect: {read:?}");
+        let written = storage.write(&id, b"v".to_vec(), read.unwrap().map(|s| s.etag), Epoch(1));
+        assert!(written.await.is_ok());
     }
 }

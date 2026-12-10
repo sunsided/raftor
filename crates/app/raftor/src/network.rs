@@ -216,17 +216,18 @@ impl Network {
     }
 
     /// Serve calls for node `id` on `host`, admitting them with `inbound`; `view` holds
-    /// the Cluster Id the node states over TCP.
+    /// the Cluster Id the node states over TCP, which refuses joins if `single_node`.
     pub(crate) fn attach(
         &self,
         id: NodeId,
         host: &Arc<Host>,
         inbound: Inbound,
         view: Arc<dyn ControlView>,
+        single_node: bool,
     ) {
         match self {
             Self::Memory(network) => network.attach(id, host, inbound),
-            Self::Tcp(network) => network.attach(id, host, inbound, view),
+            Self::Tcp(network) => network.attach(id, host, inbound, view, single_node),
         }
     }
 }

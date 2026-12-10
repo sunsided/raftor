@@ -13,11 +13,15 @@ use raftor::NodeId;
 use raftor::Server;
 use raftor::ServerConfig;
 use raftor::ServerError;
+use raftor::Uuid;
+use raftor::security::Security;
 
 use crate::account::Account;
 use crate::account::AccountRef;
 use crate::cluster::state;
 use crate::cluster::view;
+use crate::raft_tcp::answers;
+use crate::raft_tcp::raw;
 
 /// A configuration for a node with its data in `dir`, on any free port, under `security`,
 /// founding a cluster of `voters`.
@@ -71,6 +75,28 @@ async fn a_single_node_runs_fjall_storage() {
     let stop = tokio::time::timeout(Duration::from_secs(10), server.stop());
     let left = stop.await.expect("a lone node stops without waiting");
     assert!(!left.unwrap(), "a lone node hands off nothing");
+}
+
+/// A lone node with fjall storage refuses another node's join: a second member would
+/// serve its grains elsewhere and leave stale records here (ADR 0007).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_fjall_admits_no_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "insecure_dev", 1);
+    let server = start(&config, dir.path()).await.unwrap();
+
+    let mut stream = raw(server.address(), &Security::Plain, 2, Uuid::nil()).await;
+    assert!(
+        answers(&mut stream, 4, &()).await,
+        "the Cluster Id was not answered"
+    );
+    let join = (2_u64, "127.0.0.1:1".to_owned());
+    // Admitted, the join would wait for the unreachable learner instead of failing.
+    let admitted = tokio::time::timeout(Duration::from_secs(10), answers(&mut stream, 5, &join));
+    assert!(
+        !admitted.await.expect("the join was answered or refused"),
+        "a second member was admitted"
+    );
 }
 
 /// A node built directly over a control view that names three members refuses fjall

@@ -461,13 +461,14 @@ pub(crate) struct ClusterPeer {
 
 /// Answer the control plane's RPCs arriving on `stream` from `peer` with `control` until
 /// the peer closes it: Raft's, and membership's. A peer that is not [`admitted`] may only
-/// ask for the Cluster Id and to join, and only for itself.
+/// ask for the Cluster Id and to join, and only for itself. With `single_node`, the node's
+/// grain storage keeps state on it only, and every join is refused (ADR 0007).
 ///
 /// # Errors
 ///
 /// Fails when the stream breaks, a frame does not decode, Raft stops, a peer that is not
-/// admitted sends an RPC only members may send, or a `Join` or `Drain` does not speak for
-/// the peer itself (see `speaks_for_itself`).
+/// admitted sends an RPC only members may send, a `Join` or `Drain` does not speak for
+/// the peer itself (see `speaks_for_itself`), or a join reaches a `single_node` node.
 pub(crate) async fn serve_control<C, S>(
     mut stream: S,
     control: Arc<RaftControlNode<C>>,
@@ -475,6 +476,7 @@ pub(crate) async fn serve_control<C, S>(
     grain_address: Option<String>,
     host: Option<Weak<Host>>,
     replicas: Option<ReplicaService>,
+    single_node: bool,
 ) -> io::Result<()>
 where
     C: ControlConfig,
@@ -504,6 +506,13 @@ where
             | RpcType::Code
             | RpcType::Renew => {
                 speaks_for_itself(&control, &peer, kind, payload)?;
+                if single_node && matches!(kind, RpcType::Join | RpcType::JoinEphemeral) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "this node's grain storage keeps state on it only; it admits no \
+                         other member (ADR 0007)",
+                    ));
+                }
                 answer_membership(&*control, kind, payload).await?
             }
             RpcType::AppendEntries | RpcType::Vote | RpcType::InstallSnapshot => {
