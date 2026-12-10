@@ -139,7 +139,9 @@ refuses to start a cluster of more than one node when a grain type uses it.
 - 2026-12-09: The Postgres provider reconnects. An operation that finds the connection
   ended opens a new one, one caller at a time; the operation that met the broken
   connection still fails with `StorageError::Unavailable`. `connect` now takes a
-  `RuntimeRef`, which drives every connection. A reconnect does not migrate.
+  `RuntimeRef`, on which it spawns the task of every connection, the first and each
+  reconnect. The socket is still the driver's own, outside `raftor_rt::net`, as the
+  2026-12-07 entry says. A reconnect does not migrate.
 - 2026-12-09: The fjall and FoundationDB providers share one value layout,
   `raftor_domain::storage::encode_record` and `decode_record`: the Etag's epoch and
   version as big-endian `u64`s (`RECORD_HEADER`, 16 bytes), then the data.
