@@ -129,7 +129,13 @@ async fn metrics_carry_bounded_attributes_only() {
     ];
     assert_eq!(names, BTreeSet::from(expected));
 
-    for (name, data) in metrics(&finished) {
+    assert_bounded(&finished);
+}
+
+/// Assert that every data point in `exported` carries the grain type and no attribute key
+/// outside [`BOUNDED`].
+fn assert_bounded(exported: &[ResourceMetrics]) {
+    for (name, data) in metrics(exported) {
         for keys in attribute_keys(data) {
             assert!(
                 keys.contains("grain_type"),
