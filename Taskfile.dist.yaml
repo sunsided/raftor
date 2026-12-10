@@ -156,7 +156,7 @@ tasks:
     cmds:
       - cargo clippy --workspace --all-targets --all-features -- -D warnings
       # Interface crates and clients build `raftor` without its `server` feature.
-      - cargo clippy -p raftor -p lobby-api -p lobby-client --all-targets --no-default-features -- -D warnings
+      - cargo clippy -p raftor -p lobby-api -p lobby-client -p repos-api -p repos-client --all-targets --no-default-features -- -D warnings
 
   lint:fix:
     desc: Auto-fix clippy findings and typos, then format (review the diff)
