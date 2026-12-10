@@ -9,6 +9,8 @@ includes:
     taskfile: fuzz/Taskfile.dist.yaml
     dir: fuzz
     optional: true
+  examples:
+    taskfile: examples/Taskfile.dist.yaml
 
 vars:
   # Prefer cargo-nextest when installed; fall back to cargo test.

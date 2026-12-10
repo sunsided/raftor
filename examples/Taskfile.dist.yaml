@@ -1,0 +1,31 @@
+# Included from the root Taskfile as `examples:`. Each server runs until Ctrl-C; start its
+# client in a second terminal. Extra arguments go after `--`, e.g. a gateway address:
+# task examples:repos:client -- 127.0.0.1:7879
+version: '3'
+
+tasks:
+  account:
+    desc: Run the Account grain on one in-process node
+    cmds:
+      - cargo run -p raftor-examples --bin account {{.CLI_ARGS}}
+
+  lobby:server:
+    desc: Run the lobby server (gateway on 127.0.0.1:7878)
+    cmds:
+      - cargo run -p raftor-examples --bin lobby-server {{.CLI_ARGS}}
+
+  lobby:client:
+    desc: Play a match through the lobby server's gateway
+    cmds:
+      - cargo run -p lobby-client -- {{.CLI_ARGS}}
+
+  repos:server:
+    desc: Run the repos server (gateway on 127.0.0.1:7879; GITHUB_TOKEN raises the rate limit)
+    cmds:
+      - cargo run -p raftor-examples --bin repos-server {{.CLI_ARGS}}
+
+  repos:client:
+    desc: Run the repos terminal UI against the repos server's gateway
+    interactive: true
+    cmds:
+      - cargo run -p repos-client -- {{.CLI_ARGS}}
