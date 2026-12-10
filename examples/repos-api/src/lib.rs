@@ -1,5 +1,5 @@
-//! The interfaces of the repos example: [`Repo`], one grain per GitHub repository, and
-//! [`Compare`], which puts two repositories side by side by calling their grains. Servers
+//! The interfaces of the repos example: `Repo`, one grain per GitHub repository, and
+//! `Compare`, which puts two repositories side by side by calling their grains. Servers
 //! implement them, and clients and other grains call them through [`RepoRef`] and
 //! [`CompareRef`].
 
@@ -127,7 +127,7 @@ pub trait Repo {
     fn refresh(&self) -> Result<RepoInfo, RepoError>;
 }
 
-/// Compares repositories by asking their [`Repo`] grains. Stateless: any key will do.
+/// Compares repositories by asking their `Repo` grains. Stateless: any key will do.
 #[raftor::interface(id = 0x3002, version = 1, grain = 4)]
 pub trait Compare {
     /// `left` and `right`, both `owner/name`, side by side.
