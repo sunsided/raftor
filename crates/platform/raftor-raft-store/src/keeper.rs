@@ -16,9 +16,9 @@ use crate::SnapshotStore;
 /// Keeps the latest snapshot an in-memory state machine built or installed, and saves it
 /// to a [`SnapshotStore`] first, if there is one.
 ///
-/// The state machine owns the snapshot's data and its format; the keeper stores the data
-/// next to openraft's snapshot meta as the first format byte, then the postcard encoding of
-/// the meta and the data, in that order.
+/// The state machine owns the snapshot's data and its format. The keeper saves a format
+/// byte first, then the postcard encoding of openraft's snapshot meta and, after it, the
+/// data.
 pub struct SnapshotKeeper<C>
 where
     C: RaftTypeConfig,
