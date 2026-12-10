@@ -53,6 +53,34 @@ impl CallError<Infallible> {
     }
 }
 
+impl<E> CallError<E> {
+    /// The application error, or `infrastructure` applied to any other failure.
+    ///
+    /// A grain that forwards a callee's error type uses this to map runtime failures into
+    /// one of its own variants:
+    /// `error.into_application(|other| MyError::Unavailable(other.to_string()))`.
+    #[must_use]
+    pub fn into_application(self, infrastructure: impl FnOnce(CallError) -> E) -> E {
+        self.split().unwrap_or_else(infrastructure)
+    }
+
+    /// The application error as `Ok`, or the infrastructure failure as `Err`.
+    fn split(self) -> Result<E, CallError> {
+        Err(match self {
+            Self::Application(error) => return Ok(error),
+            Self::Deadlock => CallError::Deadlock,
+            Self::Timeout => CallError::Timeout,
+            Self::Cancelled => CallError::Cancelled,
+            Self::Unavailable => CallError::Unavailable,
+            Self::VersionMismatch => CallError::VersionMismatch,
+            Self::Poisoned => CallError::Poisoned,
+            Self::Quarantined => CallError::Quarantined,
+            Self::Overloaded => CallError::Overloaded,
+            Self::Transport(reason) => CallError::Transport(reason),
+        })
+    }
+}
+
 impl<E: fmt::Display> fmt::Display for CallError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -71,3 +99,29 @@ impl<E: fmt::Display> fmt::Display for CallError<E> {
 }
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for CallError<E> {}
+
+#[cfg(test)]
+mod tests {
+    //! Conversion of call errors into the method's own error.
+
+    use super::*;
+
+    /// The application error passes through; every other failure goes through the closure.
+    #[test]
+    fn into_application_maps_only_infrastructure_errors() {
+        let describe = |other: CallError| other.to_string();
+
+        assert_eq!(
+            CallError::Application("bad input".to_owned()).into_application(describe),
+            "bad input"
+        );
+        assert_eq!(
+            CallError::<String>::Timeout.into_application(describe),
+            "call deadline passed"
+        );
+        assert_eq!(
+            CallError::<String>::Transport("reset".to_owned()).into_application(describe),
+            "transport: reset"
+        );
+    }
+}
