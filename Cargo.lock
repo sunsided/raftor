@@ -3708,9 +3708,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shuttle"
-version = "0.9.10"
+version = "0.9.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fce0202e2bfb3a4bbdba196709368f2f7b5eb6129898e7526a2e42fcd4f19b1"
+checksum = "ab4592014347e98a97c65ee0910d442f9b7fbdcb95aa20571b5f0919042fc807"
 dependencies = [
  "bitvec",
  "cfg-if",
