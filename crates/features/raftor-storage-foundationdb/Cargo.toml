@@ -13,7 +13,7 @@ publish = false
 # (`task test:foundationdb`) builds the provider, so `--all-features` never does.
 [target.'cfg(raftor_fdb)'.dependencies]
 raftor-domain.workspace = true
-foundationdb = { version = "0.11.0", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
+foundationdb = { version = "0.12.0", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
 
 [target.'cfg(raftor_fdb)'.dev-dependencies]
 raftor-domain = { workspace = true, features = ["conformance"] }

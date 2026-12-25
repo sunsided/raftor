@@ -45,7 +45,7 @@ raftor = { workspace = true, features = ["otlp", "server"] }
 raftor-telemetry.workspace = true
 lobbyism-server.workspace = true
 repos-api.workspace = true
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "fallible_uint"] }
 rustls.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
